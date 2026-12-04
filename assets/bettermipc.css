@@ -1,0 +1,187 @@
+/* ==========================================================================
+ * BetterMiPC - Adaptive Natural Layout & Hide Styles (A1)
+ * 兼容深色 / 浅色双主题，任意隐藏/移除组合均自动平衡排版，不留空洞。
+ * ========================================================================== */
+
+/* 1. 通用隐藏标记 */
+[data-slim-hidden="1"] {
+  display: none !important;
+}
+
+/* 2. 右上角「应用商店」「换机助手」：去除孤立分割线与空容器 */
+[class*="header-actions--"][data-slim-visible-actions="0"] {
+  display: none !important;
+}
+
+[class*="header-actions--"] [class*="action-item--"][data-slim-first-visible="1"]::before {
+  display: none !important;
+  content: none !important;
+}
+
+/* 3. 左侧导航栏「反馈」隐藏时同步隐藏上方悬空分割线 */
+[data-slim-hide-divider="1"]::after,
+[data-slim-hide-divider="1"] + [class*="divider"],
+[class*="side-bar--"][data-slim-no-feedback="1"] [class*="divider"] {
+  display: none !important;
+  border-bottom: none !important;
+}
+
+/* 4. 首页顶行自适应网格（0 / 1 / 2 / 3 张可见卡片） */
+[class*="home-content--"][data-slim-top-count="0"] [class*="home-content__top--"] {
+  display: none !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"] [class*="home-content__top--"] {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+[class*="home-content--"][data-slim-top-count="2"] [class*="home-content__top--"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+}
+
+[class*="home-content--"][data-slim-top-count="3"] [class*="home-content__top--"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+}
+
+/* 5. 首页电池卡片：去掉性能模式四按钮后的精致紧凑排版 */
+[data-slim-battery-compact="1"] [class*="mode-list--"] {
+  display: none !important;
+}
+
+/* 5a. 当顶行还有其它卡片（2~3 列）且电池卡去掉了性能模式：在等高卡片内垂直居中展示 */
+[class*="home-content--"][data-slim-top-count="2"] [data-slim-battery-compact="1"] [class*="battery-card--"],
+[class*="home-content--"][data-slim-top-count="3"] [data-slim-battery-compact="1"] [class*="battery-card--"] {
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: center !important;
+  gap: 0.75rem !important;
+  padding: 0.4rem 0.35rem !important;
+}
+
+[class*="home-content--"][data-slim-top-count="2"] [data-slim-battery-compact="1"] [class*="battery-meta--"],
+[class*="home-content--"][data-slim-top-count="3"] [data-slim-battery-compact="1"] [class*="battery-meta--"] {
+  margin-top: 0 !important;
+}
+
+/* 5b. 当顶行仅剩电池卡（1 列）且去掉性能模式（用户主场景！）：
+ * 收紧为优雅的顶部全宽电池状态横幅，把主视觉空间自然让给下方「小米互传 + 妙享桌面」 */
+[class*="home-content--"][data-slim-top-count="1"][data-slim-top-compact-banner="1"] [class*="home-content__top--"] {
+  flex: 0 0 auto !important;
+  grid-template-rows: auto !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"][data-slim-top-compact-banner="1"] [class*="home-content__top--"] > [class*="admin-card--"] {
+  height: auto !important;
+  min-height: 0 !important;
+  padding: 1.05rem 1.35rem 1.2rem !important;
+  border-radius: 0.75rem !important;
+  box-sizing: border-box !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"][data-slim-top-compact-banner="1"] [class*="battery-card--"] {
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: center !important;
+  height: auto !important;
+  gap: 0.45rem !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"][data-slim-top-compact-banner="1"] [class*="battery-meta--"] {
+  margin-top: 0 !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"][data-slim-top-compact-banner="1"] [class*="battery-bar--"] {
+  margin: 0.45rem 0 0 !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"][data-slim-top-compact-banner="1"] [class*="battery-bar-bg--"] {
+  width: calc(100% - 0.25rem) !important;
+}
+
+/* 5c. 当顶行仅剩电池卡（1 列）但保留了性能模式：适度放宽留白与按钮间距，避免过度拉伸 */
+[class*="home-content--"][data-slim-top-count="1"]:not([data-slim-top-compact-banner="1"]) [class*="home-content__top--"] > [class*="admin-card--"] {
+  padding: 0.9rem 1.4rem !important;
+}
+
+[class*="home-content--"][data-slim-top-count="1"]:not([data-slim-top-compact-banner="1"]) [class*="mode-list--"] {
+  gap: 0.85rem !important;
+}
+
+/* 6. 首页底行自适应网格（1 / 2 / 3 / 4 张可见卡片） */
+[class*="home-content--"][data-slim-bottom-count="1"] [class*="home-content__bottom--"] {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+[class*="home-content--"][data-slim-bottom-count="2"] [class*="home-content__bottom--"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 1rem !important;
+}
+
+[class*="home-content--"][data-slim-bottom-count="3"] [class*="home-content__bottom--"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+}
+
+[class*="home-content--"][data-slim-bottom-count="4"] [class*="home-content__bottom--"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+}
+
+/* 6a. 双卡主视觉模式（仅剩「小米互传 + 妙享桌面」或任意 2 张底卡）：
+ * 舒展填满主体区域，图形与文案居中协调，保持原版澎湃 OS 渐变玻璃质感与流畅悬停 */
+[class*="home-content--"][data-slim-top-compact-banner="1"] [class*="home-content__bottom--"],
+[class*="home-content--"][data-slim-top-count="0"] [class*="home-content__bottom--"] {
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
+}
+
+[class*="home-content--"][data-slim-top-compact-banner="1"] [class*="bottom-card--"],
+[class*="home-content--"][data-slim-top-count="0"] [class*="bottom-card--"] {
+  height: 100% !important;
+  max-height: none !important;
+  min-height: 15.4rem !important;
+  padding: 1.15rem 1.35rem !important;
+  border-radius: 0.75rem !important;
+  box-sizing: border-box !important;
+  transition: transform 0.2s ease, box-shadow 0.2s ease !important;
+}
+
+[class*="home-content--"][data-slim-top-compact-banner="1"] [class*="bottom-card--"]:hover,
+[class*="home-content--"][data-slim-top-count="0"] [class*="bottom-card--"]:hover {
+  transform: translateY(-0.12rem);
+  box-shadow: 0 0.45rem 1.2rem rgba(0, 0, 0, 0.14);
+}
+
+[class*="home-content--"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="card-title--"] {
+  font-size: 0.9rem !important;
+  font-weight: 600 !important;
+}
+
+[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="file-trans-img--"],
+[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="share-desktop-img--"],
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="file-trans-img--"],
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="share-desktop-img--"] {
+  top: 48% !important;
+  left: 50% !important;
+  transform: translate(-50%, -50%) !important;
+  width: 12.6rem !important;
+  height: auto !important;
+  max-height: 11.4rem !important;
+  object-fit: contain !important;
+}
+
+[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="device-card-info--"],
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="device-card-info--"] {
+  bottom: 1.45rem !important;
+  font-size: 0.68rem !important;
+}
+
+/* 6b. 若用户保留了开机加速/驱动管理且总底卡为 2~3 张，保证图片也水平居中 */
+[class*="home-content--"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="speedup-card-img--"],
+[class*="home-content--"][data-slim-bottom-count="3"] [class*="bottom-card--"] [class*="speedup-card-img--"] {
+  left: 50% !important;
+  transform: translateX(-50%) !important;
+}
+
+/* 7. 「工具」页左侧分组导航：隐藏空分组并收紧末位可见分组底边距，防止残留双倍空白 */
+[class*="setting-container--"] [class*="nav-group--"][data-slim-last-visible-group="1"] {
+  margin-bottom: 0 !important;
+}

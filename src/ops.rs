@@ -1,0 +1,166 @@
+//! 高层操作编排：状态探测、应用全部补丁 (A1+A2+A3+B1/B2)、一键完整还原与配置持久化。
+
+use crate::config::SlimmerConfig;
+use crate::infra::{backup, process};
+use crate::patches::{services, web_a1, web_a2, wpf_a3};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+const APPLIED_CONFIG_NAME: &str = "applied_config.json";
+
+#[derive(Debug, Clone)]
+pub struct InstallStatus {
+    pub version_dir: PathBuf,
+    pub version_name: String,
+    pub older_versions: Vec<String>,
+    pub a1_active: bool,
+    pub a2_active: bool,
+    pub a3_active: bool,
+    pub b1_b2_active: bool,
+    pub vaulted_items: usize,
+    pub applied_config: Option<SlimmerConfig>,
+}
+
+fn applied_config_path(version_dir: &Path) -> PathBuf {
+    backup::vault_root_for(version_dir).join(APPLIED_CONFIG_NAME)
+}
+
+pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
+    let (version_dir, older_dirs) = process::resolve_version_dir(override_dir)?;
+    let version_name = version_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let older_versions = older_dirs
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+        .collect();
+
+    let svc_state = services::load_state(&version_dir);
+    let b1_b2_active = !svc_state.is_empty();
+
+    let vaulted_items =
+        svc_state.vaulted_version_paths.len() + svc_state.vaulted_old_versions.len();
+
+    let applied_config = SlimmerConfig::load_from_file(&applied_config_path(&version_dir)).ok();
+
+    Ok(InstallStatus {
+        a1_active: web_a1::is_applied(&version_dir),
+        a2_active: web_a2::is_patched(&version_dir),
+        a3_active: wpf_a3::is_patched(&version_dir),
+        b1_b2_active,
+        vaulted_items,
+        version_dir,
+        version_name,
+        older_versions,
+        applied_config,
+    })
+}
+
+pub fn apply_all(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+    no_kill: bool,
+) -> Result<Vec<String>> {
+    let (version_dir, older_dirs) = process::resolve_version_dir(override_dir)?;
+    let _op_lock = backup::OperationLock::acquire(&version_dir)?;
+    services::preflight_vault_and_state(&version_dir)?;
+
+    let mut logs = vec![format!(
+        "▶ 目标版本目录: {}",
+        version_dir.display()
+    )];
+
+    if !no_kill && !cfg.files_only {
+        let mut procs: Vec<&str> = process::PROC_UI_SHELL.to_vec();
+        procs.extend_from_slice(process::PROC_OPTIONAL_SMARTSHARE);
+        let killed = process::kill_by_names(&procs);
+        if killed > 0 {
+            logs.push(format!("• 已关闭 {killed} 个相关运行进程以解除文件占用"));
+        }
+    }
+
+    // 1. A1: Web 入口外挂自适应布局与隐藏层
+    logs.extend(web_a1::apply(&version_dir, &cfg.ui)?);
+
+    // 2. A2: main.js 源码级剔除（仅对设为 Remove 的项生效；若全非 Remove 自动恢复干净 main.js）
+    logs.extend(web_a2::apply(&version_dir, &cfg.ui)?);
+
+    // 3. A3: XiaomiPCManager.dll 控制中心 BAML/高度收紧 + .NET 8 IL 桩
+    logs.extend(wpf_a3::apply(&version_dir, &cfg.ui, &cfg.services)?);
+
+    // 4. B1/B2: 后台服务、驱动、计划任务与冗余组件治理
+    logs.extend(services::apply(
+        &version_dir,
+        &older_dirs,
+        &cfg.services,
+        cfg.files_only,
+    )?);
+
+    // 持久化当前生效配置，下次启动 GUI 自动回显
+    backup::ensure_trusted_vault_dir(&backup::vault_root_for(&version_dir))?;
+    cfg.save_to_file(&applied_config_path(&version_dir))?;
+
+    logs.push("★ 全部修改已完成！请重新打开小米电脑管家查看新界面（核心互联：妙享桌面 / 小米互传 / 跨端剪贴板已全程锁定保护）。".into());
+    Ok(logs)
+}
+
+pub fn revert_all(
+    override_dir: Option<&Path>,
+    files_only: bool,
+    no_kill: bool,
+) -> Result<Vec<String>> {
+    let (version_dir, _) = process::resolve_version_dir(override_dir)?;
+    let _op_lock = backup::OperationLock::acquire(&version_dir)?;
+
+    let mut logs = vec![format!(
+        "▶ 开始一键完整还原: {}",
+        version_dir.display()
+    )];
+
+    if !no_kill && !files_only {
+        let mut procs: Vec<&str> = process::PROC_UI_SHELL.to_vec();
+        procs.extend_from_slice(process::PROC_OPTIONAL_SMARTSHARE);
+        let killed = process::kill_by_names(&procs);
+        if killed > 0 {
+            logs.push(format!("• 已关闭 {killed} 个相关运行进程"));
+        }
+    }
+
+    logs.extend(web_a1::revert(&version_dir)?);
+    logs.extend(web_a2::revert(&version_dir)?);
+    logs.extend(wpf_a3::revert(&version_dir)?);
+    let svc_out = services::revert_detailed(&version_dir, files_only)?;
+    logs.extend(svc_out.logs);
+
+    if !svc_out.failures.is_empty() {
+        anyhow::bail!(
+            "部分服务/计划任务/文件还原失败（已保留 {} 项未完成记录与状态文件供重试）：\n{}\n\n失败明细：\n{}",
+            svc_out.remaining.total_items(),
+            logs.join("\n"),
+            svc_out.failures.join("\n")
+        );
+    }
+
+    if svc_out.remaining.is_empty() {
+        let cfg_path = applied_config_path(&version_dir);
+        if cfg_path.is_file() {
+            let _ = std::fs::remove_file(cfg_path);
+        }
+        logs.push("★ 已完成全量还原（若之前使用 B2 永久删除过 Windows 服务，重启电脑后已从 .reg 重建的服务将恢复生效）。".into());
+    } else {
+        logs.push(format!(
+            "• 已完成文件级还原，尚有 {} 项系统级服务/任务记录保留在状态文件中（完整还原请勿启用 --files-only）。",
+            svc_out.remaining.total_items()
+        ));
+    }
+
+    Ok(logs)
+}
+
+pub fn purge_vault(override_dir: Option<&Path>) -> Result<Vec<String>> {
+    let (version_dir, _) = process::resolve_version_dir(override_dir)?;
+    let _op_lock = backup::OperationLock::acquire(&version_dir)?;
+    services::purge_vault(&version_dir)
+}

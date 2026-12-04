@@ -1,0 +1,136 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Tests
+        run: cargo test
+
+      - name: Build Release Binaries (Sanitized Paths)
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $ws = (Get-Location).Path
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $ws "target" }
+
+          function Add-RemapPair($list, [string]$fromPath, [string]$toPath) {
+            if ([string]::IsNullOrWhiteSpace($fromPath)) { return }
+            $p = $fromPath.TrimEnd('\', '/')
+            $list.Add("--remap-path-prefix=$p=$toPath") | Out-Null
+            if ($p.Length -ge 2 -and $p[1] -eq ':') {
+              $altDrive = if ([char]::IsUpper($p[0])) { [char]::ToLowerInvariant($p[0]) } else { [char]::ToUpperInvariant($p[0]) }
+              $alt = "$altDrive$($p.Substring(1))"
+              $list.Add("--remap-path-prefix=$alt=$toPath") | Out-Null
+            }
+          }
+
+          # rustc evaluates --remap-path-prefix in reverse order (last match wins):
+          # put broad prefixes first and most specific prefixes last.
+          $flags = New-Object System.Collections.Generic.List[string]
+          Add-RemapPair $flags $env:USERPROFILE "/build"
+          Add-RemapPair $flags $ws "/src"
+          Add-RemapPair $flags $targetDir "/target"
+          Add-RemapPair $flags $rustupHome "/rustup"
+          Add-RemapPair $flags $cargoHome "/cargo"
+          Add-RemapPair $flags (Join-Path $cargoHome "registry\src") "/cargo/registry"
+          $flags.Add("-C") | Out-Null
+          $flags.Add("link-arg=/PDBALTPATH:%_PDB%") | Out-Null
+
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1F)
+          cargo build --release --locked
+
+      - name: Scan Release Binaries for Host Path Leaks
+        shell: pwsh
+        run: |
+          $forbidden = @(
+            "Users\",
+            "Users/",
+            $env:USERPROFILE,
+            "Users\$($env:USERNAME)",
+            "Users/$($env:USERNAME)",
+            $env:GITHUB_WORKSPACE,
+            "runneradmin"
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+          $failed = $false
+          foreach ($bin in @("target\release\BetterMiPC_CLI.exe", "target\release\BetterMiPC_GUI.exe")) {
+            $bytes = [System.IO.File]::ReadAllBytes($bin)
+            $ascii = [System.Text.Encoding]::Latin1.GetString($bytes)
+            $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+            foreach ($tok in $forbidden) {
+              if ($ascii.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                  $utf16.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                Write-Error "HOST PATH LEAK DETECTED in ${bin}: matched token '$tok'"
+                $failed = $true
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "Binary host-path leak scan PASSED (0 matches)."
+
+      - name: Package Release Assets
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          New-Item -ItemType Directory -Path release_out -Force | Out-Null
+          New-Item -ItemType Directory -Path pkg_stage -Force | Out-Null
+
+          $guiName = "BetterMiPC_GUI_${tag}.exe"
+          $cliName = "BetterMiPC_CLI_${tag}.exe"
+          $zipName = "BetterMiPC_${tag}_win64.zip"
+
+          Copy-Item target\release\BetterMiPC_GUI.exe "release_out\$guiName"
+          Copy-Item target\release\BetterMiPC_CLI.exe "release_out\$cliName"
+
+          Copy-Item target\release\BetterMiPC_GUI.exe pkg_stage\BetterMiPC_GUI.exe
+          Copy-Item target\release\BetterMiPC_CLI.exe pkg_stage\BetterMiPC_CLI.exe
+          Copy-Item README.md, LICENSE, DISCLAIMER.md, SECURITY.md, CHANGELOG.md pkg_stage\
+          Copy-Item -Recurse docs pkg_stage\docs
+
+          Compress-Archive -Path pkg_stage\* -DestinationPath "release_out\$zipName" -Force
+
+          $hashes = Get-ChildItem release_out -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $hashes | Set-Content -Path release_out\SHA256SUMS.txt -Encoding UTF8
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_out/*
+          generate_release_notes: true

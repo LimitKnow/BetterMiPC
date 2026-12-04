@@ -1,0 +1,258 @@
+//! A2: 前端 `dist/static/js/main.js` 源码级定向剔除补丁。
+//!
+//! 仅对配置为 `UiAction::Remove` 的 8 处 Web 界面项生效：
+//! 彻底从 React 路由/导航数组/首页渲染树和自动扫描 useEffect 中移除，
+//! 避免隐藏后仍在后台触发垃圾扫描、开机加速扫描、驱动服务器请求和应用商店查询。
+//! 所有操作均从不可变 `.orig.bak` 干净基线执行，任意切换 保留↔隐藏↔移除 均可幂等重打。
+
+use crate::config::{UiAction, UiConfig};
+use crate::infra::{backup, bytes};
+use anyhow::{Result, bail};
+use std::path::Path;
+
+pub const MAIN_JS_REL: &str = "dist/static/js/main.js";
+
+// 1. 左侧栏「反馈」导航（含「互联」的 divider:!0 → divider:!1，保持索引 0/1/2 不变）
+const SIG_NAV_FEEDBACK: &[u8] = br#",divider:!0},{id:Ym.ServiceAndFeedback,label:"\u53cd\u9988",path:Km.Service,icon:"nav_service",trackInfo:{value:"\u53cd\u9988tab"},divider:!1}"#;
+const REPL_NAV_FEEDBACK_REMOVED: &[u8] = br#",divider:!1}"#;
+
+// 2. 右上角「应用商店」「换机助手」按钮数组与状态初始化 useEffect
+const SIG_TOP_APP_STORE_ITEM: &[u8] = br#"{key:"app-store",label:"\u5e94\u7528\u5546\u5e97",icon:"nav_app_store",iconNode:y,loading:u,onClick:async()=>{x("app-store");try{Nv("\u5e94\u7528\u5546\u5e97"),await r()}finally{x(null)}}}"#;
+const SIG_TOP_MIGRATE_ITEM: &[u8] = br#"{key:"replacement-assistant",label:"\u6362\u673a\u52a9\u624b",icon:"nav_right_service",iconNode:w,loading:g,onClick:async()=>{x("replacement-assistant");try{Nv("\u6362\u673a\u52a9\u624b"),await f()}finally{x(null)}}}"#;
+const SIG_TOP_APP_STORE_EFFECT: &[u8] = br#"Object(a.useEffect)((()=>{ji().then((({state:e})=>{L(`\u5e94\u7528\u5546\u5e97\u9996\u6b21\u8fdb\u5165\u83b7\u53d6\u4e00\u6b21\u72b6\u6001: ${e}`),t(e)}))}),[])"#;
+const REPL_NOOP_EFFECT_EMPTY: &[u8] = br#"Object(a.useEffect)((()=>{}),[])"#;
+
+// 3. 首页顶行三卡（换机助手轮播 QD、垃圾清理 JD、电池 sB）
+const SIG_HOME_TOP: &[u8] = br#"Object(c.jsxs)("div",{className:IT.a["home-content__top"],children:[Object(c.jsx)(QD,{}),Object(c.jsx)(JD,{}),Object(c.jsx)(sB,{})]})"#;
+
+// 4. 首页底行四卡数组 z（开机加速 fB、驱动管理 mB、小米互传 wB、妙享桌面 CB）
+const SIG_HOME_BOTTOM_Z: &[u8] = br#"z=Object(a.useMemo)((()=>[{key:"speedup",component:Object(c.jsx)(fB,{})},{key:"driver",component:Object(c.jsx)(mB,{})},{key:"fileTrans",component:Object(c.jsx)(wB,{})},{key:"shareDesktop",component:Object(c.jsx)(CB,{})}]),[])"#;
+
+// 5. 首页电池卡片内「性能模式」四按钮区与两个性能模式轮询 useEffect
+const SIG_BATTERY_EFFECTS: &[u8] = br#"Object(a.useEffect)((()=>{Mh((e=>{v(e.result)}),(e=>{console.log("error",e)}))}),[]),Object(a.useEffect)((()=>{t&&Eh().then((({enable:e})=>{b(e)})).catch((e=>{console.error("error",e)}))}),[t]);"#;
+const REPL_BATTERY_EFFECTS_NOOP: &[u8] = br#"Object(a.useEffect)((()=>{}),[]),Object(a.useEffect)((()=>{}),[t]);"#;
+const SIG_BATTERY_MODE_LIST_START: &[u8] = br#",Object(c.jsx)("div",{className:Me()(UD.a["mode-list"],{[UD.a["mode-list--three"]]:3===y.length,[UD.a["mode-list--four"]]:4===y.length}),children:h?"#;
+const SIG_BATTERY_MODE_LIST_TAIL: &[u8] = br#"Object(c.jsx)("div",{className:UD.a["mode-loading-item"]})]})})]}),u]})"#;
+const REPL_BATTERY_MODE_LIST_TAIL_KEEP: &[u8] = br#"]}),u]})"#;
+
+// 6. 「工具」页左侧分组导航 tV 中的「屏幕与显示」「电脑清理」「开机加速」
+const SIG_TOOL_DISPLAY: &[u8] = br#",tab:ob.Touchpad}},{value:"show",label:"\u5c4f\u5e55\u4e0e\u663e\u793a",kind:"component",icon:"setting_show",render:()=>Object(c.jsx)(S$,{})}]}"#;
+const REPL_TOOL_DISPLAY_REMOVED: &[u8] = br#",tab:ob.Touchpad}}]}"#;
+const SIG_TOOL_CLEANUP_ITEM: &[u8] = br#"{value:"cleanup",label:"\u7535\u8111\u6e05\u7406",kind:"component",icon:"cleanup",render:()=>Object(c.jsx)(yL,{})}"#;
+const SIG_TOOL_SPEEDUP_ITEM: &[u8] = br#"{value:"speedup",label:"\u5f00\u673a\u52a0\u901f",kind:"component",icon:"speedup",render:()=>Object(c.jsx)(eV,{})}"#;
+
+pub fn is_patched(version_dir: &Path) -> bool {
+    let path = version_dir.join(MAIN_JS_REL);
+    backup::backup_path(&path).exists()
+}
+
+/// 纯内存补丁函数（便于离线单元测试与真实文件校验）。
+pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<String>> {
+    let mut logs = Vec::new();
+
+    // 1. 左侧栏「反馈」移除
+    if ui.nav_feedback == UiAction::Remove {
+        bytes::replace_unique(
+            data,
+            SIG_NAV_FEEDBACK,
+            REPL_NAV_FEEDBACK_REMOVED,
+            "左侧栏反馈导航",
+        )?;
+        logs.push("✓ [A2] main.js: 已移除左侧栏「反馈」路由与上方分割线".into());
+    }
+
+    // 2. 右上角「应用商店」「换机助手」移除
+    if ui.top_app_store == UiAction::Remove || ui.top_migrate == UiAction::Remove {
+        let orig_arr = [
+            b"j=[".as_slice(),
+            SIG_TOP_APP_STORE_ITEM,
+            b",".as_slice(),
+            SIG_TOP_MIGRATE_ITEM,
+            b"]".as_slice(),
+        ]
+        .concat();
+
+        let mut kept: Vec<&[u8]> = Vec::new();
+        if ui.top_app_store != UiAction::Remove {
+            kept.push(SIG_TOP_APP_STORE_ITEM);
+        }
+        if ui.top_migrate != UiAction::Remove {
+            kept.push(SIG_TOP_MIGRATE_ITEM);
+        }
+        let mut repl_arr = Vec::new();
+        repl_arr.extend_from_slice(b"j=[");
+        for (i, item) in kept.iter().enumerate() {
+            if i > 0 {
+                repl_arr.push(b',');
+            }
+            repl_arr.extend_from_slice(item);
+        }
+        repl_arr.push(b']');
+
+        bytes::replace_unique(data, &orig_arr, &repl_arr, "右上角快捷按钮数组")?;
+
+        if ui.top_app_store == UiAction::Remove {
+            bytes::replace_unique(
+                data,
+                SIG_TOP_APP_STORE_EFFECT,
+                REPL_NOOP_EFFECT_EMPTY,
+                "应用商店启动查询 useEffect",
+            )?;
+            logs.push("✓ [A2] main.js: 已移除右上角「应用商店」入口及启动状态查询".into());
+        }
+        if ui.top_migrate == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已移除右上角「换机助手」入口".into());
+        }
+    }
+
+    // 3. 首页顶行（换机助手轮播 QD / 垃圾清理 JD）移除
+    if ui.home_banner == UiAction::Remove || ui.home_cleaner == UiAction::Remove {
+        let qd = if ui.home_banner == UiAction::Remove {
+            "null"
+        } else {
+            "Object(c.jsx)(QD,{})"
+        };
+        let jd = if ui.home_cleaner == UiAction::Remove {
+            "null"
+        } else {
+            "Object(c.jsx)(JD,{})"
+        };
+        let repl = format!(
+            r#"Object(c.jsxs)("div",{{className:IT.a["home-content__top"],children:[{qd},{jd},Object(c.jsx)(sB,{{}})]}})"#
+        );
+        bytes::replace_unique(data, SIG_HOME_TOP, repl.as_bytes(), "首页顶行卡片容器")?;
+        if ui.home_banner == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已彻底移除首页「换机助手轮播」组件及定时器".into());
+        }
+        if ui.home_cleaner == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已彻底移除首页「垃圾清理」组件及自动扫描订阅".into());
+        }
+    }
+
+    // 4. 首页底行（开机加速 fB / 驱动管理 mB）移除 —— 永远保留「小米互传 wB」「妙享桌面 CB」
+    if ui.home_boot_boost == UiAction::Remove || ui.home_driver == UiAction::Remove {
+        let mut items: Vec<&str> = Vec::new();
+        if ui.home_boot_boost != UiAction::Remove {
+            items.push(r#"{key:"speedup",component:Object(c.jsx)(fB,{})}"#);
+        }
+        if ui.home_driver != UiAction::Remove {
+            items.push(r#"{key:"driver",component:Object(c.jsx)(mB,{})}"#);
+        }
+        // 核心必保功能：小米互传 & 妙享桌面
+        items.push(r#"{key:"fileTrans",component:Object(c.jsx)(wB,{})}"#);
+        items.push(r#"{key:"shareDesktop",component:Object(c.jsx)(CB,{})}"#);
+
+        let repl = format!("z=Object(a.useMemo)((()=>[{}]),[])", items.join(","));
+        bytes::replace_unique(data, SIG_HOME_BOTTOM_Z, repl.as_bytes(), "首页底行卡片数组 z")?;
+        if ui.home_boot_boost == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已彻底移除首页「开机加速」组件及自动扫描".into());
+        }
+        if ui.home_driver == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已彻底移除首页「驱动管理」组件及服务器查询".into());
+        }
+    }
+
+    // 5. 首页电池卡片内「性能模式」四按钮移除（保留电池电量与进度条）
+    if ui.home_perf_mode == UiAction::Remove {
+        bytes::replace_unique(
+            data,
+            SIG_BATTERY_EFFECTS,
+            REPL_BATTERY_EFFECTS_NOOP,
+            "首页性能模式轮询 useEffect",
+        )?;
+
+        let start = bytes::locate_unique(data, SIG_BATTERY_MODE_LIST_START, "首页性能模式列表起点")?;
+        let search_end_limit = (start + 2500).min(data.len());
+        let rel_tail = bytes::find_bytes(&data[start..search_end_limit], SIG_BATTERY_MODE_LIST_TAIL)
+            .ok_or_else(|| anyhow::anyhow!("未找到首页性能模式列表结束锚点"))?;
+        let end = start + rel_tail + SIG_BATTERY_MODE_LIST_TAIL.len();
+        if end - start > 2200 || end - start < 900 {
+            bail!("首页性能模式列表区间长度异常 ({})，已中止", end - start);
+        }
+        data.splice(start..end, REPL_BATTERY_MODE_LIST_TAIL_KEEP.iter().copied());
+        logs.push("✓ [A2] main.js: 已移除首页电池卡片内「性能模式」四按钮与轮询".into());
+    }
+
+    // 6. 「工具」页左侧「屏幕与显示」移除
+    if ui.tool_display == UiAction::Remove {
+        bytes::replace_unique(
+            data,
+            SIG_TOOL_DISPLAY,
+            REPL_TOOL_DISPLAY_REMOVED,
+            "工具页屏幕与显示入口",
+        )?;
+        logs.push("✓ [A2] main.js: 已从工具页导航移除「屏幕与显示」".into());
+    }
+
+    // 7. 「工具」页左侧「电脑清理」「开机加速」移除（同属一个 nav-group，两者都移除时连同空分组一起消除）
+    if ui.tool_cleaner == UiAction::Remove || ui.tool_boot_boost == UiAction::Remove {
+        let orig_group = [
+            b",{items:[".as_slice(),
+            SIG_TOOL_CLEANUP_ITEM,
+            b",".as_slice(),
+            SIG_TOOL_SPEEDUP_ITEM,
+            b"]}".as_slice(),
+        ]
+        .concat();
+
+        let mut kept: Vec<&[u8]> = Vec::new();
+        if ui.tool_cleaner != UiAction::Remove {
+            kept.push(SIG_TOOL_CLEANUP_ITEM);
+        }
+        if ui.tool_boot_boost != UiAction::Remove {
+            kept.push(SIG_TOOL_SPEEDUP_ITEM);
+        }
+
+        let mut repl_group = Vec::new();
+        if !kept.is_empty() {
+            repl_group.extend_from_slice(b",{items:[");
+            for (i, item) in kept.iter().enumerate() {
+                if i > 0 {
+                    repl_group.push(b',');
+                }
+                repl_group.extend_from_slice(item);
+            }
+            repl_group.extend_from_slice(b"]}");
+        }
+
+        bytes::replace_unique(
+            data,
+            &orig_group,
+            &repl_group,
+            "工具页电脑清理与开机加速分组",
+        )?;
+        if ui.tool_cleaner == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已从工具页导航移除「电脑清理」".into());
+        }
+        if ui.tool_boot_boost == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已从工具页导航移除「开机加速」".into());
+        }
+    }
+
+    Ok(logs)
+}
+
+pub fn apply(version_dir: &Path, ui: &UiConfig) -> Result<Vec<String>> {
+    let path = version_dir.join(MAIN_JS_REL);
+    if !path.is_file() {
+        bail!("未找到前端脚本: {}", path.display());
+    }
+
+    if !ui.any_web_remove() {
+        return revert(version_dir);
+    }
+
+    let mut data = backup::read_clean_baseline(&path)?;
+    let logs = patch_main_js_bytes(&mut data, ui)?;
+    backup::write_file_atomic(&path, &data)?;
+    Ok(logs)
+}
+
+pub fn revert(version_dir: &Path) -> Result<Vec<String>> {
+    let path = version_dir.join(MAIN_JS_REL);
+    if backup::restore_backup_if_exists(&path)? {
+        Ok(vec![format!("✓ [A2] 已从 .orig.bak 还原: {}", path.display())])
+    } else {
+        Ok(Vec::new())
+    }
+}

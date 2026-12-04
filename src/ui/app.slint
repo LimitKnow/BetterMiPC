@@ -1,0 +1,607 @@
+import { ScrollView } from "std-widgets.slint";
+
+component ModeSegment inherits Rectangle {
+    in property <string> opt0: "保留";
+    in property <string> opt1: "隐藏";
+    in property <string> opt2: "移除";
+    in-out property <int> value: 2;
+    callback changed(int);
+
+    height: 30px;
+    width: 192px;
+    border-radius: 7px;
+    background: #141923;
+    border-width: 1px;
+    border-color: #2b3446;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 5px;
+            background: root.value == 0 ? #334155 : transparent;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = 0; root.changed(0); }
+            }
+            Text {
+                text: root.opt0;
+                font-size: 12px;
+                color: root.value == 0 ? #f8fafc : #94a3b8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 5px;
+            background: root.value == 1 ? #2563eb : transparent;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = 1; root.changed(1); }
+            }
+            Text {
+                text: root.opt1;
+                font-size: 12px;
+                color: root.value == 1 ? #ffffff : #94a3b8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 5px;
+            background: root.value == 2 ? #0ea5e9 : transparent;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = 2; root.changed(2); }
+            }
+            Text {
+                text: root.opt2;
+                font-size: 12px;
+                color: root.value == 2 ? #ffffff : #94a3b8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component OptionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> desc;
+    in property <string> opt0: "保留";
+    in property <string> opt1: "隐藏";
+    in property <string> opt2: "移除";
+    in-out property <int> value: 2;
+    callback changed(int);
+
+    height: 54px;
+    border-radius: 9px;
+    background: #1b2230;
+    border-width: 1px;
+    border-color: #273144;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.title;
+                font-size: 13px;
+                font-weight: 600;
+                color: #f1f5f9;
+                overflow: elide;
+            }
+            Text {
+                text: root.desc;
+                font-size: 11px;
+                color: #8b9bb4;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ModeSegment {
+                opt0: root.opt0;
+                opt1: root.opt1;
+                opt2: root.opt2;
+                value <=> root.value;
+                changed(v) => { root.changed(v); }
+            }
+        }
+    }
+}
+
+component PillButton inherits Rectangle {
+    in property <string> label;
+    in property <color> bg: #263145;
+    in property <color> fg: #e2e8f0;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 7px;
+    background: root.active ? #2563eb : (ta.has-hover ? root.bg.brighter(0.15) : root.bg);
+    border-width: 1px;
+    border-color: root.active ? #60a5fa : #334155;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.active ? #ffffff : root.fg;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "BetterMiPC · 小米电脑管家 6.0 精简与美化工具 (A1+A2+A3+B1+B2)";
+    preferred-width: 820px;
+    preferred-height: 700px;
+    min-width: 740px;
+    min-height: 600px;
+    background: #10151f;
+    default-font-family: "Microsoft YaHei UI";
+
+    in-out property <int> active-tab: 0;
+    in-out property <string> target-dir: "自动探测中...";
+    in-out property <string> status-badge: "未检测";
+    in-out property <string> log-text: "就绪。默认已载入推荐配置（12 处界面全部移除 + 冗余服务 B2 永久移除，核心互联三件套已锁定保护）。";
+    in-out property <bool> busy: false;
+
+    // 12 处界面三态 (0=保留, 1=隐藏, 2=移除)
+    in-out property <int> ui-top-app-store: 2;
+    in-out property <int> ui-top-migrate: 2;
+    in-out property <int> ui-nav-feedback: 2;
+    in-out property <int> ui-home-banner: 2;
+    in-out property <int> ui-home-cleaner: 2;
+    in-out property <int> ui-home-boot-boost: 2;
+    in-out property <int> ui-home-driver: 2;
+    in-out property <int> ui-home-perf-mode: 2;
+    in-out property <int> ui-cc-perf-mode: 2;
+    in-out property <int> ui-tool-display: 2;
+    in-out property <int> ui-tool-cleaner: 2;
+    in-out property <int> ui-tool-boot-boost: 2;
+
+    // 10 组后台服务/插件三态 (0=保留, 1=B1禁用, 2=B2移除)
+    in-out property <int> svc-cleaner-boost: 2;
+    in-out property <int> svc-net-protect: 2;
+    in-out property <int> svc-app-store: 2;
+    in-out property <int> svc-aux-plugins: 2;
+    in-out property <int> svc-audio-cast: 2;
+    in-out property <int> svc-camera-stream: 2;
+    in-out property <int> svc-dist-handoff: 2;
+    in-out property <int> svc-osd: 0;
+    in-out property <int> svc-anti-resurrect: 2;
+    in-out property <int> svc-disk-cleanup: 2;
+
+    callback pick-dir();
+    callback refresh-status();
+    callback preset-recommended();
+    callback preset-hide();
+    callback preset-keep();
+    callback apply-clicked();
+    callback revert-clicked();
+    callback purge-vault-clicked();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // 顶部状态栏
+        Rectangle {
+            height: 76px;
+            border-radius: 12px;
+            background: #171e2b;
+            border-width: 1px;
+            border-color: #283347;
+
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 12px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "BetterMiPC · 小米电脑管家 6.0 精简美化";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: #f8fafc;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            height: 22px;
+                            border-radius: 6px;
+                            background: #1e3a5f;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: root.status-badge;
+                                    font-size: 11px;
+                                    color: #93c5fd;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "目标路径: " + root.target-dir;
+                        font-size: 11px;
+                        color: #94a3b8;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+                    PillButton {
+                        label: "选择目录";
+                        clicked => { root.pick-dir(); }
+                    }
+                    PillButton {
+                        label: "刷新状态";
+                        clicked => { root.refresh-status(); }
+                    }
+                }
+            }
+        }
+
+        // 导航 Tab + 快捷预设条
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 6px;
+                PillButton {
+                    label: "1. 界面精简 (12 项)";
+                    active: root.active-tab == 0;
+                    clicked => { root.active-tab = 0; }
+                }
+                PillButton {
+                    label: "2. 后台服务移除 (B1/B2)";
+                    active: root.active-tab == 1;
+                    clicked => { root.active-tab = 1; }
+                }
+                PillButton {
+                    label: "3. 执行日志与保险箱";
+                    active: root.active-tab == 2;
+                    clicked => { root.active-tab = 2; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                PillButton {
+                    label: "推荐全移除";
+                    bg: #1e3a5f;
+                    fg: #bae6fd;
+                    clicked => { root.preset-recommended(); }
+                }
+                PillButton {
+                    label: "保守全隐藏";
+                    clicked => { root.preset-hide(); }
+                }
+                PillButton {
+                    label: "全部保留";
+                    clicked => { root.preset-keep(); }
+                }
+            }
+        }
+
+        // 主内容区
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 12px;
+            background: #141a25;
+            border-width: 1px;
+            border-color: #242e40;
+            clip: true;
+
+            // TAB 0: 12 处界面精简
+            if root.active-tab == 0: ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "主界面元素（隐藏 = A1 自适应重排，移除 = A2 源码/轮询剔除 + A1 重排）";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #60a5fa;
+                    }
+
+                    OptionRow {
+                        title: "右上角「应用商店」按钮";
+                        desc: "移除模式同步停掉启动时的应用商店安装状态查询";
+                        value <=> root.ui-top-app-store;
+                    }
+                    OptionRow {
+                        title: "右上角「换机助手」按钮";
+                        desc: "自动隐藏孤立分割线；两者都关闭时自动收起右侧按钮栏";
+                        value <=> root.ui-top-migrate;
+                    }
+                    OptionRow {
+                        title: "左侧栏底部「反馈」导航";
+                        desc: "自动去掉「互联」下方悬空分割线，仅保留首页 / 工具 / 互联";
+                        value <=> root.ui-nav-feedback;
+                    }
+                    OptionRow {
+                        title: "首页左上「换机助手」轮播卡片";
+                        desc: "移除模式彻底停掉 5s 轮播定时器与激活时间查询";
+                        value <=> root.ui-home-banner;
+                    }
+                    OptionRow {
+                        title: "首页中上「垃圾清理 / 正在扫描」卡片";
+                        desc: "移除模式同步由 A3 阻断后台启动清理扫描与低空间提醒";
+                        value <=> root.ui-home-cleaner;
+                    }
+                    OptionRow {
+                        title: "首页左下「开机加速」卡片";
+                        desc: "移除模式彻底停掉开机加速扫描，底行自动重排为对称大卡片";
+                        value <=> root.ui-home-boot-boost;
+                    }
+                    OptionRow {
+                        title: "首页中下「驱动管理」卡片";
+                        desc: "移除模式彻底消除「从服务器获取信息失败」并停掉驱动订阅";
+                        value <=> root.ui-home-driver;
+                    }
+                    OptionRow {
+                        title: "首页电池卡片内「性能模式」四按钮区";
+                        desc: "保留顶部电量与渐变进度条，自动收紧为优雅紧凑的顶部状态横幅";
+                        value <=> root.ui-home-perf-mode;
+                    }
+
+                    Rectangle { height: 6px; }
+                    Text {
+                        text: "控制中心浮窗（A3 WPF BAML 折叠 + 窗口高度 568px → 468px 自动收紧）";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #38bdf8;
+                    }
+
+                    OptionRow {
+                        title: "控制中心「电池性能模式」整个卡片";
+                        desc: "隐藏 = BAML 折叠 + 高度收紧不留黑边；移除 = 额外通过 IL 桩彻底停用性能模式初始化";
+                        value <=> root.ui-cc-perf-mode;
+                    }
+
+                    Rectangle { height: 6px; }
+                    Text {
+                        text: "工具页左侧导航入口（隐藏 = A1 隐藏并自动折叠空分组，移除 = A2 从工具页路由数组彻底剔除）";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #a78bfa;
+                    }
+
+                    OptionRow {
+                        title: "工具页「屏幕与显示」入口";
+                        desc: "隐藏/移除工具页左侧的屏幕与显示入口，避免残留空白分组间距";
+                        value <=> root.ui-tool-display;
+                    }
+                    OptionRow {
+                        title: "工具页「电脑清理」入口";
+                        desc: "与开机加速同属一个分组；两者均关闭时自动折叠整个分组不留空行";
+                        value <=> root.ui-tool-cleaner;
+                    }
+                    OptionRow {
+                        title: "工具页「开机加速」入口";
+                        desc: "若上次停留在该页，进入工具页时自动切换至「设备互联」避免停在失效页";
+                        value <=> root.ui-tool-boot-boost;
+                    }
+                }
+            }
+
+            // TAB 1: B1 / B2 后台服务与插件
+            if root.active-tab == 1: ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+
+                    // 绿色白名单锁定提示条
+                    Rectangle {
+                        height: 48px;
+                        border-radius: 9px;
+                        background: #0f2922;
+                        border-width: 1px;
+                        border-color: #15803d;
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: "🔒 核心互联硬编码保护白名单（任何模式下绝不禁用或删除）";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: #4ade80;
+                            }
+                            Text {
+                                text: "妙享桌面 · 小米互传 · 跨端剪贴板（MiService / micont_service / XiaomiService / XiaomiHost / XiaomiClipboard / MiSmartShareHost / MiScreenShare / MiDropTransfer）";
+                                font-size: 10.5px;
+                                color: #86efac;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    OptionRow {
+                        title: "垃圾清理 & 开机加速插件套件";
+                        desc: "Plugins 下的 PluginJunkCleaner / CleanerEngine / PluginSystemBoost / bootacc";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-cleaner-boost;
+                    }
+                    OptionRow {
+                        title: "网络防护内核驱动 (netfilter2)";
+                        desc: "停止/永久卸载 netfilter2 服务与驱动 + PluginNetProtect.dll";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-net-protect;
+                    }
+                    OptionRow {
+                        title: "小米应用商店 / 腾讯应用宝 / 换机助手";
+                        desc: "XaAppStore.exe / PcyybAssistant.exe / AndrowsInstaller.exe / MiMigrateCSharp.dll";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-app-store;
+                    }
+                    OptionRow {
+                        title: "辅助修复插件与开机宿主计划任务";
+                        desc: "禁用/删除 \\XiaomiPCHostTask 计划任务 + PluginAppRepair / AppRecovery / ECLog";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-aux-plugins;
+                    }
+                    OptionRow {
+                        title: "音频流转 / 妙播服务";
+                        desc: "MiPlayCastService / MAFSvr / MiPCAudio.exe 及虚拟音频驱动（保留静态导入 DLL）";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-audio-cast;
+                    }
+                    OptionRow {
+                        title: "跨设备虚拟相机与远程串流服务";
+                        desc: "MiDistributedCameraBroker / mistreamservice.exe 及虚拟相机驱动";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-camera-stream;
+                    }
+                    OptionRow {
+                        title: "应用接力与分布式文件虚拟盘 / SMB 共享";
+                        desc: "handoff_service / dist_service / DistributedService / SambaServer（保留核心互联 SDK）";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-dist-handoff;
+                    }
+                    OptionRow {
+                        title: "桌面快捷键 / 亮度音量 OSD 提示（默认保留）";
+                        desc: "OSDLauncher.exe / OSDUtility.exe，若不需要屏幕指示浮标可禁用或移除";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-osd;
+                    }
+                    OptionRow {
+                        title: "防复活与去自动更新 (A3 + FixServiceTool)";
+                        desc: "A3 IL 阻断自动更新覆盖补丁 + 拦截/移除 FixServiceTool 自检重装";
+                        opt1: "B1 禁用";
+                        opt2: "B2 移除";
+                        value <=> root.svc-anti-resurrect;
+                    }
+                    OptionRow {
+                        title: "大体积安装包与旧版本目录清理 (约 400MB)";
+                        desc: "仅 B2 生效：移出 MiService2_Setup.exe (271MB)、runtime (59MB) 与旧版 5.3.2.401";
+                        opt1: "B1 跳过";
+                        opt2: "B2 清理";
+                        value <=> root.svc-disk-cleanup;
+                    }
+                }
+            }
+
+            // TAB 2: 操作日志与保险箱管理
+            if root.active-tab == 2: VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "执行日志（所有修改均有 .orig.bak / .reg / .xml 与隔离保险箱备份，可随时无损还原）";
+                        font-size: 12px;
+                        color: #94a3b8;
+                        vertical-alignment: center;
+                    }
+                    PillButton {
+                        label: "清空保险箱释放空间";
+                        bg: #451a24;
+                        fg: #fda4af;
+                        clicked => { root.purge-vault-clicked(); }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 8px;
+                    background: #0b0f17;
+                    border-width: 1px;
+                    border-color: #1f2937;
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        VerticalLayout {
+                            padding: 12px;
+                            Text {
+                                text: root.log-text;
+                                font-size: 12px;
+                                color: #cbd5e1;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部主操作栏
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            Text {
+                text: root.busy ? "正在执行修改，请稍候..." : "提示：建议应用后重新启动小米电脑管家查看精简后的首页与控制中心效果";
+                font-size: 11.5px;
+                color: #94a3b8;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                PillButton {
+                    label: "一键完整还原";
+                    bg: #3b232a;
+                    fg: #fecdd3;
+                    clicked => { if (!root.busy) { root.revert-clicked(); } }
+                }
+                PillButton {
+                    label: "立即应用修改";
+                    bg: #2563eb;
+                    fg: #ffffff;
+                    clicked => { if (!root.busy) { root.apply-clicked(); } }
+                }
+            }
+        }
+    }
+}

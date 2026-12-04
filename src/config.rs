@@ -1,0 +1,379 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// 单个被圈中界面元素的处理模式：保留 / 隐藏 / 移除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiAction {
+    #[default]
+    Keep,
+    /// 隐藏模式：主界面由 A1 外挂 CSS/JS 隐藏并自适应重排；控制中心由 A3 BAML 折叠并收紧高度。
+    Hide,
+    /// 移除模式：主界面由 A2 从 main.js 源码/路由/轮询移除（配合 A1 重排）+ A3 停掉对应后台订阅；
+    /// 控制中心额外由 A3 IL 补丁停掉性能模式初始化与轮询。
+    Remove,
+}
+
+impl UiAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Hide => "hide",
+            Self::Remove => "remove",
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Hide,
+            2 => Self::Remove,
+            _ => Self::Keep,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Keep => 0,
+            Self::Hide => 1,
+            Self::Remove => 2,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Keep)
+    }
+
+    pub fn is_remove(self) -> bool {
+        matches!(self, Self::Remove)
+    }
+}
+
+/// 单个后台服务/插件组的处理模式：保留 / B1 逻辑禁用 / B2 物理永久移除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceMode {
+    #[default]
+    Keep,
+    /// B1：停止并禁用 Windows 服务/计划任务，IFEO 拦截冗余进程，保留磁盘文件。
+    DisableB1,
+    /// B2：全组预检并校验 .reg/.xml 备份后永久删除服务与计划任务、移出对应插件/EXE/大体积残留（暂跳过不可逆驱动存储卸载以保 100% 可回滚）。
+    RemoveB2,
+}
+
+impl ServiceMode {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::DisableB1,
+            2 => Self::RemoveB2,
+            _ => Self::Keep,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Keep => 0,
+            Self::DisableB1 => 1,
+            Self::RemoveB2 => 2,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Keep)
+    }
+}
+
+fn default_ui_remove() -> UiAction {
+    UiAction::Remove
+}
+
+/// 全部 12 处截图圈中界面的独立开关（主界面 8 项 + 工具页 3 项 + 控制中心 1 项）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// 图1 右上角「应用商店」按钮
+    pub top_app_store: UiAction,
+    /// 图1 右上角「换机助手」按钮
+    pub top_migrate: UiAction,
+    /// 图1 左侧栏「反馈」导航（含自动清除悬空分割线）
+    pub nav_feedback: UiAction,
+    /// 图1 首页左上「换机助手」轮播卡片
+    pub home_banner: UiAction,
+    /// 图1 首页中上「垃圾清理 / 正在扫描」卡片
+    pub home_cleaner: UiAction,
+    /// 图1 首页左下「开机加速」卡片
+    pub home_boot_boost: UiAction,
+    /// 图1 首页中下「驱动管理」卡片
+    pub home_driver: UiAction,
+    /// 图1 首页电池卡片内「性能模式」四按钮区（保留电量与进度条并收紧为优雅横幅）
+    pub home_perf_mode: UiAction,
+    /// 图2 控制中心浮窗「电池性能模式」卡片（含窗口高度 568→468 自动收紧）
+    pub cc_perf_mode: UiAction,
+    /// 图3 工具页左侧「屏幕与显示」入口
+    #[serde(default = "default_ui_remove")]
+    pub tool_display: UiAction,
+    /// 图3 工具页左侧「电脑清理」入口
+    #[serde(default = "default_ui_remove")]
+    pub tool_cleaner: UiAction,
+    /// 图3 工具页左侧「开机加速」入口
+    #[serde(default = "default_ui_remove")]
+    pub tool_boot_boost: UiAction,
+}
+
+impl UiConfig {
+    pub fn all_keep() -> Self {
+        Self {
+            top_app_store: UiAction::Keep,
+            top_migrate: UiAction::Keep,
+            nav_feedback: UiAction::Keep,
+            home_banner: UiAction::Keep,
+            home_cleaner: UiAction::Keep,
+            home_boot_boost: UiAction::Keep,
+            home_driver: UiAction::Keep,
+            home_perf_mode: UiAction::Keep,
+            cc_perf_mode: UiAction::Keep,
+            tool_display: UiAction::Keep,
+            tool_cleaner: UiAction::Keep,
+            tool_boot_boost: UiAction::Keep,
+        }
+    }
+
+    pub fn all_hide() -> Self {
+        Self {
+            top_app_store: UiAction::Hide,
+            top_migrate: UiAction::Hide,
+            nav_feedback: UiAction::Hide,
+            home_banner: UiAction::Hide,
+            home_cleaner: UiAction::Hide,
+            home_boot_boost: UiAction::Hide,
+            home_driver: UiAction::Hide,
+            home_perf_mode: UiAction::Hide,
+            cc_perf_mode: UiAction::Hide,
+            tool_display: UiAction::Hide,
+            tool_cleaner: UiAction::Hide,
+            tool_boot_boost: UiAction::Hide,
+        }
+    }
+
+    pub fn all_remove() -> Self {
+        Self {
+            top_app_store: UiAction::Remove,
+            top_migrate: UiAction::Remove,
+            nav_feedback: UiAction::Remove,
+            home_banner: UiAction::Remove,
+            home_cleaner: UiAction::Remove,
+            home_boot_boost: UiAction::Remove,
+            home_driver: UiAction::Remove,
+            home_perf_mode: UiAction::Remove,
+            cc_perf_mode: UiAction::Remove,
+            tool_display: UiAction::Remove,
+            tool_cleaner: UiAction::Remove,
+            tool_boot_boost: UiAction::Remove,
+        }
+    }
+
+    pub fn any_web_active(&self) -> bool {
+        self.top_app_store.is_active()
+            || self.top_migrate.is_active()
+            || self.nav_feedback.is_active()
+            || self.home_banner.is_active()
+            || self.home_cleaner.is_active()
+            || self.home_boot_boost.is_active()
+            || self.home_driver.is_active()
+            || self.home_perf_mode.is_active()
+            || self.tool_display.is_active()
+            || self.tool_cleaner.is_active()
+            || self.tool_boot_boost.is_active()
+    }
+
+    pub fn any_web_remove(&self) -> bool {
+        self.top_app_store.is_remove()
+            || self.top_migrate.is_remove()
+            || self.nav_feedback.is_remove()
+            || self.home_banner.is_remove()
+            || self.home_cleaner.is_remove()
+            || self.home_boot_boost.is_remove()
+            || self.home_driver.is_remove()
+            || self.home_perf_mode.is_remove()
+            || self.tool_display.is_remove()
+            || self.tool_cleaner.is_remove()
+            || self.tool_boot_boost.is_remove()
+    }
+}
+
+/// 后台服务、插件与残留清理分组配置（妙享桌面 / 小米互传 / 跨端剪贴板受硬编码白名单保护）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// 垃圾清理 + 开机加速插件（Plugins\PluginJunkCleaner / CleanerEngine / PluginSystemBoost / bootacc）
+    pub cleaner_boost: ServiceMode,
+    /// 网络防护内核驱动与插件（netfilter2 服务/驱动 + PluginNetProtect.dll）
+    pub net_protect: ServiceMode,
+    /// 小米应用商店 + 腾讯应用宝 + 换机助手模块（XaAppStore / PcyybAssistant / AndrowsInstaller / MiMigrateCSharp）
+    pub app_store_bundle: ServiceMode,
+    /// 辅助修复/检测插件与开机计划任务（\XiaomiPCHostTask + PluginAppRepair / AppRecovery / CheckExplorer / ECLog）
+    pub aux_plugins_task: ServiceMode,
+    /// 音频流转 / 妙播服务（MiPlayCastService / MAFSvr / MiPCAudio）
+    pub audio_cast: ServiceMode,
+    /// 跨设备虚拟相机与远程串流（MiDistributedCameraBroker / mistreamservice）
+    pub camera_stream: ServiceMode,
+    /// 应用接力与分布式文件虚拟盘/SMB（handoff_service / dist_service / DistributedService / SambaServer）
+    pub dist_handoff: ServiceMode,
+    /// 桌面快捷键/亮度音量 OSD 提示（OSDLauncher / OSDUtility）
+    pub osd: ServiceMode,
+    /// 防复活与去干扰（A3 禁自动更新 + 屏蔽 FixServiceTool 自检 + 禁磁盘低空间弹窗）
+    pub anti_resurrect: ServiceMode,
+    /// 磁盘大体积安装包残留与旧版本目录清理（MiService2_Setup 271MB + runtime 59MB + 旧版 5.3.2.401）
+    pub disk_cleanup: ServiceMode,
+}
+
+impl ServiceConfig {
+    pub fn all_keep() -> Self {
+        Self {
+            cleaner_boost: ServiceMode::Keep,
+            net_protect: ServiceMode::Keep,
+            app_store_bundle: ServiceMode::Keep,
+            aux_plugins_task: ServiceMode::Keep,
+            audio_cast: ServiceMode::Keep,
+            camera_stream: ServiceMode::Keep,
+            dist_handoff: ServiceMode::Keep,
+            osd: ServiceMode::Keep,
+            anti_resurrect: ServiceMode::Keep,
+            disk_cleanup: ServiceMode::Keep,
+        }
+    }
+
+    pub fn conservative_b1() -> Self {
+        Self {
+            cleaner_boost: ServiceMode::DisableB1,
+            net_protect: ServiceMode::DisableB1,
+            app_store_bundle: ServiceMode::DisableB1,
+            aux_plugins_task: ServiceMode::DisableB1,
+            audio_cast: ServiceMode::DisableB1,
+            camera_stream: ServiceMode::DisableB1,
+            dist_handoff: ServiceMode::DisableB1,
+            osd: ServiceMode::Keep,
+            anti_resurrect: ServiceMode::DisableB1,
+            disk_cleanup: ServiceMode::Keep,
+        }
+    }
+
+    pub fn recommended_b2() -> Self {
+        Self {
+            cleaner_boost: ServiceMode::RemoveB2,
+            net_protect: ServiceMode::RemoveB2,
+            app_store_bundle: ServiceMode::RemoveB2,
+            aux_plugins_task: ServiceMode::RemoveB2,
+            audio_cast: ServiceMode::RemoveB2,
+            camera_stream: ServiceMode::RemoveB2,
+            dist_handoff: ServiceMode::RemoveB2,
+            osd: ServiceMode::Keep,
+            anti_resurrect: ServiceMode::RemoveB2,
+            disk_cleanup: ServiceMode::RemoveB2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlimmerConfig {
+    pub ui: UiConfig,
+    pub services: ServiceConfig,
+    /// 是否跳过真实系统的 sc/schtasks/注册表操作（用于离线目录沙盒测试）
+    #[serde(default)]
+    pub files_only: bool,
+}
+
+impl Default for SlimmerConfig {
+    fn default() -> Self {
+        Self::recommended_remove()
+    }
+}
+
+impl SlimmerConfig {
+    /// 推荐方案：全部 12 处界面「移除」(A1美化 + A2源码剔除 + A3控制中心/后台IL裁剪)，
+    /// 不需要的后台服务/插件执行 B2 永久移除，严格保留妙享桌面/小米互传/跨端剪贴板。
+    pub fn recommended_remove() -> Self {
+        Self {
+            ui: UiConfig::all_remove(),
+            services: ServiceConfig::recommended_b2(),
+            files_only: false,
+        }
+    }
+
+    /// 保守方案：全部 12 处界面「隐藏」(A1 + A3-BAML)，后台服务执行 B1 逻辑禁用，不删任何文件。
+    pub fn conservative_hide() -> Self {
+        Self {
+            ui: UiConfig::all_hide(),
+            services: ServiceConfig::conservative_b1(),
+            files_only: false,
+        }
+    }
+
+    /// 全部保留（等同还原）
+    pub fn all_keep() -> Self {
+        Self {
+            ui: UiConfig::all_keep(),
+            services: ServiceConfig::all_keep(),
+            files_only: false,
+        }
+    }
+
+    pub fn load_from_file(path: &Path) -> anyhow::Result<Self> {
+        crate::infra::backup::ensure_no_reparse_point(path)?;
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()> {
+        let raw = serde_json::to_string_pretty(self)?;
+        crate::infra::backup::write_file_atomic(path, raw.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// 绝对保护白名单说明（供 UI 展示与运行时双重防呆校验）。
+pub const PROTECTED_SERVICES: &[&str] = &[
+    "MiService",
+    "micont_service",
+    "XiaomiService",
+    "MiDeviceService",
+];
+
+pub const PROTECTED_RELATIVE_FILES: &[&str] = &[
+    "XiaomiPCManager.exe",
+    "XiaomiPCManager.dll",
+    "XiaomiHost.exe",
+    "XiaomiClipboard.exe",
+    "XiaomiClipboard.dll",
+    r"MiSmartShare\MiSmartShareHost.exe",
+    r"MiSmartShare\MiSmartShareDevice.exe",
+    r"MiSmartShare\MiScreenShare.exe",
+    r"MiSmartShare\MiDropTransfer.dll",
+    r"MiSmartShare\MiDropShellExt.dll",
+    r"MiSmartShare\micont_service.exe",
+    r"MiSmartShare\micont_rtm.dll",
+    r"MiSmartShare\MiSmartShareDLL.dll",
+    r"MiSmartShare\MiSmartShareClrWrapper.dll",
+    r"MiSmartShare\MiSSO.dll",
+    r"MiSmartShare\OneTrackDll.dll",
+    r"MiSmartShare\MiEventTrack.dll",
+    r"MiSmartShare\Update.dll",
+    r"MiSmartShare\MiPlayPCAudioDll.dll",
+    r"MiSmartShare\MiDistributedCamera.dll",
+    r"MiSmartShare\MiDistributedFileServer.dll",
+    r"MiSmartShare\MiDistributedAudio.dll",
+    r"MiSmartShare\dist_handoff_sys_sdk.dll",
+    r"MiSmartShare\dist_data_sdk.dll",
+    r"MiSmartShare\lyra_dist_srv_sdk.dll",
+    r"MiSmartShare\dist_hw_srv_sdk.dll",
+];
+
+pub fn is_protected_service(name: &str) -> bool {
+    PROTECTED_SERVICES
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(name))
+}
+
+pub fn is_protected_rel_path(rel: &str) -> bool {
+    let norm = rel.replace('/', "\\");
+    PROTECTED_RELATIVE_FILES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&norm))
+}

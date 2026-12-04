@@ -1,0 +1,19 @@
+# Rust build outputs
+/target/
+
+# Local packaged release binaries (upload to GitHub Releases instead of committing to Git)
+/dist/
+
+# Backup / temp files
+*.orig.bak
+*.bettermipc.tmp
+*.slimmer.tmp
+*.log
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
