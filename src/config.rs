@@ -86,7 +86,7 @@ fn default_ui_remove() -> UiAction {
     UiAction::Remove
 }
 
-/// 全部 12 处截图圈中界面的独立开关（主界面 8 项 + 工具页 3 项 + 控制中心 1 项）。
+/// 全部 13 处界面元素的独立开关（主界面 9 项 + 工具页 3 项 + 控制中心 1 项）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiConfig {
     /// 图1 右上角「应用商店」按钮
@@ -105,6 +105,9 @@ pub struct UiConfig {
     pub home_driver: UiAction,
     /// 图1 首页电池卡片内「性能模式」四按钮区（保留电量与进度条并收紧为优雅横幅）
     pub home_perf_mode: UiAction,
+    /// 首页顶部「电池状态 / 电量进度」整张卡片（默认保留，台式机常显示 255% 适合移除）
+    #[serde(default)]
+    pub home_battery: UiAction,
     /// 图2 控制中心浮窗「电池性能模式」卡片（含窗口高度 568→468 自动收紧）
     pub cc_perf_mode: UiAction,
     /// 图3 工具页左侧「屏幕与显示」入口
@@ -129,6 +132,7 @@ impl UiConfig {
             home_boot_boost: UiAction::Keep,
             home_driver: UiAction::Keep,
             home_perf_mode: UiAction::Keep,
+            home_battery: UiAction::Keep,
             cc_perf_mode: UiAction::Keep,
             tool_display: UiAction::Keep,
             tool_cleaner: UiAction::Keep,
@@ -146,6 +150,7 @@ impl UiConfig {
             home_boot_boost: UiAction::Hide,
             home_driver: UiAction::Hide,
             home_perf_mode: UiAction::Hide,
+            home_battery: UiAction::Hide,
             cc_perf_mode: UiAction::Hide,
             tool_display: UiAction::Hide,
             tool_cleaner: UiAction::Hide,
@@ -163,11 +168,26 @@ impl UiConfig {
             home_boot_boost: UiAction::Remove,
             home_driver: UiAction::Remove,
             home_perf_mode: UiAction::Remove,
+            home_battery: UiAction::Remove,
             cc_perf_mode: UiAction::Remove,
             tool_display: UiAction::Remove,
             tool_cleaner: UiAction::Remove,
             tool_boot_boost: UiAction::Remove,
         }
+    }
+
+    /// 通用推荐隐藏（默认保留首页电池状态卡片以兼容笔记本；台式机可单独设为隐藏或移除）
+    pub fn recommended_hide() -> Self {
+        let mut cfg = Self::all_hide();
+        cfg.home_battery = UiAction::Keep;
+        cfg
+    }
+
+    /// 通用推荐移除（默认保留首页电池状态卡片以兼容笔记本；台式机可单独设为移除）
+    pub fn recommended_remove() -> Self {
+        let mut cfg = Self::all_remove();
+        cfg.home_battery = UiAction::Keep;
+        cfg
     }
 
     pub fn any_web_active(&self) -> bool {
@@ -179,6 +199,7 @@ impl UiConfig {
             || self.home_boot_boost.is_active()
             || self.home_driver.is_active()
             || self.home_perf_mode.is_active()
+            || self.home_battery.is_active()
             || self.tool_display.is_active()
             || self.tool_cleaner.is_active()
             || self.tool_boot_boost.is_active()
@@ -193,6 +214,7 @@ impl UiConfig {
             || self.home_boot_boost.is_remove()
             || self.home_driver.is_remove()
             || self.home_perf_mode.is_remove()
+            || self.home_battery.is_remove()
             || self.tool_display.is_remove()
             || self.tool_cleaner.is_remove()
             || self.tool_boot_boost.is_remove()
@@ -287,20 +309,20 @@ impl Default for SlimmerConfig {
 }
 
 impl SlimmerConfig {
-    /// 推荐方案：全部 12 处界面「移除」(A1美化 + A2源码剔除 + A3控制中心/后台IL裁剪)，
+    /// 推荐方案：默认移除 12 处通用冗余界面（保留首页电池卡，台式机可按需移除），
     /// 不需要的后台服务/插件执行 B2 永久移除，严格保留妙享桌面/小米互传/跨端剪贴板。
     pub fn recommended_remove() -> Self {
         Self {
-            ui: UiConfig::all_remove(),
+            ui: UiConfig::recommended_remove(),
             services: ServiceConfig::recommended_b2(),
             files_only: false,
         }
     }
 
-    /// 保守方案：全部 12 处界面「隐藏」(A1 + A3-BAML)，后台服务执行 B1 逻辑禁用，不删任何文件。
+    /// 保守方案：默认隐藏 12 处通用冗余界面（保留首页电池卡，台式机可按需隐藏），后台服务执行 B1 逻辑禁用，不删任何文件。
     pub fn conservative_hide() -> Self {
         Self {
-            ui: UiConfig::all_hide(),
+            ui: UiConfig::recommended_hide(),
             services: ServiceConfig::conservative_b1(),
             files_only: false,
         }

@@ -31,6 +31,7 @@ fn build_js_with_config(ui: &UiConfig) -> String {
         "home_boot_boost": ui.home_boot_boost.as_str(),
         "home_driver": ui.home_driver.as_str(),
         "home_perf_mode": ui.home_perf_mode.as_str(),
+        "home_battery": ui.home_battery.as_str(),
         "tool_display": ui.tool_display.as_str(),
         "tool_cleaner": ui.tool_cleaner.as_str(),
         "tool_boot_boost": ui.tool_boot_boost.as_str(),

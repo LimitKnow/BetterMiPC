@@ -19,6 +19,7 @@ fn read_config_from_ui(win: &AppWindow) -> SlimmerConfig {
             home_boot_boost: UiAction::from_index(win.get_ui_home_boot_boost()),
             home_driver: UiAction::from_index(win.get_ui_home_driver()),
             home_perf_mode: UiAction::from_index(win.get_ui_home_perf_mode()),
+            home_battery: UiAction::from_index(win.get_ui_home_battery()),
             cc_perf_mode: UiAction::from_index(win.get_ui_cc_perf_mode()),
             tool_display: UiAction::from_index(win.get_ui_tool_display()),
             tool_cleaner: UiAction::from_index(win.get_ui_tool_cleaner()),
@@ -49,6 +50,7 @@ fn write_config_to_ui(win: &AppWindow, cfg: &SlimmerConfig) {
     win.set_ui_home_boot_boost(cfg.ui.home_boot_boost.to_index());
     win.set_ui_home_driver(cfg.ui.home_driver.to_index());
     win.set_ui_home_perf_mode(cfg.ui.home_perf_mode.to_index());
+    win.set_ui_home_battery(cfg.ui.home_battery.to_index());
     win.set_ui_cc_perf_mode(cfg.ui.cc_perf_mode.to_index());
     win.set_ui_tool_display(cfg.ui.tool_display.to_index());
     win.set_ui_tool_cleaner(cfg.ui.tool_cleaner.to_index());
@@ -144,7 +146,7 @@ fn main() -> anyhow::Result<()> {
         win.on_preset_recommended(move || {
             if let Some(win) = w.upgrade() {
                 write_config_to_ui(&win, &SlimmerConfig::recommended_remove());
-                win.set_log_text("已切换为「推荐：全面移除」预设（12 处圈中界面移除 + B2 永久移除冗余服务，核心互联三件套锁定保护）。".into());
+                win.set_log_text("已切换为「推荐：全面移除」预设（12 处通用冗余界面移除 + B2 永久移除冗余服务；首页电池卡默认保留，台式机可单独设为移除，核心互联三件套锁定保护）。".into());
             }
         });
     }
@@ -154,7 +156,7 @@ fn main() -> anyhow::Result<()> {
         win.on_preset_hide(move || {
             if let Some(win) = w.upgrade() {
                 write_config_to_ui(&win, &SlimmerConfig::conservative_hide());
-                win.set_log_text("已切换为「保守：全隐藏/B1禁用」预设（不修改 main.js 源码、不删除任何文件）。".into());
+                win.set_log_text("已切换为「保守：全隐藏/B1禁用」预设（不修改 main.js 源码、不删除任何文件；首页电池卡默认保留，台式机可单独设为隐藏）。".into());
             }
         });
     }

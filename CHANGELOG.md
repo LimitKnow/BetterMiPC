@@ -2,6 +2,15 @@
 
 All notable changes to **BetterMiPC** will be documented in this file.
 
+## [1.0.1] - 2026-12-04
+
+### Added
+- **新增首页顶部「电池状态 / 电量进度」整张卡片的隐藏/移除控制（`--home-battery`，标注「台式机适合移除」）**：默认保留以兼容笔记本用户；台式机常显示 `255%` 电量，设为隐藏（A1）或移除（A2 剔除 `sB` 组件及电量订阅）后顶行自动收起，底行「小米互传 + 妙享桌面」对称大卡自动铺满主视觉区（界面可定制项扩展至 13 项）。
+
+### Fixed
+- **修复内核驱动 `START_TYPE` 解析失败导致 `netfilter2` 分组报错的问题**：`sc qc` 解析补全内核驱动专用的 `SYSTEM_START`（`system`）与 `BOOT_START`（`boot`）启动类型，并同步扩展服务还原白名单 `validate_safe_start_mode`，避免 B1/B2 处理 `netfilter2` 内核驱动及一键还原时报错或被拦截。
+- **增强内核驱动/服务异步停服与卸载状态等待**：B2 执行 `sc stop` 与 `sc delete` 后增加有界轮询等待，减少内核驱动卸载瞬间误判为「重启待删」的概率。
+
 ## [1.0.0] - 2026-12-04
 
 ### Added

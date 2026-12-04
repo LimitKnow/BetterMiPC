@@ -14,6 +14,7 @@
     home_boot_boost: "keep",
     home_driver: "keep",
     home_perf_mode: "keep",
+    home_battery: "keep",
     tool_display: "keep",
     tool_cleaner: "keep",
     tool_boot_boost: "keep"
@@ -107,7 +108,13 @@
     if (card.querySelector('[class*="cleanup-card--"]')) return "cleaner";
     if (card.querySelector('[class*="carousel-card--"]')) return "banner";
     var text = trimText(card);
-    if (text.indexOf("剩余电量") !== -1 || text.indexOf("已充满") !== -1 || text.indexOf("可用时间") !== -1) {
+    if (
+      text.indexOf("剩余电量") !== -1 ||
+      text.indexOf("已充满") !== -1 ||
+      text.indexOf("可用时间") !== -1 ||
+      text.indexOf("智能充电") !== -1 ||
+      text.indexOf("养护充电") !== -1
+    ) {
       return "battery";
     }
     if (text.indexOf("清理") !== -1 || text.indexOf("垃圾") !== -1) return "cleaner";
@@ -152,8 +159,9 @@
         var hide = false;
         if (kind === "banner") hide = isOff("home_banner");
         else if (kind === "cleaner") hide = isOff("home_cleaner");
+        else if (kind === "battery") hide = isOff("home_battery");
 
-        if (kind === "battery") {
+        if (kind === "battery" && !hide) {
           if (compactBattery) {
             card.setAttribute("data-slim-battery-compact", "1");
           } else {

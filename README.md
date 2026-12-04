@@ -13,7 +13,7 @@
 
 ## 程序界面预览
 
-### 1. 界面精简（12 处独立「保留 / 隐藏 / 移除」控制）
+### 1. 界面精简（13 处独立「保留 / 隐藏 / 移除」控制）
 
 ![界面精简标签页（12 处保留/隐藏/移除控制）](docs/images/gui_ui_tab.png)
 
@@ -29,11 +29,11 @@
 
 ## 核心特性
 
-- **12 处界面元素独立三态控制（`保留` / `隐藏` / `移除`）**
+- **13 处界面元素独立三态控制（`保留` / `隐藏` / `移除`）**
   - **隐藏模式**：前端采用 A1 外挂 CSS/JS 隐藏并自适应重排；控制中心采用 A3 BAML 原生 `Visibility="Collapsed"` + 窗口高度 `568px → 468px` 收紧，零黑底空洞。
   - **移除模式**：前端额外采用 A2 从 `dist/static/js/main.js` 源码级剔除路由、组件与后台轮询定时器；控制中心与后端扫描额外采用 A3 纯 Rust ECMA-335 IL 重定位补丁停用初始化。
 - **自适应自然排版（支持深色 / 浅色双主题）**
-  - 首页去除 4 张冗余卡片与性能模式四按钮后，顶行自动收紧为全宽电池状态横幅，底行自动舒展为「小米互传 + 妙享桌面」对称双大卡；任意部分勾选组合亦自动重算列数与分组间距。
+  - 首页去除 4 张冗余卡片与性能模式四按钮后，顶行自动收紧为全宽电池状态横幅，底行自动舒展为「小米互传 + 妙享桌面」对称双大卡；台式机用户还可将顶部「电池状态卡片」设为隐藏/移除，令双卡自然铺满整个主页，任意部分勾选组合亦自动重算列数与分组间距。
 - **10 组后台服务、驱动与残留双模式治理（`B1 逻辑禁用` / `B2 物理永久移除`）**
   - **B1 逻辑禁用**：停止并禁用服务/计划任务、IFEO 静默拦截冗余进程、将动态插件改名 `.disabled`，不删文件。
   - **B2 物理永久移除**：先完成全组查询与 `.reg`（服务）/ 标准 UTF-16LE `.xml`（计划任务）备份验证后再执行 `sc delete` / `schtasks /Delete`，确认服务与任务实际删除后再将同组冗余组件与大体积安装包移入隔离保险箱（为保证 100% 可回滚，暂跳过不可逆 `pnputil` 驱动存储卸载），并通过 A3 IL 补丁阻断自动更新防覆盖。
@@ -117,41 +117,42 @@ flowchart LR
 
 ### 方式一：图形界面（推荐）
 
-1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.0.exe`。
+1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.1.exe`。
 2. 双击运行并在 UAC 弹窗中点击**「是」**。
-3. 程序默认加载**「推荐：全面移除」**预设（12 处界面项移除 + 冗余服务 B2 移除 + 保留 OSD 与核心互联三件套）；可在「1. 界面精简 (12 项)」与「2. 后台服务移除 (B1/B2)」中逐项微调，或切换为「保守全隐藏」。
+3. 程序默认加载**「推荐：全面移除」**预设（12 处通用界面项移除 + 冗余服务 B2 移除 + 默认保留首页电池卡、OSD 与核心互联三件套；台式机可在「1. 界面精简 (13 项)」中将「首页顶部电池状态卡片」设为移除，或在两页中逐项微调 / 切换「保守全隐藏」）。
 4. 点击右下角**「立即应用修改」**，完成后重新启动小米电脑管家即可生效。
 
 ### 方式二：命令行（CLI）
 
-在管理员终端中运行 `BetterMiPC_CLI_v1.0.0.exe`：
+在管理员终端中运行 `BetterMiPC_CLI_v1.0.1.exe`：
 
 ```powershell
 # 查看当前安装目录与各层补丁状态
-.\BetterMiPC_CLI_v1.0.0.exe status
+.\BetterMiPC_CLI_v1.0.1.exe status
 
 # 一键应用推荐全移除方案 (A1 + A2 + A3 + B2)
-.\BetterMiPC_CLI_v1.0.0.exe apply --preset recommended
+.\BetterMiPC_CLI_v1.0.1.exe apply --preset recommended
 
 # 一键应用保守方案 (全部隐藏 + B1 逻辑禁用，不改 main.js、不删文件)
-.\BetterMiPC_CLI_v1.0.0.exe apply --preset hide
+.\BetterMiPC_CLI_v1.0.1.exe apply --preset hide
 
-# 混合精细定制示例（逐项覆盖隐藏或移除）
-.\BetterMiPC_CLI_v1.0.0.exe apply --preset recommended `
+# 混合精细定制示例（逐项覆盖隐藏或移除；台式机可追加 --home-battery remove）
+.\BetterMiPC_CLI_v1.0.1.exe apply --preset recommended `
+  --home-battery remove `
   --home-perf-mode hide `
   --cc-perf-mode hide `
   --tool-display keep `
   --services b1
 
 # 导出 / 加载 JSON 配置文件
-.\BetterMiPC_CLI_v1.0.0.exe export-config --preset recommended my_profile.json
-.\BetterMiPC_CLI_v1.0.0.exe apply --config my_profile.json
+.\BetterMiPC_CLI_v1.0.1.exe export-config --preset recommended my_profile.json
+.\BetterMiPC_CLI_v1.0.1.exe apply --config my_profile.json
 
 # 一键完整还原所有界面、DLL、服务、计划任务与保险箱文件
-.\BetterMiPC_CLI_v1.0.0.exe revert
+.\BetterMiPC_CLI_v1.0.1.exe revert
 
 # 确认稳定后，永久清空隔离保险箱释放磁盘空间（不可逆）
-.\BetterMiPC_CLI_v1.0.0.exe purge-vault
+.\BetterMiPC_CLI_v1.0.1.exe purge-vault
 ```
 
 > 离线目录沙盒测试可附加 `--dir <副本路径> --files-only --no-kill`，仅对指定副本执行文件级补丁，不触碰真实系统服务。
@@ -160,7 +161,7 @@ flowchart LR
 
 ## 可定制项清单
 
-### 1. 12 处界面元素（每项支持 `保留` / `隐藏` / `移除`）
+### 1. 13 处界面元素（每项支持 `保留` / `隐藏` / `移除`）
 
 | 区域 | 界面项 | CLI 参数 | 说明 |
 |---|---|---|---|
@@ -172,6 +173,7 @@ flowchart LR
 | **首页底行** | 「开机加速」卡片 | `--home-boot-boost` | 移除时停用开机加速扫描与后端订阅 |
 | **首页底行** | 「驱动管理」卡片 | `--home-driver` | 移除时消除“从服务器获取信息失败”与后端订阅 |
 | **首页电池卡** | 性能模式四按钮区 | `--home-perf-mode` | 保留电量与渐变进度条，自动收紧为顶部横幅 |
+| **首页电池卡** | 顶部「电池状态 / 电量进度」整张卡片（**台式机适合移除**） | `--home-battery` | 默认保留；台式机常显示 255% 电量，隐藏/移除后底行双卡铺满全页 |
 | **控制中心浮窗** | 「电池性能模式」卡片 | `--cc-perf-mode` | BAML `Collapsed` + 窗口高度 `568px → 468px`；移除加注 IL 桩 |
 | **工具页导航** | 「屏幕与显示」入口 | `--tool-display` | 自动折叠空分组容器，无多余空白间距 |
 | **工具页导航** | 「电脑清理」入口 | `--tool-cleaner` | 与开机加速同组，全关时消除整组空行 |

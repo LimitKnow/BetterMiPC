@@ -33,10 +33,17 @@ fn test_a2_all_combinations_on_real_main_js() {
     }
     let orig = read_factory_file("dist/static/js/main.js");
 
-    // 1. 全部 11 项 Web 移除（含工具页 3 项）
+    // 1a. 通用推荐移除（11 项 Web 移除，默认保留首页电池状态卡 sB 适配笔记本）
+    let mut rec = orig.clone();
+    let rec_logs = web_a2::patch_main_js_bytes(&mut rec, &UiConfig::recommended_remove()).unwrap();
+    assert!(rec_logs.len() >= 11, "期望 11 项推荐移除日志, 实际: {rec_logs:?}");
+    let rec_str = String::from_utf8(rec).unwrap();
+    assert!(rec_str.contains("Object(c.jsx)(sB,{})"));
+
+    // 1b. 全部 12 项 Web 移除（含工具页 3 项 + 台式机适用项「首页电池状态卡 sB」）
     let mut full = orig.clone();
     let logs = web_a2::patch_main_js_bytes(&mut full, &UiConfig::all_remove()).unwrap();
-    assert!(logs.len() >= 11, "期望 11 项移除日志, 实际: {logs:?}");
+    assert!(logs.len() >= 12, "期望 12 项全移除日志, 实际: {logs:?}");
     let full_str = String::from_utf8(full).unwrap();
     assert!(!full_str.contains(r#"key:"app-store""#));
     assert!(!full_str.contains(r#"icon:"nav_right_service""#));
@@ -47,11 +54,11 @@ fn test_a2_all_combinations_on_real_main_js() {
     assert!(!full_str.contains(r#"value:"show",label:"\u5c4f\u5e55\u4e0e\u663e\u793a""#));
     assert!(!full_str.contains(r#"value:"cleanup",label:"\u7535\u8111\u6e05\u7406""#));
     assert!(!full_str.contains(r#"value:"speedup",label:"\u5f00\u673a\u52a0\u901f""#));
+    assert!(!full_str.contains("Object(c.jsx)(sB,{})"));
     // 核心必保功能永远存在！
     assert!(full_str.contains(r#"key:"fileTrans""#));
     assert!(full_str.contains(r#"key:"shareDesktop""#));
     assert!(full_str.contains(r#"value:"osd""#));
-    assert!(full_str.contains("Object(c.jsx)(sB,{})"));
 
     // 2. 仅移除部分项（含工具页仅移除电脑清理、保留开机加速）
     let mut partial1 = orig.clone();
@@ -83,6 +90,26 @@ fn test_a2_all_combinations_on_real_main_js() {
     assert!(!p2.contains(r#"icon:"nav_right_service""#));
     assert!(p2.contains(r#"value:"cleanup",label:"\u7535\u8111\u6e05\u7406""#));
     assert!(!p2.contains(r#"value:"speedup",label:"\u5f00\u673a\u52a0\u901f""#));
+
+    // 4. 仅移除首页顶部电池状态卡 sB（台式机常见配置）：保留 QD / JD，仅剔除 sB
+    let mut partial3 = orig.clone();
+    let mut cfg3 = UiConfig::all_keep();
+    cfg3.home_battery = UiAction::Remove;
+    let logs3 = web_a2::patch_main_js_bytes(&mut partial3, &cfg3).unwrap();
+    assert_eq!(logs3.len(), 1);
+    let p3 = String::from_utf8(partial3).unwrap();
+    assert!(p3.contains("Object(c.jsx)(QD,{})"));
+    assert!(p3.contains("Object(c.jsx)(JD,{})"));
+    assert!(!p3.contains("Object(c.jsx)(sB,{})"));
+
+    // 5. 旧版配置 JSON（缺少 home_battery 字段）反序列化必须向后兼容默认 Keep
+    let legacy_json = r#"{
+        "top_app_store":"remove","top_migrate":"remove","nav_feedback":"remove",
+        "home_banner":"remove","home_cleaner":"remove","home_boot_boost":"remove",
+        "home_driver":"remove","home_perf_mode":"remove","cc_perf_mode":"remove"
+    }"#;
+    let legacy: UiConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.home_battery, UiAction::Keep);
 }
 
 #[test]
@@ -188,10 +215,16 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
     }
     fs::write(old_dir.join("legacy.txt"), b"old").unwrap();
 
-    // 阶段 1：应用推荐全移除 (A1+A2+A3+B2)
+    // 阶段 1：应用推荐全移除 + 台式机移除首页电池卡 (A1+A2+A3+B2)
     let mut cfg_rem = SlimmerConfig::recommended_remove();
+    cfg_rem.ui.home_battery = UiAction::Remove;
     cfg_rem.files_only = true;
     ops::apply_all(Some(&ver_dir), &cfg_rem, true).unwrap();
+
+    let patched_a1 = fs::read_to_string(ver_dir.join("dist/bettermipc.js")).unwrap();
+    assert!(patched_a1.contains(r#""home_battery":"remove""#));
+    let patched_main_js = fs::read_to_string(ver_dir.join("dist/static/js/main.js")).unwrap();
+    assert!(!patched_main_js.contains("Object(c.jsx)(sB,{})"));
 
     // 校验所有核心必保互联文件完好无损！
     for kept in [

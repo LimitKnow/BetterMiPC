@@ -168,10 +168,10 @@ export component AppWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <string> target-dir: "自动探测中...";
     in-out property <string> status-badge: "未检测";
-    in-out property <string> log-text: "就绪。默认已载入推荐配置（12 处界面全部移除 + 冗余服务 B2 永久移除，核心互联三件套已锁定保护）。";
+    in-out property <string> log-text: "就绪。默认已载入推荐配置（12 处通用冗余界面移除 + 冗余服务 B2 永久移除；首页电池卡默认保留，台式机适合移除，核心互联三件套已锁定保护）。";
     in-out property <bool> busy: false;
 
-    // 12 处界面三态 (0=保留, 1=隐藏, 2=移除)
+    // 13 处界面三态 (0=保留, 1=隐藏, 2=移除)
     in-out property <int> ui-top-app-store: 2;
     in-out property <int> ui-top-migrate: 2;
     in-out property <int> ui-nav-feedback: 2;
@@ -180,6 +180,7 @@ export component AppWindow inherits Window {
     in-out property <int> ui-home-boot-boost: 2;
     in-out property <int> ui-home-driver: 2;
     in-out property <int> ui-home-perf-mode: 2;
+    in-out property <int> ui-home-battery: 0;
     in-out property <int> ui-cc-perf-mode: 2;
     in-out property <int> ui-tool-display: 2;
     in-out property <int> ui-tool-cleaner: 2;
@@ -283,7 +284,7 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 6px;
                 PillButton {
-                    label: "1. 界面精简 (12 项)";
+                    label: "1. 界面精简 (13 项)";
                     active: root.active-tab == 0;
                     clicked => { root.active-tab = 0; }
                 }
@@ -327,7 +328,7 @@ export component AppWindow inherits Window {
             border-color: #242e40;
             clip: true;
 
-            // TAB 0: 12 处界面精简
+            // TAB 0: 13 处界面精简
             if root.active-tab == 0: ScrollView {
                 width: 100%;
                 height: 100%;
@@ -381,6 +382,11 @@ export component AppWindow inherits Window {
                         title: "首页电池卡片内「性能模式」四按钮区";
                         desc: "保留顶部电量与渐变进度条，自动收紧为优雅紧凑的顶部状态横幅";
                         value <=> root.ui-home-perf-mode;
+                    }
+                    OptionRow {
+                        title: "首页顶部「电池状态 / 电量进度」整张卡片（台式机适合移除）";
+                        desc: "默认保留（笔记本实用）；台式机常显示 255% 电量，隐藏/移除后底行「小米互传 + 妙享桌面」自动铺满全页";
+                        value <=> root.ui-home-battery;
                     }
 
                     Rectangle { height: 6px; }

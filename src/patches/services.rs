@@ -176,6 +176,7 @@ trait SystemExecutor {
     fn run(&self, tool: SystemTool, args: &[&str]) -> CmdResult;
     fn is_ifeo_blocked(&self, exe: &str) -> Result<bool>;
     fn set_ifeo(&self, exe: &str, enable: bool) -> Result<bool>;
+    fn sleep_ms(&self, ms: u64);
 }
 
 trait StateStore {
@@ -261,6 +262,10 @@ impl SystemExecutor for RealSystemExecutor {
 
     fn set_ifeo(&self, exe: &str, enable: bool) -> Result<bool> {
         set_ifeo_block(exe, enable)
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }
 
@@ -582,7 +587,7 @@ fn validate_safe_exe_name(exe: &str) -> Result<()> {
 
 fn validate_safe_start_mode(mode: &str) -> Result<()> {
     match mode {
-        "auto" | "delayed-auto" | "demand" | "disabled" => Ok(()),
+        "boot" | "system" | "auto" | "delayed-auto" | "demand" | "disabled" => Ok(()),
         other => bail!("安全护栏拦截：非法服务启动类型 ({other})"),
     }
 }
@@ -964,6 +969,64 @@ fn is_access_denied_text(text: &str) -> bool {
         || lower.contains("error 5:")
 }
 
+fn parse_start_mode_from_qc(qc_txt: &str) -> Option<String> {
+    for line in qc_txt.lines() {
+        let upper = line.trim().to_ascii_uppercase();
+        if upper.contains("START_TYPE") {
+            if upper.contains("AUTO_START") {
+                if upper.contains("DELAYED") {
+                    return Some("delayed-auto".into());
+                }
+                return Some("auto".into());
+            } else if upper.contains("DEMAND_START") {
+                return Some("demand".into());
+            } else if upper.contains("DISABLED") {
+                return Some("disabled".into());
+            } else if upper.contains("SYSTEM_START") {
+                return Some("system".into());
+            } else if upper.contains("BOOT_START") {
+                return Some("boot".into());
+            }
+        }
+    }
+    None
+}
+
+fn wait_service_stopped(exec: &dyn SystemExecutor, svc: &str) {
+    for attempt in 0..20 {
+        let q = exec.run(SystemTool::Sc, &["query", svc]);
+        if !q.ok {
+            return;
+        }
+        let upper = q.combined_text().to_ascii_uppercase();
+        if upper.contains("STOPPED")
+            || (!upper.contains("RUNNING")
+                && !upper.contains("STOP_PENDING")
+                && !upper.contains("START_PENDING"))
+        {
+            return;
+        }
+        if attempt + 1 < 20 {
+            exec.sleep_ms(150);
+        }
+    }
+}
+
+fn wait_service_deleted(exec: &dyn SystemExecutor, svc: &str, del_ok: bool) -> ServiceQuery {
+    let mut post_q = query_service_info(exec, svc);
+    if !del_ok || matches!(post_q, ServiceQuery::NotFound | ServiceQuery::Error(_)) {
+        return post_q;
+    }
+    for _ in 0..15 {
+        exec.sleep_ms(200);
+        post_q = query_service_info(exec, svc);
+        if matches!(post_q, ServiceQuery::NotFound | ServiceQuery::Error(_)) {
+            break;
+        }
+    }
+    post_q
+}
+
 fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
     let qc = exec.run(SystemTool::Sc, &["qc", svc]);
     if !qc.ok {
@@ -991,24 +1054,7 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
     }
 
     let qc_txt = qc.combined_text();
-    let mut start_mode: Option<String> = None;
-    for line in qc_txt.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("START_TYPE") {
-            if trimmed.contains("AUTO_START") {
-                if trimmed.contains("DELAYED") {
-                    start_mode = Some("delayed-auto".into());
-                } else {
-                    start_mode = Some("auto".into());
-                }
-            } else if trimmed.contains("DEMAND_START") {
-                start_mode = Some("demand".into());
-            } else if trimmed.contains("DISABLED") {
-                start_mode = Some("disabled".into());
-            }
-        }
-    }
-    let Some(start_mode) = start_mode else {
+    let Some(start_mode) = parse_start_mode_from_qc(&qc_txt) else {
         return ServiceQuery::Error(format!("无法解析服务 {svc} 的 START_TYPE: {qc_txt}"));
     };
 
@@ -1959,7 +2005,9 @@ fn apply_with_io(
                                 .service_records
                                 .insert(svc_rec.name.clone(), svc_rec.clone());
                             store.save(version_dir, &state)?;
-                            if !stop_res.ok {
+                            if stop_res.ok {
+                                wait_service_stopped(exec, &svc_rec.name);
+                            } else {
                                 let txt = stop_res.combined_text();
                                 // 1062 = 服务尚未启动
                                 if stop_res.exit_code != Some(1062) && !txt.contains("1062") {
@@ -1977,7 +2025,7 @@ fn apply_with_io(
                         begin_pending_op(version_dir, &mut state, store, del_op.clone())?;
                         let del = exec.run(SystemTool::Sc, &["delete", &svc_rec.name]);
                         let del_msg = del.combined_text();
-                        let post_q = query_service_info(exec, &svc_rec.name);
+                        let post_q = wait_service_deleted(exec, &svc_rec.name, del.ok);
                         clear_pending_op(&mut state, &del_op);
 
                         match post_q {
@@ -2755,6 +2803,8 @@ mod tests {
         corrupt_reg_export: BTreeSet<String>,
         fail_sc_delete: BTreeSet<String>,
         pending_delete_on_sc_delete: BTreeSet<String>,
+        /// 模拟 sc delete 后短暂返回 1072 (PendingDelete) N 次，随后彻底消失为 1060
+        transient_pending_delete_checks: BTreeMap<String, usize>,
         fail_reg_import: BTreeSet<String>,
         fail_schtasks_create: BTreeSet<String>,
         fail_ifeo: bool,
@@ -2797,15 +2847,39 @@ mod tests {
                             stderr: b"[SC] OpenService FAILED 5: Access is denied.".to_vec(),
                         };
                     }
-                    match env.services.get(svc) {
-                        Some((_, _, true)) => CmdResult {
+                    let is_pending = matches!(env.services.get(svc), Some((_, _, true)));
+                    if is_pending {
+                        if let Some(rem) = env.transient_pending_delete_checks.get_mut(svc) {
+                            if *rem > 0 {
+                                *rem -= 1;
+                                return CmdResult {
+                                    ok: false,
+                                    exit_code: Some(1072),
+                                    stdout: Vec::new(),
+                                    stderr: b"[SC] OpenService FAILED 1072: The specified service has been marked for deletion.".to_vec(),
+                                };
+                            }
+                            env.services.remove(svc);
+                            return CmdResult {
+                                ok: false,
+                                exit_code: Some(1060),
+                                stdout: Vec::new(),
+                                stderr: b"[SC] OpenService FAILED 1060: The specified service does not exist as an installed service.".to_vec(),
+                            };
+                        }
+                        return CmdResult {
                             ok: false,
                             exit_code: Some(1072),
                             stdout: Vec::new(),
                             stderr: b"[SC] OpenService FAILED 1072: The specified service has been marked for deletion.".to_vec(),
-                        },
+                        };
+                    }
+                    match env.services.get(svc) {
+                        Some((_, _, true)) => unreachable!(),
                         Some((mode, _, false)) => {
                             let st = match mode.as_str() {
+                                "boot" => "0   BOOT_START",
+                                "system" => "1   SYSTEM_START",
                                 "auto" => "2   AUTO_START",
                                 "delayed-auto" => "2   AUTO_START  (DELAYED)",
                                 "disabled" => "4   DISABLED",
@@ -2914,7 +2988,9 @@ mod tests {
                             stderr: b"[SC] DeleteService FAILED 5: Access is denied.".to_vec(),
                         };
                     }
-                    if env.pending_delete_on_sc_delete.contains(svc) {
+                    if env.pending_delete_on_sc_delete.contains(svc)
+                        || env.transient_pending_delete_checks.contains_key(svc)
+                    {
                         if let Some(entry) = env.services.get_mut(svc) {
                             entry.2 = true;
                         }
@@ -3083,6 +3159,8 @@ mod tests {
                 Ok(env.ifeo.remove(exe))
             }
         }
+
+        fn sleep_ms(&self, _ms: u64) {}
     }
 
     /// 在第 N 次状态写盘时注入错误（模拟写前日志失败或命令执行后提交落盘前进程强退）。
@@ -3530,5 +3608,130 @@ mod tests {
         assert_eq!(kept.deleted_tasks, vec!["\\XiaomiPCHostTask"]);
 
         let _ = fs::remove_dir_all(ver.parent().unwrap());
+    }
+
+    #[test]
+    fn test_parse_start_mode_from_qc_all_types_including_kernel_drivers() {
+        let real_zh_netfilter2 = "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: netfilter2\r\n        TYPE               : 1  KERNEL_DRIVER\r\n        START_TYPE         : 1   SYSTEM_START\r\n        ERROR_CONTROL      : 1   NORMAL\r\n        BINARY_PATH_NAME   : system32\\drivers\\netfilter2.sys\r\n        LOAD_ORDER_GROUP   : PNP_TDI\r\n        TAG                : 9\r\n        DISPLAY_NAME       : netfilter2\r\n        DEPENDENCIES       :\r\n        SERVICE_START_NAME :\r\n";
+        assert_eq!(
+            parse_start_mode_from_qc(real_zh_netfilter2).as_deref(),
+            Some("system")
+        );
+        assert_eq!(
+            parse_start_mode_from_qc("        START_TYPE         : 0   BOOT_START\r\n").as_deref(),
+            Some("boot")
+        );
+        assert_eq!(
+            parse_start_mode_from_qc("        START_TYPE         : 2   AUTO_START\r\n").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            parse_start_mode_from_qc("        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n")
+                .as_deref(),
+            Some("delayed-auto")
+        );
+        assert_eq!(
+            parse_start_mode_from_qc("        START_TYPE         : 3   DEMAND_START\r\n")
+                .as_deref(),
+            Some("demand")
+        );
+        assert_eq!(
+            parse_start_mode_from_qc("        START_TYPE         : 4   DISABLED\r\n").as_deref(),
+            Some("disabled")
+        );
+        assert_eq!(parse_start_mode_from_qc("SERVICE_NAME: foo\r\n"), None);
+
+        for valid in ["boot", "system", "auto", "delayed-auto", "demand", "disabled"] {
+            validate_safe_start_mode(valid).unwrap();
+        }
+        assert!(validate_safe_start_mode("unknown").is_err());
+        assert!(validate_safe_start_mode("system && calc").is_err());
+    }
+
+    #[test]
+    fn test_kernel_driver_system_and_boot_start_b1_b2_apply_and_full_revert() {
+        for orig_mode in ["system", "boot"] {
+            let ver = make_temp_version_dir(&format!("driver_{orig_mode}"));
+            fs::write(ver.join(r"Plugins\PluginNetProtect.dll"), b"dll").unwrap();
+            fs::write(ver.join(r"Plugins\netfilter2\netfilter2.sys"), b"sys").unwrap();
+
+            let mut env = SimEnv::default();
+            env.services
+                .insert("netfilter2".into(), (orig_mode.into(), true, false));
+            let exec = SimExecutor::new(env);
+
+            // 1. B1 逻辑禁用 + 完整还原（还原必须恢复原 system/boot 启动类型且不被白名单拦截）
+            let mut cfg_b1 = ServiceConfig::all_keep();
+            cfg_b1.net_protect = ServiceMode::DisableB1;
+            apply_with_io(&ver, &[], &cfg_b1, false, &exec, &DiskStateStore).unwrap();
+
+            assert_eq!(exec.env.borrow().services["netfilter2"].0, "disabled");
+            assert!(!exec.env.borrow().services["netfilter2"].1);
+            assert!(ver.join(r"Plugins\PluginNetProtect.dll.disabled").is_file());
+            assert_eq!(
+                load_state(&ver).disabled_services.get("netfilter2").map(String::as_str),
+                Some(orig_mode)
+            );
+
+            let rev_b1 = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+            assert!(rev_b1.failures.is_empty(), "B1 还原不应失败: {:?}", rev_b1.failures);
+            assert!(rev_b1.remaining.is_empty());
+            assert_eq!(exec.env.borrow().services["netfilter2"].0, orig_mode);
+            assert!(exec.env.borrow().services["netfilter2"].1);
+            assert!(ver.join(r"Plugins\PluginNetProtect.dll").is_file());
+
+            // 2. B2 永久移除 + 完整还原
+            let mut cfg_b2 = ServiceConfig::all_keep();
+            cfg_b2.net_protect = ServiceMode::RemoveB2;
+            apply_with_io(&ver, &[], &cfg_b2, false, &exec, &DiskStateStore).unwrap();
+
+            assert!(!exec.env.borrow().services.contains_key("netfilter2"));
+            assert!(!ver.join(r"Plugins\PluginNetProtect.dll").exists());
+            assert!(!ver.join(r"Plugins\netfilter2").exists());
+
+            let rev_b2 = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+            assert!(rev_b2.failures.is_empty(), "B2 还原不应失败: {:?}", rev_b2.failures);
+            assert!(rev_b2.remaining.is_empty());
+            assert!(exec.env.borrow().services.contains_key("netfilter2"));
+            assert!(ver.join(r"Plugins\PluginNetProtect.dll").is_file());
+            assert!(ver.join(r"Plugins\netfilter2\netfilter2.sys").is_file());
+
+            let _ = fs::remove_dir_all(ver.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_b2_waits_for_transient_pending_delete_to_settle() {
+        let ver = make_temp_version_dir("transient_pending_delete");
+        fs::write(ver.join(r"Plugins\PluginNetProtect.dll"), b"dll").unwrap();
+        fs::write(ver.join(r"Plugins\netfilter2\netfilter2.sys"), b"sys").unwrap();
+
+        let mut env = SimEnv::default();
+        env.services
+            .insert("netfilter2".into(), ("system".into(), true, false));
+        // 模拟内核驱动 sc delete 后前 3 次查询仍在卸载中 (1072)，第 4 次卸载完成 (1060)
+        env.transient_pending_delete_checks
+            .insert("netfilter2".into(), 3);
+        let exec = SimExecutor::new(env);
+
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.net_protect = ServiceMode::RemoveB2;
+        apply_with_io(&ver, &[], &cfg, false, &exec, &DiskStateStore).unwrap();
+
+        assert!(!exec.env.borrow().services.contains_key("netfilter2"));
+        assert!(!ver.join(r"Plugins\PluginNetProtect.dll").exists());
+        assert!(!ver.join(r"Plugins\netfilter2").exists());
+
+        let _ = fs::remove_dir_all(ver.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_real_windows_netfilter2_query_does_not_fail_to_parse() {
+        let q = query_service_info(&RealSystemExecutor, "netfilter2");
+        assert!(
+            !matches!(q, ServiceQuery::Error(_)),
+            "真实环境查询 netfilter2 不应解析失败: {q:?}"
+        );
     }
 }

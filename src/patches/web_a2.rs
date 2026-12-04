@@ -1,6 +1,6 @@
 //! A2: 前端 `dist/static/js/main.js` 源码级定向剔除补丁。
 //!
-//! 仅对配置为 `UiAction::Remove` 的 8 处 Web 界面项生效：
+//! 仅对配置为 `UiAction::Remove` 的 Web 界面项生效：
 //! 彻底从 React 路由/导航数组/首页渲染树和自动扫描 useEffect 中移除，
 //! 避免隐藏后仍在后台触发垃圾扫描、开机加速扫描、驱动服务器请求和应用商店查询。
 //! 所有操作均从不可变 `.orig.bak` 干净基线执行，任意切换 保留↔隐藏↔移除 均可幂等重打。
@@ -105,8 +105,11 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
         }
     }
 
-    // 3. 首页顶行（换机助手轮播 QD / 垃圾清理 JD）移除
-    if ui.home_banner == UiAction::Remove || ui.home_cleaner == UiAction::Remove {
+    // 3. 首页顶行（换机助手轮播 QD / 垃圾清理 JD / 电池状态卡 sB）移除
+    if ui.home_banner == UiAction::Remove
+        || ui.home_cleaner == UiAction::Remove
+        || ui.home_battery == UiAction::Remove
+    {
         let qd = if ui.home_banner == UiAction::Remove {
             "null"
         } else {
@@ -117,8 +120,13 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
         } else {
             "Object(c.jsx)(JD,{})"
         };
+        let sb = if ui.home_battery == UiAction::Remove {
+            "null"
+        } else {
+            "Object(c.jsx)(sB,{})"
+        };
         let repl = format!(
-            r#"Object(c.jsxs)("div",{{className:IT.a["home-content__top"],children:[{qd},{jd},Object(c.jsx)(sB,{{}})]}})"#
+            r#"Object(c.jsxs)("div",{{className:IT.a["home-content__top"],children:[{qd},{jd},{sb}]}})"#
         );
         bytes::replace_unique(data, SIG_HOME_TOP, repl.as_bytes(), "首页顶行卡片容器")?;
         if ui.home_banner == UiAction::Remove {
@@ -126,6 +134,9 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
         }
         if ui.home_cleaner == UiAction::Remove {
             logs.push("✓ [A2] main.js: 已彻底移除首页「垃圾清理」组件及自动扫描订阅".into());
+        }
+        if ui.home_battery == UiAction::Remove {
+            logs.push("✓ [A2] main.js: 已彻底移除首页「电池状态与充电进度」整张卡片（含电量订阅）".into());
         }
     }
 

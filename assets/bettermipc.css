@@ -156,9 +156,7 @@
 }
 
 [class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="file-trans-img--"],
-[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="share-desktop-img--"],
-[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="file-trans-img--"],
-[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="share-desktop-img--"] {
+[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="share-desktop-img--"] {
   top: 48% !important;
   left: 50% !important;
   transform: translate(-50%, -50%) !important;
@@ -168,10 +166,31 @@
   object-fit: contain !important;
 }
 
-[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="device-card-info--"],
-[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="device-card-info--"] {
+/* 当顶行全部关闭（如台式机移除电池卡）且底行仅剩双卡时，图标与文案适度放大铺满主视觉区 */
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="card-title--"] {
+  font-size: 0.96rem !important;
+  font-weight: 600 !important;
+}
+
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="file-trans-img--"],
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="share-desktop-img--"] {
+  top: 49% !important;
+  left: 50% !important;
+  transform: translate(-50%, -50%) !important;
+  width: 14.2rem !important;
+  height: auto !important;
+  max-height: 13.2rem !important;
+  object-fit: contain !important;
+}
+
+[class*="home-content--"][data-slim-top-compact-banner="1"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="device-card-info--"] {
   bottom: 1.45rem !important;
   font-size: 0.68rem !important;
+}
+
+[class*="home-content--"][data-slim-top-count="0"][data-slim-bottom-count="2"] [class*="bottom-card--"] [class*="device-card-info--"] {
+  bottom: 1.85rem !important;
+  font-size: 0.72rem !important;
 }
 
 /* 6b. 若用户保留了开机加速/驱动管理且总底卡为 2~3 张，保证图片也水平居中 */

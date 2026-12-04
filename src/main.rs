@@ -84,7 +84,7 @@ enum Commands {
         #[arg(long)]
         no_kill: bool,
 
-        // 12 处界面的逐项覆盖开关
+        // 13 处界面的逐项覆盖开关
         #[arg(long, value_enum)]
         top_app_store: Option<UiActionArg>,
         #[arg(long, value_enum)]
@@ -101,6 +101,9 @@ enum Commands {
         home_driver: Option<UiActionArg>,
         #[arg(long, value_enum)]
         home_perf_mode: Option<UiActionArg>,
+        /// 首页顶部「电池状态 / 电量进度」整张卡片（台式机适合设为 remove）
+        #[arg(long, value_enum)]
+        home_battery: Option<UiActionArg>,
         #[arg(long, value_enum)]
         cc_perf_mode: Option<UiActionArg>,
         #[arg(long, value_enum)]
@@ -196,6 +199,7 @@ fn main() -> Result<()> {
             home_boot_boost,
             home_driver,
             home_perf_mode,
+            home_battery,
             cc_perf_mode,
             tool_display,
             tool_cleaner,
@@ -234,6 +238,9 @@ fn main() -> Result<()> {
             }
             if let Some(v) = home_perf_mode {
                 cfg.ui.home_perf_mode = v.into();
+            }
+            if let Some(v) = home_battery {
+                cfg.ui.home_battery = v.into();
             }
             if let Some(v) = cc_perf_mode {
                 cfg.ui.cc_perf_mode = v.into();
