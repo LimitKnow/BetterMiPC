@@ -104,7 +104,7 @@ jobs:
       - name: Package Release Assets
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v1.0.1" }
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v1.0.2" }
           New-Item -ItemType Directory -Path release_out -Force | Out-Null
           New-Item -ItemType Directory -Path pkg_stage -Force | Out-Null
 

@@ -117,27 +117,27 @@ flowchart LR
 
 ### 方式一：图形界面（推荐）
 
-1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.1.exe`。
+1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.2.exe`。
 2. 双击运行并在 UAC 弹窗中点击**「是」**。
 3. 程序默认加载**「推荐：全面移除」**预设（12 处通用界面项移除 + 冗余服务 B2 移除 + 默认保留首页电池卡、OSD 与核心互联三件套；台式机可在「1. 界面精简 (13 项)」中将「首页顶部电池状态卡片」设为移除，或在两页中逐项微调 / 切换「保守全隐藏」）。
 4. 点击右下角**「立即应用修改」**，完成后重新启动小米电脑管家即可生效。
 
 ### 方式二：命令行（CLI）
 
-在管理员终端中运行 `BetterMiPC_CLI_v1.0.1.exe`：
+在管理员终端中运行 `BetterMiPC_CLI_v1.0.2.exe`：
 
 ```powershell
-# 查看当前安装目录与各层补丁状态
-.\BetterMiPC_CLI_v1.0.1.exe status
+# 查看当前安装目录、各层补丁状态与 micont_service 核心互联服务体检结果
+.\BetterMiPC_CLI_v1.0.2.exe status
 
 # 一键应用推荐全移除方案 (A1 + A2 + A3 + B2)
-.\BetterMiPC_CLI_v1.0.1.exe apply --preset recommended
+.\BetterMiPC_CLI_v1.0.2.exe apply --preset recommended
 
 # 一键应用保守方案 (全部隐藏 + B1 逻辑禁用，不改 main.js、不删文件)
-.\BetterMiPC_CLI_v1.0.1.exe apply --preset hide
+.\BetterMiPC_CLI_v1.0.2.exe apply --preset hide
 
 # 混合精细定制示例（逐项覆盖隐藏或移除；台式机可追加 --home-battery remove）
-.\BetterMiPC_CLI_v1.0.1.exe apply --preset recommended `
+.\BetterMiPC_CLI_v1.0.2.exe apply --preset recommended `
   --home-battery remove `
   --home-perf-mode hide `
   --cc-perf-mode hide `
@@ -145,14 +145,17 @@ flowchart LR
   --services b1
 
 # 导出 / 加载 JSON 配置文件
-.\BetterMiPC_CLI_v1.0.1.exe export-config --preset recommended my_profile.json
-.\BetterMiPC_CLI_v1.0.1.exe apply --config my_profile.json
+.\BetterMiPC_CLI_v1.0.2.exe export-config --preset recommended my_profile.json
+.\BetterMiPC_CLI_v1.0.2.exe apply --config my_profile.json
+
+# 检测并一键修复/优化核心互联服务 micont_service（解决官方安装超时自删 1060 / DeleteFlag=1 及开机竞态）
+.\BetterMiPC_CLI_v1.0.2.exe repair-micont
 
 # 一键完整还原所有界面、DLL、服务、计划任务与保险箱文件
-.\BetterMiPC_CLI_v1.0.1.exe revert
+.\BetterMiPC_CLI_v1.0.2.exe revert
 
 # 确认稳定后，永久清空隔离保险箱释放磁盘空间（不可逆）
-.\BetterMiPC_CLI_v1.0.1.exe purge-vault
+.\BetterMiPC_CLI_v1.0.2.exe purge-vault
 ```
 
 > 离线目录沙盒测试可附加 `--dir <副本路径> --files-only --no-kill`，仅对指定副本执行文件级补丁，不触碰真实系统服务。
@@ -189,7 +192,7 @@ flowchart LR
 | 辅助修复插件与计划任务 | `\XiaomiPCHostTask` + `XiaomiPcHost.exe` + `PluginAppRepair` / `AppRecovery` / `CheckExplorer` / `ECLog` | B2 移除 |
 | 音频流转 / 妙播服务 | `MiPlayCastService` / `MAFSvr` / `MiPCAudio.exe` + 音频驱动（保留静态导入 DLL） | B2 移除 |
 | 跨设备虚拟相机与串流 | `MiDistributedCameraBroker*.exe` / `mistreamservice.exe` + 虚拟相机驱动 | B2 移除 |
-| 应用接力与分布式文件/SMB | `handoff_service` / `dist_service` / `DistributedService` / `SambaServer.exe`（保留核心 SDK DLL） | B2 移除 |
+| 应用接力与分布式文件/SMB | `handoff_service` (`handoff_svc.exe` + `MiSmartShare\handoff`) / `dist_service` / `DistributedService` / `SambaServer.exe`（保留核心 SDK DLL） | B2 移除 |
 | 桌面按键 OSD 提示 | `OSDLauncher.exe` / `OSDUtility.exe` | **保留** |
 | 防复活与去自动更新 | A3 IL 阻断自动检查更新 + 拦截/移除 `FixServiceTool.exe` | B2 移除 |
 | 大体积安装包与旧版残留 | `MiService2_Setup.exe` (271 MB)、`windowsdesktop-runtime-*.exe` (59 MB) 及旧版本目录 | B2 清理 |

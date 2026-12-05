@@ -167,7 +167,7 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
     fs::create_dir_all(ver_dir.join("Plugins/netfilter2")).unwrap();
     fs::create_dir_all(ver_dir.join("Plugins/data")).unwrap();
     fs::create_dir_all(ver_dir.join("Plugins/missing_dlls")).unwrap();
-    fs::create_dir_all(ver_dir.join("MiSmartShare")).unwrap();
+    fs::create_dir_all(ver_dir.join("MiSmartShare/handoff")).unwrap();
     fs::create_dir_all(&old_dir).unwrap();
 
     // 复制 3 个真实原厂核心文件用于逐字节验证
@@ -191,6 +191,7 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
         "MiSmartShare/Update.dll",
         "MiSmartShare/MiPlayPCAudioDll.dll",
         "MiSmartShare/dist_data_sdk.dll",
+        "MiSmartShare/dist_handoff_sys_sdk.dll",
         // 可移除冗余
         "XaAppStore.exe",
         "AppStoreCPlugs.dll",
@@ -208,6 +209,8 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
         "MiSmartShare/MiPCAudio.exe",
         "MiSmartShare/SambaServer.exe",
         "MiSmartShare/MiSmartShareHandoff.exe",
+        "MiSmartShare/handoff/handoff_svc.exe",
+        "MiSmartShare/handoff/dist_handoff_srv.dll",
     ];
     for rel in dummy_files {
         let p: PathBuf = ver_dir.join(rel);
@@ -239,6 +242,7 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
         "MiSmartShare/Update.dll",
         "MiSmartShare/MiPlayPCAudioDll.dll",
         "MiSmartShare/dist_data_sdk.dll",
+        "MiSmartShare/dist_handoff_sys_sdk.dll",
     ] {
         assert!(ver_dir.join(kept).is_file(), "受保护文件不应被移除: {kept}");
     }
@@ -252,6 +256,7 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
         "Plugins/PluginNetProtect.dll",
         "MiSmartShare/PcyybAssistant.exe",
         "MiSmartShare/SambaServer.exe",
+        "MiSmartShare/handoff",
     ] {
         assert!(!ver_dir.join(gone).exists(), "冗余文件应已被移出: {gone}");
     }
@@ -287,6 +292,7 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
     assert!(!ver_dir.join("dist/bettermipc.css").exists());
     assert!(!ver_dir.join("dist/bettermipc.js").exists());
     assert!(ver_dir.join("Plugins/PluginJunkCleaner.dll").is_file());
+    assert!(ver_dir.join("MiSmartShare/handoff/handoff_svc.exe").is_file());
     assert!(old_dir.join("legacy.txt").is_file());
 
     let _ = fs::remove_dir_all(&tmp_root);

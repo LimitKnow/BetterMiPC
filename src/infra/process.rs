@@ -25,6 +25,7 @@ pub const PROC_OPTIONAL_SMARTSHARE: &[&str] = &[
     "MiDistributedCameraBroker",
     "MiDistributedCameraBroker32",
     "MiSmartShareHandoff",
+    "handoff_svc",
     "dist_service",
     "DistributedService",
     "distfile",

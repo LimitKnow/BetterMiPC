@@ -2,6 +2,7 @@
 
 use crate::config::SlimmerConfig;
 use crate::infra::{backup, process};
+use crate::patches::services::MicontHealth;
 use crate::patches::{services, web_a1, web_a2, wpf_a3};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ pub struct InstallStatus {
     pub a3_active: bool,
     pub b1_b2_active: bool,
     pub vaulted_items: usize,
+    pub micont_health: MicontHealth,
     pub applied_config: Option<SlimmerConfig>,
 }
 
@@ -44,6 +46,7 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         svc_state.vaulted_version_paths.len() + svc_state.vaulted_old_versions.len();
 
     let applied_config = SlimmerConfig::load_from_file(&applied_config_path(&version_dir)).ok();
+    let micont_health = services::detect_micont_health();
 
     Ok(InstallStatus {
         a1_active: web_a1::is_applied(&version_dir),
@@ -51,6 +54,7 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         a3_active: wpf_a3::is_patched(&version_dir),
         b1_b2_active,
         vaulted_items,
+        micont_health,
         version_dir,
         version_name,
         older_versions,
@@ -101,6 +105,16 @@ pub fn apply_all(
     // 持久化当前生效配置，下次启动 GUI 自动回显
     backup::ensure_trusted_vault_dir(&backup::vault_root_for(&version_dir))?;
     cfg.save_to_file(&applied_config_path(&version_dir))?;
+
+    if !cfg.files_only {
+        let micont = services::detect_micont_health();
+        if micont.is_broken() {
+            logs.push(format!(
+                "⚠ [核心互联体检] 检测到 micont_service 异常：{} —— 建议在「2. 后台服务移除」页点击「一键修复互联服务」或运行 BetterMiPC_CLI repair-micont。",
+                micont.summary_text()
+            ));
+        }
+    }
 
     logs.push("★ 全部修改已完成！请重新打开小米电脑管家查看新界面（核心互联：妙享桌面 / 小米互传 / 跨端剪贴板已全程锁定保护）。".into());
     Ok(logs)
@@ -163,4 +177,32 @@ pub fn purge_vault(override_dir: Option<&Path>) -> Result<Vec<String>> {
     let (version_dir, _) = process::resolve_version_dir(override_dir)?;
     let _op_lock = backup::OperationLock::acquire(&version_dir)?;
     services::purge_vault(&version_dir)
+}
+
+/// 一键修复/优化核心互联服务 `micont_service`（XiaoMi Continuity Service）。
+pub fn repair_micont_service(override_dir: Option<&Path>, no_kill: bool) -> Result<Vec<String>> {
+    let (version_dir, _) = process::resolve_version_dir(override_dir)?;
+    let _op_lock = backup::OperationLock::acquire(&version_dir)?;
+
+    let mut logs = vec![format!(
+        "▶ 开始检测并修复核心互联服务 micont_service（版本目录: {}）",
+        version_dir.display()
+    )];
+
+    if !no_kill
+        && matches!(
+            services::detect_micont_health(),
+            MicontHealth::MarkedForDelete { .. }
+        )
+    {
+        let killed = process::kill_by_names(&["XiaomiPCManager", "MiSmartShareHost"]);
+        if killed > 0 {
+            logs.push(format!(
+                "• 已关闭 {killed} 个管家/互联宿主进程以释放待删服务 SCM 句柄"
+            ));
+        }
+    }
+
+    logs.extend(services::repair_micont_service(&version_dir)?);
+    Ok(logs)
 }

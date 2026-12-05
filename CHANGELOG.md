@@ -2,6 +2,17 @@
 
 All notable changes to **BetterMiPC** will be documented in this file.
 
+## [1.0.2] - 2026-12-05
+
+### Added
+- **新增核心互联服务 `micont_service` 体检与一键修复/优化能力（GUI 体检卡片 + CLI `repair-micont` / `status` 展示）**：
+  - 自动检测小米电脑管家 `6.0.0.39` 官方安装 60 秒超时自删 Bug 导致的 `micont_service` 缺失（`1060`）与隐藏待删标记（`DeleteFlag=1`），以及服务禁用/停止状态；
+  - 支持一键通过受保护的当前版本 `MiSmartShare\micont_service.exe` 重新注册、配置 `delayed-auto` 延迟启动 + 依赖 `MiService` + 5 秒异常自动重启恢复策略并拉起服务（全程严格不执行任何受保护服务删除操作）。
+
+### Fixed
+- **修复未重启连续多次应用 B2 精简导致重启后服务复活并报 `Event 7000` 的 Bug**：`query_service_info` 在 `sc qc` 返回 `1060` 时同步核查 `HKLM\SYSTEM\CurrentControlSet\Services\<svc>` 注册表键，准确识别经 `reg import` 写回但尚未重启加载的 `RegistryOnly` 服务键，在二次应用 B2/B1 时彻底清理或禁用该注册表键，消除重启复活与开机报错。
+- **修复 `handoff_service` 真实路径漏移导致每次启动管家自动复活的 Bug**：`dist_handoff` 分组补全 `6.0.0.39` 实际可执行文件 `handoff_svc.exe`（IFEO 与进程清理）及 `MiSmartShare\handoff` 隔离目录（完整保留受保护的 `dist_handoff_sys_sdk.dll`），杜绝 `service_checker.cpp` 反复重新注册 `XiaoMi Handoff Service`。
+
 ## [1.0.1] - 2026-12-04
 
 ### Added

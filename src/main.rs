@@ -129,6 +129,14 @@ enum Commands {
         #[arg(long)]
         no_kill: bool,
     },
+    /// 检测并一键修复/优化核心互联服务 micont_service（解决官方安装超时自删 1060 及开机竞态）
+    RepairMicont {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 修复待删锁定时不自动关闭管家/互联宿主进程
+        #[arg(long)]
+        no_kill: bool,
+    },
     /// 彻底清空隔离保险箱中备份的冗余文件以释放磁盘空间（不可逆）
     PurgeVault {
         #[arg(long)]
@@ -157,6 +165,7 @@ fn main() -> Result<()> {
         cli.command,
         Commands::Apply { files_only: false, .. }
             | Commands::Revert { files_only: false, .. }
+            | Commands::RepairMicont { .. }
             | Commands::PurgeVault { .. }
     );
     if needs_admin && elevate::try_relaunch_elevated()? {
@@ -184,6 +193,10 @@ fn main() -> Result<()> {
                 st.vaulted_items
             );
             println!("核心互联保护: 妙享桌面 / 小米互传 / 跨端剪贴板 [已锁定保护]");
+            println!("互联服务状态: micont_service — {}", st.micont_health.summary_text());
+            if st.micont_health.is_broken() {
+                println!("修复建议    : 运行 BetterMiPC_CLI repair-micont 一键修复并配置延迟启动/依赖 MiService");
+            }
         }
         Commands::Apply {
             dir,
@@ -284,6 +297,11 @@ fn main() -> Result<()> {
             no_kill,
         } => {
             for line in ops::revert_all(dir.as_deref(), files_only, no_kill)? {
+                println!("{line}");
+            }
+        }
+        Commands::RepairMicont { dir, no_kill } => {
+            for line in ops::repair_micont_service(dir.as_deref(), no_kill)? {
                 println!("{line}");
             }
         }

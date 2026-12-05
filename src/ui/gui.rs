@@ -91,6 +91,9 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, sync_applied_cfg: bool
                 format!("v{} · 已启用 {}", st.version_name, tags.join("+"))
             };
             win.set_status_badge(badge.into());
+            win.set_micont_status_text(st.micont_health.summary_text().into());
+            win.set_micont_broken(st.micont_health.is_broken());
+            win.set_micont_optimal(st.micont_health.is_optimal());
             if sync_applied_cfg
                 && let Some(applied) = &st.applied_config
             {
@@ -100,6 +103,10 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, sync_applied_cfg: bool
         Err(e) => {
             win.set_target_dir(format!("未检测到安装目录 ({e})").into());
             win.set_status_badge("未检测到目录".into());
+            let mh = bettermipc::patches::services::detect_micont_health();
+            win.set_micont_status_text(mh.summary_text().into());
+            win.set_micont_broken(mh.is_broken());
+            win.set_micont_optimal(mh.is_optimal());
         }
     }
 }
@@ -217,6 +224,33 @@ fn main() -> anyhow::Result<()> {
                         match res {
                             Ok(lines) => win.set_log_text(lines.join("\n").into()),
                             Err(e) => win.set_log_text(format!("✖ 还原失败：\n{e:#}").into()),
+                        }
+                        win.set_busy(false);
+                        refresh(&win, &dir, false);
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let w = win.as_weak();
+        let dir_ref = custom_dir.clone();
+        win.on_repair_micont_clicked(move || {
+            let Some(win) = w.upgrade() else { return };
+            let dir = dir_ref.borrow().clone();
+            win.set_busy(true);
+            win.set_active_tab(2);
+            win.set_log_text("正在检测并修复核心互联服务 micont_service...".into());
+
+            let w_done = win.as_weak();
+            std::thread::spawn(move || {
+                let res = ops::repair_micont_service(dir.as_deref(), false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = w_done.upgrade() {
+                        match res {
+                            Ok(lines) => win.set_log_text(lines.join("\n").into()),
+                            Err(e) => win.set_log_text(format!("✖ 修复互联服务失败：\n{e:#}").into()),
                         }
                         win.set_busy(false);
                         refresh(&win, &dir, false);
