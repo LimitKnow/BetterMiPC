@@ -15,11 +15,11 @@
 
 ### 1. 界面精简（13 处独立「保留 / 隐藏 / 移除」控制）
 
-![界面精简标签页（12 处保留/隐藏/移除控制）](docs/images/gui_ui_tab.png)
+![界面精简标签页（13 处保留/隐藏/移除控制）](docs/images/gui_ui_tab.png)
 
-### 2. 后台服务、驱动与残留清理（含核心互联白名单锁定）
+### 2. 后台服务、驱动、互联体检与残留清理（含核心互联白名单锁定）
 
-![后台服务与插件清理标签页（B1 逻辑禁用 / B2 物理移除）](docs/images/gui_services_tab.png)
+![后台服务与插件清理标签页（含 micont_service 核心互联体检与 B1/B2 治理）](docs/images/gui_services_tab.png)
 
 ### 3. 执行日志与隔离保险箱管理
 
@@ -39,8 +39,11 @@
   - **B2 物理永久移除**：先完成全组查询与 `.reg`（服务）/ 标准 UTF-16LE `.xml`（计划任务）备份验证后再执行 `sc delete` / `schtasks /Delete`，确认服务与任务实际删除后再将同组冗余组件与大体积安装包移入隔离保险箱（为保证 100% 可回滚，暂跳过不可逆 `pnputil` 驱动存储卸载），并通过 A3 IL 补丁阻断自动更新防覆盖。
 - **核心互联硬编码保护白名单 + 一键无损还原**
   - 严格锁定 **妙享桌面 / 小米互传 / 跨端剪贴板** 及其全部核心服务与 `MiSmartShareDLL.dll` 静态导入 DLL，拒绝任何破坏性误删。
-  - 所有改写均基于首次不可变 `.orig.bak` 基线与同级 `_bettermipc_vault` 隔离保险箱，支持随时在 `保留 ↔ 隐藏 ↔ 移除` 及 `B1 ↔ B2` 间反复切换，并可一键还原出厂状态。
+  - 所有改写均基于首次不可变 `.orig.bak` 基线与同级 `_bettermipc_vault` 隔离保险箱，支持随时在 `保留 ↔ 隐藏 ↔ 移除` 及 `B1 ↔ B2` 间反复切换（含未重启连续切换 B2/B1 时的注册表 `RegistryOnly` 态精确清理），并可一键还原出厂状态。
   - **零联网、零遥测、完全离线本地运行**，且与社区常见的机型/地区/互联修复补丁（如 `MiPCManager_Patch`）完全兼容。
+- **核心互联服务 `micont_service` 自动体检与一键修复/优化（v1.0.2 新增）**
+  - 自动检测小米电脑管家 `6.0.0.39` 官方安装 60 秒超时自删 Bug 导致的 `micont_service` 缺失（`1060`）、注册表隐藏待删标记（`DeleteFlag=1`）以及服务禁用/停止状态。
+  - GUI 服务页内置实时体检卡片（异常时顶部联动琥珀色可点击告警徽章），CLI 提供 `status` 展示与 `repair-micont` 子命令，可一键基于受保护的当前版本 `MiSmartShare\micont_service.exe` 重建服务并配置 `delayed-auto` 延迟启动、`depend= MiService` 依赖关系与 5 秒异常自动重启恢复策略。
 
 ---
 
@@ -216,8 +219,8 @@ cargo clippy --all-targets -- -D warnings
 # 运行自动化测试（含服务备份/还原隔离单测；若本机装有 6.0.0.39 会自动基于原厂基线执行全链路沙盒验证）
 cargo test
 
-# 编译 Release 优化产物（自动嵌入 UAC 清单；推荐配合 --remap-path-prefix 剥离本机构建路径）
-$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=/cargo/registry --remap-path-prefix=$env:USERPROFILE=/build -C link-arg=/PDBALTPATH:%_PDB%"
+# 编译 Release 优化产物（自动嵌入 UAC 清单；rustc 逆序匹配 --remap-path-prefix，宽前缀须放前面、精确路径放后面）
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$PWD=/src --remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=/cargo/registry -C link-arg=/PDBALTPATH:%_PDB%"
 cargo build --release --locked
 ```
 
