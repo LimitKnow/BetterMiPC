@@ -1,9 +1,10 @@
 //! 不可变 `.orig.bak` 备份、同卷原子替换写入、跨进程操作互斥锁、隔离保险箱 ACL 加固与安全路径校验。
 
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -28,9 +29,20 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn normalize_vault_lock_path(version_dir: &Path) -> PathBuf {
+    let vault = vault_root_for(version_dir);
+    if vault.exists() {
+        return fs::canonicalize(&vault).unwrap_or(vault);
+    }
+    if let (Some(parent), Some(name)) = (vault.parent(), vault.file_name()) {
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        return canon_parent.join(name);
+    }
+    vault
+}
+
 fn lock_key_for(version_dir: &Path) -> String {
-    let norm = fs::canonicalize(version_dir)
-        .unwrap_or_else(|_| version_dir.to_path_buf())
+    let norm = normalize_vault_lock_path(version_dir)
         .to_string_lossy()
         .to_ascii_lowercase()
         .replace('/', "\\");
@@ -543,7 +555,158 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 将目标文件或目录移动到隔离保险箱（保留相对路径），便于随时无损还原。
+/// 判断两个文件字节内容是否完全一致（分块流式读取，避免大文件占满内存）。
+fn files_byte_equal(a: &Path, b: &Path) -> Result<bool> {
+    let meta_a = fs::symlink_metadata(a)?;
+    let meta_b = fs::symlink_metadata(b)?;
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    let mut fa = OpenOptions::new().read(true).open(a)?;
+    let mut fb = OpenOptions::new().read(true).open(b)?;
+    let mut buf_a = [0_u8; 64 * 1024];
+    let mut buf_b = [0_u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut buf_a)?;
+        if na == 0 {
+            let mut extra = [0_u8; 1];
+            return Ok(fb.read(&mut extra)? == 0);
+        }
+        let mut read_b = 0usize;
+        while read_b < na {
+            let chunk = fb.read(&mut buf_b[read_b..na])?;
+            if chunk == 0 {
+                return Ok(false);
+            }
+            read_b += chunk;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeEntryKind {
+    Dir,
+    File,
+}
+
+fn collect_tree_entries(root: &Path) -> Result<BTreeMap<String, (TreeEntryKind, PathBuf)>> {
+    fn walk(
+        base: &Path,
+        prefix: &str,
+        out: &mut BTreeMap<String, (TreeEntryKind, PathBuf)>,
+    ) -> Result<()> {
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
+            let path = entry.path();
+            ensure_no_reparse_point(&path)?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                out.insert(rel.clone(), (TreeEntryKind::Dir, path.clone()));
+                walk(&path, &rel, out)?;
+            } else if meta.is_file() {
+                out.insert(rel, (TreeEntryKind::File, path));
+            } else {
+                bail!("安全护栏拦截：不支持的非标准文件系统对象 {}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    ensure_no_reparse_point(root)?;
+    let mut map = BTreeMap::new();
+    walk(root, "", &mut map)?;
+    Ok(map)
+}
+
+/// 递归校验两个路径（同为文件或同为目录）是否结构与全字节内容完全一致（拒绝重解析点）。
+pub fn paths_equal_recursive(a: &Path, b: &Path) -> Result<bool> {
+    ensure_no_reparse_point(a)?;
+    ensure_no_reparse_point(b)?;
+    let meta_a = fs::symlink_metadata(a)?;
+    let meta_b = fs::symlink_metadata(b)?;
+    if meta_a.is_file() && meta_b.is_file() {
+        return files_byte_equal(a, b);
+    }
+    if !(meta_a.is_dir() && meta_b.is_dir()) {
+        return Ok(false);
+    }
+    let tree_a = collect_tree_entries(a)?;
+    let tree_b = collect_tree_entries(b)?;
+    if tree_a.len() != tree_b.len() {
+        return Ok(false);
+    }
+    for (rel, (kind_a, path_a)) in &tree_a {
+        let Some((kind_b, path_b)) = tree_b.get(rel) else {
+            return Ok(false);
+        };
+        if kind_a != kind_b {
+            return Ok(false);
+        }
+        if *kind_a == TreeEntryKind::File && !files_byte_equal(path_a, path_b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn copy_file_via_staging(src: &Path, dst: &Path) -> Result<()> {
+    let bytes = fs::read(src)
+        .with_context(|| format!("读取源文件失败: {}", src.display()))?;
+    write_file_atomic(dst, &bytes)?;
+    if !files_byte_equal(src, dst)? {
+        let _ = fs::remove_file(dst);
+        bail!("复制后完整性校验失败: {} -> {}", src.display(), dst.display());
+    }
+    Ok(())
+}
+
+fn copy_dir_via_staging(src: &Path, dst: &Path) -> Result<()> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = dst.as_os_str().to_os_string();
+    tmp.push(format!(".{}.{seq}.staging", std::process::id()));
+    let staging = PathBuf::from(tmp);
+    ensure_no_reparse_point(&staging)?;
+
+    let copy_and_verify = (|| -> Result<()> {
+        copy_path_recursive(src, &staging)?;
+        if !paths_equal_recursive(src, &staging)? {
+            bail!(
+                "目录复制后完整性校验失败: {} -> {}",
+                src.display(),
+                staging.display()
+            );
+        }
+        fs::rename(&staging, dst).with_context(|| {
+            format!(
+                "提交暂存目录失败: {} -> {}",
+                staging.display(),
+                dst.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_and_verify {
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 将目标文件或目录安全移动到隔离保险箱：
+/// - 若保险箱目标尚不存在：先尝试同卷 rename；失败时通过独立暂存+全字节完整性校验落盘后才删除源；
+/// - 若保险箱目标已存在：仅当双方结构与内容完全一致时才清理源，否则保留双方不动并报错，绝不丢文件。
 pub fn move_to_vault(src: &Path, vault_dst: &Path) -> Result<bool> {
     if !src.exists() {
         return Ok(false);
@@ -554,12 +717,23 @@ pub fn move_to_vault(src: &Path, vault_dst: &Path) -> Result<bool> {
         fs::create_dir_all(parent)?;
     }
     ensure_no_reparse_point(vault_dst)?;
-    if !vault_dst.exists() {
-        if fs::rename(src, vault_dst).is_ok() {
-            return Ok(true);
+
+    if vault_dst.exists() {
+        if !paths_equal_recursive(src, vault_dst)? {
+            bail!(
+                "保险箱目标已存在且与源文件/目录内容不一致（疑似残缺或冲突备份），已中止移入并保留双方数据: {} (保险箱: {})",
+                src.display(),
+                vault_dst.display()
+            );
         }
-        copy_path_recursive(src, vault_dst)?;
+    } else if fs::rename(src, vault_dst).is_ok() {
+        return Ok(true);
+    } else if src.is_dir() {
+        copy_dir_via_staging(src, vault_dst)?;
+    } else {
+        copy_file_via_staging(src, vault_dst)?;
     }
+
     if src.is_dir() {
         fs::remove_dir_all(src)
             .with_context(|| format!("移除原目录失败: {}", src.display()))?;
@@ -570,7 +744,7 @@ pub fn move_to_vault(src: &Path, vault_dst: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// 从隔离保险箱还原文件或目录到原位置（拒绝重解析点，单文件优先原子覆盖替换）。
+/// 从隔离保险箱还原文件或目录到原位置（拒绝重解析点，若目标已存在且内容不同则拒绝覆盖并保留双方数据）。
 pub fn restore_from_vault(vault_src: &Path, dst: &Path) -> Result<bool> {
     if !vault_src.exists() {
         return Ok(false);
@@ -584,32 +758,40 @@ pub fn restore_from_vault(vault_src: &Path, dst: &Path) -> Result<bool> {
 
     if vault_src.is_file() {
         if dst.exists() {
-            let bytes = fs::read(vault_src)
-                .with_context(|| format!("读取保险箱文件失败: {}", vault_src.display()))?;
-            write_file_atomic(dst, &bytes)?;
-            fs::remove_file(vault_src)?;
-            return Ok(true);
+            if paths_equal_recursive(vault_src, dst)? {
+                fs::remove_file(vault_src)?;
+                return Ok(true);
+            }
+            bail!(
+                "还原目标文件已存在且与保险箱备份内容不一致，已拒绝覆盖并保留双方文件: {} (备份: {})",
+                dst.display(),
+                vault_src.display()
+            );
         }
         if fs::rename(vault_src, dst).is_ok() {
             return Ok(true);
         }
-        copy_path_recursive(vault_src, dst)?;
+        copy_file_via_staging(vault_src, dst)?;
         fs::remove_file(vault_src)?;
         return Ok(true);
     }
 
-    // 目录还原
+    // 目录还原：禁止直接删除已有不同内容的目标目录。
     if dst.exists() {
-        if dst.is_dir() {
-            fs::remove_dir_all(dst)?;
-        } else {
-            fs::remove_file(dst)?;
+        if paths_equal_recursive(vault_src, dst)? {
+            fs::remove_dir_all(vault_src)?;
+            return Ok(true);
         }
+        bail!(
+            "还原目标目录已存在且与保险箱备份不一致，已拒绝覆盖以免丢失文件: {} (备份: {})",
+            dst.display(),
+            vault_src.display()
+        );
     }
     if fs::rename(vault_src, dst).is_ok() {
         return Ok(true);
     }
-    copy_path_recursive(vault_src, dst)?;
+    copy_dir_via_staging(vault_src, dst)?;
     fs::remove_dir_all(vault_src)?;
     Ok(true)
 }
@@ -700,5 +882,67 @@ mod tests {
         assert!(ensure_safe_single_name("5.3.2.401").is_ok());
         assert!(ensure_safe_single_name(r"a\b").is_err());
         assert!(ensure_safe_single_name("..").is_err());
+    }
+
+    #[test]
+    fn review_existing_partial_vault_should_not_discard_source() {
+        let dir = temp_dir("partial_vault");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("part1"), b"a").unwrap();
+        fs::write(src.join("part2"), b"b").unwrap();
+        fs::write(dst.join("part1"), b"a").unwrap();
+
+        let res = move_to_vault(&src, &dst);
+        assert!(res.is_err(), "保险箱已存在残缺目标时应报错保留源数据");
+        assert!(
+            src.join("part2").is_file(),
+            "源文件 part2 绝不可被丢弃"
+        );
+        assert_eq!(fs::read(src.join("part2")).unwrap(), b"b");
+        assert!(dst.join("part1").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_operation_lock_shares_across_versions_with_same_vault() {
+        let root = temp_dir("shared_vault_lock");
+        let v1 = root.join("6.0.0.39");
+        let v2 = root.join("6.0.0.40");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&v2).unwrap();
+
+        let _lock1 = OperationLock::acquire(&v1).unwrap();
+        let err = OperationLock::acquire(&v2)
+            .err()
+            .expect("共享同一保险箱根的另一版本目录并发加锁应被阻止");
+        assert!(format!("{err:#}").contains("正在处理"));
+        drop(_lock1);
+
+        let _lock2 = OperationLock::acquire(&v2).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_restore_from_vault_refuses_clobbering_conflicting_dir() {
+        let dir = temp_dir("restore_dir_conflict");
+        let vault_src = dir.join("vault_old");
+        let dst = dir.join("target_dir");
+        fs::create_dir_all(&vault_src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(vault_src.join("a.txt"), b"from-old").unwrap();
+        fs::write(dst.join("a.txt"), b"from-new").unwrap();
+        fs::write(dst.join("extra.txt"), b"keep-me").unwrap();
+
+        let err = restore_from_vault(&vault_src, &dst).unwrap_err();
+        assert!(format!("{err:#}").contains("拒绝覆盖"));
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"from-new");
+        assert_eq!(fs::read(dst.join("extra.txt")).unwrap(), b"keep-me");
+        assert_eq!(fs::read(vault_src.join("a.txt")).unwrap(), b"from-old");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

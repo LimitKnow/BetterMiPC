@@ -119,6 +119,14 @@ enum Commands {
         /// 单独设置桌面 OSD 提示模式
         #[arg(long, value_enum)]
         osd: Option<ServiceModeArg>,
+        /// 单独覆盖双层局域网互联修复开关（true / false）
+        #[arg(long)]
+        lan_continuity_fix: Option<bool>,
+    },
+    /// 单独应用或还原双层局域网互联自愈修复（delayed-auto 依赖链 + 登录自愈守护任务）
+    Continuity {
+        #[command(subcommand)]
+        action: ContinuityAction,
     },
     /// 一键完整还原所有前端、DLL、服务、计划任务与保险箱文件
     Revert {
@@ -150,6 +158,26 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand, Clone)]
+enum ContinuityAction {
+    /// 应用双层局域网互联修复（delayed-auto 依赖链 + 登录自愈守护任务）
+    Apply {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 仅修改服务与计划任务，不立即重启服务
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// 还原 BetterMiPC 施加的局域网互联服务配置并移除登录守护任务
+    Revert {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 仅还原配置，不重启服务
+        #[arg(long)]
+        no_restart: bool,
+    },
+}
+
 fn preset_to_config(preset: PresetArg) -> SlimmerConfig {
     match preset {
         PresetArg::Recommended => SlimmerConfig::recommended_remove(),
@@ -165,6 +193,7 @@ fn main() -> Result<()> {
         cli.command,
         Commands::Apply { files_only: false, .. }
             | Commands::Revert { files_only: false, .. }
+            | Commands::Continuity { .. }
             | Commands::RepairMicont { .. }
             | Commands::PurgeVault { .. }
     );
@@ -194,8 +223,9 @@ fn main() -> Result<()> {
             );
             println!("核心互联保护: 妙享桌面 / 小米互传 / 跨端剪贴板 [已锁定保护]");
             println!("互联服务状态: micont_service — {}", st.micont_health.summary_text());
+            println!("局域网互联  : {}", st.continuity_summary);
             if st.micont_health.is_broken() {
-                println!("修复建议    : 运行 BetterMiPC_CLI repair-micont 一键修复并配置延迟启动/依赖 MiService");
+                println!("修复建议    : 运行 BetterMiPC_CLI repair-micont 一键修复并配置延迟启动");
             }
         }
         Commands::Apply {
@@ -219,6 +249,7 @@ fn main() -> Result<()> {
             tool_boot_boost,
             services,
             osd,
+            lan_continuity_fix,
         } => {
             let mut cfg = if let Some(path) = config {
                 SlimmerConfig::load_from_file(&path)?
@@ -286,11 +317,26 @@ fn main() -> Result<()> {
             if let Some(m) = osd {
                 cfg.services.osd = m.into();
             }
+            if let Some(enabled) = lan_continuity_fix {
+                cfg.lan_continuity_fix = enabled;
+            }
 
             for line in ops::apply_all(dir.as_deref(), &cfg, no_kill)? {
                 println!("{line}");
             }
         }
+        Commands::Continuity { action } => match action {
+            ContinuityAction::Apply { dir, no_restart } => {
+                for line in ops::apply_continuity_only(dir.as_deref(), no_restart)? {
+                    println!("{line}");
+                }
+            }
+            ContinuityAction::Revert { dir, no_restart } => {
+                for line in ops::revert_continuity_only(dir.as_deref(), no_restart)? {
+                    println!("{line}");
+                }
+            }
+        },
         Commands::Revert {
             dir,
             files_only,

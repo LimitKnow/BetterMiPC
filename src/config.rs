@@ -297,6 +297,9 @@ impl ServiceConfig {
 pub struct SlimmerConfig {
     pub ui: UiConfig,
     pub services: ServiceConfig,
+    /// 局域网互联修复（micont_service 延迟启动依赖 + 登录桌面自检守护任务）
+    #[serde(default)]
+    pub lan_continuity_fix: bool,
     /// 是否跳过真实系统的 sc/schtasks/注册表操作（用于离线目录沙盒测试）
     #[serde(default)]
     pub files_only: bool,
@@ -315,6 +318,7 @@ impl SlimmerConfig {
         Self {
             ui: UiConfig::recommended_remove(),
             services: ServiceConfig::recommended_b2(),
+            lan_continuity_fix: true,
             files_only: false,
         }
     }
@@ -324,6 +328,7 @@ impl SlimmerConfig {
         Self {
             ui: UiConfig::recommended_hide(),
             services: ServiceConfig::conservative_b1(),
+            lan_continuity_fix: true,
             files_only: false,
         }
     }
@@ -333,6 +338,7 @@ impl SlimmerConfig {
         Self {
             ui: UiConfig::all_keep(),
             services: ServiceConfig::all_keep(),
+            lan_continuity_fix: false,
             files_only: false,
         }
     }

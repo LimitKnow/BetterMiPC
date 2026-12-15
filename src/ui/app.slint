@@ -124,6 +124,110 @@ component OptionRow inherits Rectangle {
     }
 }
 
+component ToggleSegment inherits Rectangle {
+    in property <string> opt0: "关闭";
+    in property <string> opt1: "启用修复";
+    in-out property <bool> value: true;
+    callback changed(bool);
+
+    height: 30px;
+    width: 192px;
+    border-radius: 7px;
+    background: #141923;
+    border-width: 1px;
+    border-color: #2b3446;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 5px;
+            background: !root.value ? #334155 : transparent;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = false; root.changed(false); }
+            }
+            Text {
+                text: root.opt0;
+                font-size: 12px;
+                color: !root.value ? #f8fafc : #94a3b8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 5px;
+            background: root.value ? #0ea5e9 : transparent;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = true; root.changed(true); }
+            }
+            Text {
+                text: root.opt1;
+                font-size: 12px;
+                color: root.value ? #ffffff : #94a3b8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component BooleanOptionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> desc;
+    in property <string> opt0: "关闭";
+    in property <string> opt1: "启用修复";
+    in-out property <bool> value: true;
+    callback changed(bool);
+
+    height: 54px;
+    border-radius: 9px;
+    background: #1b2230;
+    border-width: 1px;
+    border-color: #273144;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.title;
+                font-size: 13px;
+                font-weight: 600;
+                color: #f1f5f9;
+                overflow: elide;
+            }
+            Text {
+                text: root.desc;
+                font-size: 11px;
+                color: #8b9bb4;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ToggleSegment {
+                opt0: root.opt0;
+                opt1: root.opt1;
+                value <=> root.value;
+                changed(v) => { root.changed(v); }
+            }
+        }
+    }
+}
+
 component PillButton inherits Rectangle {
     in property <string> label;
     in property <color> bg: #263145;
@@ -157,11 +261,11 @@ component PillButton inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "BetterMiPC · 小米电脑管家 6.0 精简与美化工具 (A1+A2+A3+B1+B2)";
+    title: "BetterMiPC · 小米电脑管家 6.0 精简美化与互联自愈工具 (A1+A2+A3+B1+B2)";
     preferred-width: 820px;
-    preferred-height: 700px;
+    preferred-height: 720px;
     min-width: 740px;
-    min-height: 600px;
+    min-height: 620px;
     background: #10151f;
     default-font-family: "Microsoft YaHei UI";
 
@@ -171,8 +275,16 @@ export component AppWindow inherits Window {
     in-out property <string> micont-status-text: "正在检测 micont_service 状态...";
     in-out property <bool> micont-broken: false;
     in-out property <bool> micont-optimal: false;
-    in-out property <string> log-text: "就绪。默认已载入推荐配置（12 处通用冗余界面移除 + 冗余服务 B2 永久移除；首页电池卡默认保留，台式机适合移除，核心互联三件套已锁定保护）。";
+    in-out property <string> continuity-status: "检测中...";
+    in-out property <bool> continuity-warning: false;
+    in-out property <int> vaulted-items-count: 0;
+    in-out property <bool> confirm-purge-open: false;
+    in-out property <string> confirm-purge-target: "";
+    in-out property <string> log-text: "就绪。默认已载入推荐配置（12 处通用冗余界面移除 + B2 永久移除冗余服务 + 双层局域网互联修复；首页电池卡默认保留，台式机适合移除，核心互联三件套已锁定保护）。";
     in-out property <bool> busy: false;
+
+    // 随应用启用的双层局域网互联修复开关
+    in-out property <bool> opt-lan-continuity-fix: true;
 
     // 13 处界面三态 (0=保留, 1=隐藏, 2=移除)
     in-out property <int> ui-top-app-store: 2;
@@ -209,7 +321,11 @@ export component AppWindow inherits Window {
     callback apply-clicked();
     callback revert-clicked();
     callback repair-micont-clicked();
+    callback continuity-apply-clicked();
+    callback continuity-revert-clicked();
     callback purge-vault-clicked();
+    callback cancel-purge-vault();
+    callback confirm-purge-vault();
 
     VerticalLayout {
         padding: 16px;
@@ -292,11 +408,19 @@ export component AppWindow inherits Window {
                     alignment: center;
                     PillButton {
                         label: "选择目录";
-                        clicked => { root.pick-dir(); }
+                        clicked => {
+                            if (!root.busy && !root.confirm-purge-open) {
+                                root.pick-dir();
+                            }
+                        }
                     }
                     PillButton {
                         label: "刷新状态";
-                        clicked => { root.refresh-status(); }
+                        clicked => {
+                            if (!root.busy) {
+                                root.refresh-status();
+                            }
+                        }
                     }
                 }
             }
@@ -315,7 +439,7 @@ export component AppWindow inherits Window {
                     clicked => { root.active-tab = 0; }
                 }
                 PillButton {
-                    label: "2. 后台服务移除 (B1/B2)";
+                    label: "2. 后台服务与互联";
                     active: root.active-tab == 1;
                     clicked => { root.active-tab = 1; }
                 }
@@ -332,15 +456,15 @@ export component AppWindow inherits Window {
                     label: "推荐全移除";
                     bg: #1e3a5f;
                     fg: #bae6fd;
-                    clicked => { root.preset-recommended(); }
+                    clicked => { if (!root.busy) { root.preset-recommended(); } }
                 }
                 PillButton {
                     label: "保守全隐藏";
-                    clicked => { root.preset-hide(); }
+                    clicked => { if (!root.busy) { root.preset-hide(); } }
                 }
                 PillButton {
                     label: "全部保留";
-                    clicked => { root.preset-keep(); }
+                    clicked => { if (!root.busy) { root.preset-keep(); } }
                 }
             }
         }
@@ -508,7 +632,7 @@ export component AppWindow inherits Window {
                                 spacing: 3px;
                                 horizontal-stretch: 1;
                                 Text {
-                                    text: root.micont-broken ? "⚠ 核心互联服务体检 (micont_service)" : "✓ 核心互联服务体检 (micont_service)";
+                                    text: root.micont-broken ? "⚠ 核心互联服务体检 (micont_service)" : "● 核心互联服务体检 (micont_service)";
                                     font-size: 12.5px;
                                     font-weight: 700;
                                     color: root.micont-broken ? #fbbf24 : #7dd3fc;
@@ -532,6 +656,51 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                    }
+
+                    // 双层局域网互联自愈诊断与快捷控制条
+                    Rectangle {
+                        height: 46px;
+                        border-radius: 9px;
+                        background: root.continuity-warning ? #2b1e10 : #161e2e;
+                        border-width: 1px;
+                        border-color: root.continuity-warning ? #d97706 : #273144;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            alignment: space-between;
+                            Text {
+                                text: "双层互联自愈状态: " + root.continuity-status;
+                                font-size: 11px;
+                                color: root.continuity-warning ? #fbbf24 : #93c5fd;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: center;
+                                PillButton {
+                                    label: "启用双层自愈";
+                                    bg: #1e3a5f;
+                                    fg: #bae6fd;
+                                    clicked => { if (!root.busy) { root.continuity-apply-clicked(); } }
+                                }
+                                PillButton {
+                                    label: "撤销自愈";
+                                    bg: #263145;
+                                    fg: #cbd5e1;
+                                    clicked => { if (!root.busy) { root.continuity-revert-clicked(); } }
+                                }
+                            }
+                        }
+                    }
+
+                    BooleanOptionRow {
+                        title: "随应用启用双层局域网互联修复（防开机/锁屏失联）";
+                        desc: "协同服务 delayed-auto 依赖链 + 登录桌面 15s 自动自检恢复任务（不复活已禁用服务）";
+                        value <=> root.opt-lan-continuity-fix;
                     }
 
                     OptionRow {
@@ -615,16 +784,62 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "执行日志（所有修改均有 .orig.bak / .reg / .xml 与隔离保险箱备份，可随时无损还原）";
+                        text: "执行日志（修改均有 .orig.bak / .reg / .xml 与保险箱备份；清空保险箱后对应文件备份将无法本地还原）";
                         font-size: 12px;
                         color: #94a3b8;
                         vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
                     }
                     PillButton {
                         label: "清空保险箱释放空间";
                         bg: #451a24;
                         fg: #fda4af;
-                        clicked => { root.purge-vault-clicked(); }
+                        clicked => {
+                            if (!root.busy) {
+                                root.purge-vault-clicked();
+                            }
+                        }
+                    }
+                }
+
+                if root.confirm-purge-open: Rectangle {
+                    border-radius: 8px;
+                    background: #2b121b;
+                    border-width: 1px;
+                    border-color: #be123c;
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+                        Text {
+                            text: "⚠ 危险操作二次确认（目标：" + root.confirm-purge-target + "）：将永久删除隔离保险箱中的 " + root.vaulted-items-count + " 项文件/旧版本备份且无法本地还原（服务与任务等其余状态不受影响）。";
+                            font-size: 11.5px;
+                            color: #fecdd3;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: center;
+                            PillButton {
+                                label: "取消";
+                                bg: #334155;
+                                fg: #e2e8f0;
+                                clicked => { root.cancel-purge-vault(); }
+                            }
+                            PillButton {
+                                label: "确认永久清空";
+                                bg: #be123c;
+                                fg: #ffffff;
+                                clicked => {
+                                    if (!root.busy) {
+                                        root.confirm-purge-vault();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

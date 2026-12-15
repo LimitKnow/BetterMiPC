@@ -1,3 +1,4 @@
+pub mod continuity;
 pub mod services;
 pub mod web_a1;
 pub mod web_a2;

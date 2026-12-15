@@ -41,9 +41,39 @@ const REPL_TOOL_DISPLAY_REMOVED: &[u8] = br#",tab:ob.Touchpad}}]}"#;
 const SIG_TOOL_CLEANUP_ITEM: &[u8] = br#"{value:"cleanup",label:"\u7535\u8111\u6e05\u7406",kind:"component",icon:"cleanup",render:()=>Object(c.jsx)(yL,{})}"#;
 const SIG_TOOL_SPEEDUP_ITEM: &[u8] = br#"{value:"speedup",label:"\u5f00\u673a\u52a0\u901f",kind:"component",icon:"speedup",render:()=>Object(c.jsx)(eV,{})}"#;
 
+const A2_REMOVAL_SIGNATURES: &[&[u8]] = &[
+    SIG_NAV_FEEDBACK,
+    SIG_TOP_APP_STORE_ITEM,
+    SIG_TOP_MIGRATE_ITEM,
+    SIG_TOP_APP_STORE_EFFECT,
+    SIG_HOME_TOP,
+    SIG_HOME_BOTTOM_Z,
+    SIG_BATTERY_EFFECTS,
+    SIG_BATTERY_MODE_LIST_START,
+    SIG_TOOL_DISPLAY,
+    SIG_TOOL_CLEANUP_ITEM,
+    SIG_TOOL_SPEEDUP_ITEM,
+];
+
+fn has_a2_modifications(current: &[u8], baseline: &[u8]) -> bool {
+    A2_REMOVAL_SIGNATURES.iter().any(|sig| {
+        bytes::find_bytes(baseline, sig).is_some() && bytes::find_bytes(current, sig).is_none()
+    })
+}
+
 pub fn is_patched(version_dir: &Path) -> bool {
     let path = version_dir.join(MAIN_JS_REL);
-    backup::backup_path(&path).exists()
+    let bak = backup::backup_path(&path);
+    if !path.is_file() || !bak.is_file() {
+        return false;
+    }
+    let Ok(current) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(baseline) = std::fs::read(&bak) else {
+        return false;
+    };
+    has_a2_modifications(&current, &baseline)
 }
 
 /// 纯内存补丁函数（便于离线单元测试与真实文件校验）。
@@ -261,9 +291,51 @@ pub fn apply(version_dir: &Path, ui: &UiConfig) -> Result<Vec<String>> {
 
 pub fn revert(version_dir: &Path) -> Result<Vec<String>> {
     let path = version_dir.join(MAIN_JS_REL);
+    if !is_patched(version_dir) {
+        return Ok(Vec::new());
+    }
     if backup::restore_backup_if_exists(&path)? {
         Ok(vec![format!("✓ [A2] 已从 .orig.bak 还原: {}", path.display())])
     } else {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_a2_modified_main_js_with_backup_is_not_clobbered_by_hide_or_revert() {
+        let ver = std::env::temp_dir().join(format!("bettermipc_a2_own_{}", std::process::id()));
+        if ver.exists() {
+            let _ = std::fs::remove_dir_all(&ver);
+        }
+        let js_path = ver.join(MAIN_JS_REL);
+        std::fs::create_dir_all(js_path.parent().unwrap()).unwrap();
+
+        let baseline = [
+            b"prefix,".as_slice(),
+            SIG_NAV_FEEDBACK,
+            b",middle,".as_slice(),
+            SIG_HOME_TOP,
+            b",suffix".as_slice(),
+        ]
+        .concat();
+        let non_a2_modified = [baseline.as_slice(), b"/*unrelated*/"].concat();
+        std::fs::write(&js_path, &non_a2_modified).unwrap();
+        std::fs::write(backup::backup_path(&js_path), &baseline).unwrap();
+
+        assert!(!is_patched(&ver), "非 A2 修改不应被识别为已启用 A2");
+
+        apply(&ver, &UiConfig::recommended_hide()).unwrap();
+        assert_eq!(std::fs::read(&js_path).unwrap(), non_a2_modified);
+        assert!(backup::backup_path(&js_path).is_file());
+
+        revert(&ver).unwrap();
+        assert_eq!(std::fs::read(&js_path).unwrap(), non_a2_modified);
+        assert!(backup::backup_path(&js_path).is_file());
+
+        let _ = std::fs::remove_dir_all(&ver);
     }
 }
