@@ -17,13 +17,13 @@
 
 ![界面精简标签页（13 处保留/隐藏/移除控制）](docs/images/gui_ui_tab.png)
 
-### 2. 后台服务、驱动、互联体检与残留清理（含核心互联白名单锁定）
+### 2. 后台服务与双层互联自愈（含核心互联白名单锁定、`micont_service` 体检与登录守护）
 
-![后台服务与插件清理标签页（含 micont_service 核心互联体检与 B1/B2 治理）](docs/images/gui_services_tab.png)
+![后台服务与互联标签页（含 micont_service 体检、双层互联自愈与 B1/B2 治理）](docs/images/gui_services_tab.png)
 
-### 3. 执行日志与隔离保险箱管理
+### 3. 执行日志与隔离保险箱管理（含永久清空二次确认）
 
-![执行日志与隔离保险箱标签页](docs/images/gui_logs_tab.png)
+![执行日志与隔离保险箱标签页（含 v1.0.3 执行日志与清空保险箱二次确认）](docs/images/gui_logs_tab.png)
 
 ---
 
@@ -39,11 +39,11 @@
   - **B2 物理永久移除**：先完成全组查询与 `.reg`（服务）/ 标准 UTF-16LE `.xml`（计划任务）备份验证后再执行 `sc delete` / `schtasks /Delete`，确认服务与任务实际删除后再将同组冗余组件与大体积安装包移入隔离保险箱（为保证 100% 可回滚，暂跳过不可逆 `pnputil` 驱动存储卸载），并通过 A3 IL 补丁阻断自动更新防覆盖。
 - **核心互联硬编码保护白名单 + 一键无损还原**
   - 严格锁定 **妙享桌面 / 小米互传 / 跨端剪贴板** 及其全部核心服务与 `MiSmartShareDLL.dll` 静态导入 DLL，拒绝任何破坏性误删。
-  - 所有改写均基于首次不可变 `.orig.bak` 基线与同级 `_bettermipc_vault` 隔离保险箱，支持随时在 `保留 ↔ 隐藏 ↔ 移除` 及 `B1 ↔ B2` 间反复切换（含未重启连续切换 B2/B1 时的注册表 `RegistryOnly` 态精确清理），并可一键还原出厂状态。
-  - **零联网、零遥测、完全离线本地运行**，且与社区常见的机型/地区/互联修复补丁（如 `MiPCManager_Patch`）完全兼容。
-- **核心互联服务 `micont_service` 自动体检与一键修复/优化（v1.0.2 新增）**
-  - 自动检测小米电脑管家 `6.0.0.39` 官方安装 60 秒超时自删 Bug 导致的 `micont_service` 缺失（`1060`）、注册表隐藏待删标记（`DeleteFlag=1`）以及服务禁用/停止状态。
-  - GUI 服务页内置实时体检卡片（异常时顶部联动琥珀色可点击告警徽章），CLI 提供 `status` 展示与 `repair-micont` 子命令，可一键基于受保护的当前版本 `MiSmartShare\micont_service.exe` 重建服务并配置 `delayed-auto` 延迟启动、`depend= MiService` 依赖关系与 5 秒异常自动重启恢复策略。
+  - 所有改写均基于首次不可变 `.orig.bak` 基线（A2 附带归属校验）与同级 `_bettermipc_vault` 隔离保险箱（记录 `source_version` 跨版本隔离、暂存全字节校验与同名内容冲突不覆盖、GUI 清空保险箱二次确认锁目标），支持随时在 `保留 ↔ 隐藏 ↔ 移除` 及 `B1 ↔ B2` 间反复切换（含未重启连续切换 B2/B1 时的注册表 `RegistryOnly` 态精确清理），并可一键还原出厂状态。
+  - **零联网、零遥测、完全离线本地运行**：独立按目标设计并演进，不依赖其他外部补丁项目。
+- **核心互联服务 `micont_service` 体检修复 + 双层局域网互联自愈（v1.0.2 ~ v1.0.3）**
+  - **缺失/待删一键重建（`repair-micont`）**：自动检测官方安装 60 秒超时自删导致的 `micont_service` 缺失（`1060`）、`DeleteFlag=1` 待删锁定及禁用/停止状态，可基于受保护的当前版本 `MiSmartShare\micont_service.exe` 重建或优化服务并配置 5 秒异常自动重启策略。
+  - **双层局域网互联自愈（`continuity apply|revert`）**：① 服务启动排序层：将 `micont_service` 及本机**未禁用**的关联协同服务（`dist_service`、`DistributedService`、`handoff_service`）设为 `delayed-auto` 并补齐依赖链，同时**严格禁止**将已被禁用的 `MiService` 纳入强依赖，并通过 `v2` 修改归属校验确保绝不复活 B1/B2 或外部工具已禁用的服务；② 登录自愈守护层：注册登录触发计划任务 `\BetterMiPC_ContinuityLogonGuard`（15 秒延迟、`S-1-5-18` 内嵌 UTF-16LE 脚本、`Global\` 互斥锁），仅按当前进程 PID 与 `StartTime` 只读排查锁屏停留导致的 `account_id=0000` / 超时卡死并复核重启。
 
 ---
 
@@ -98,14 +98,17 @@
 
 ```mermaid
 flowchart LR
-    U[GUI / CLI 配置] --> B[不可变 .orig.bak 基线]
-    B --> A1[A1: index.html 外挂 CSS/JS 自适应重排]
-    B --> A2[A2: main.js 唯一特征源码剔除]
-    B --> A3[A3: XiaomiPCManager.dll BAML 折叠 + 568→468 + .bmipc IL 桩]
-    U --> S[B1 逻辑禁用 / B2 物理移除]
-    S --> W{核心互联白名单校验}
-    W -- 放行非核心项 --> V[隔离保险箱 + .reg/.xml 备份]
-    W -- 核心三件套与静态 DLL --> P[锁定保护，拒绝触碰]
+    U["GUI / CLI 配置"] --> B["不可变 .orig.bak 基线"]
+    B --> A1["A1: index.html 外挂 CSS/JS 自适应重排"]
+    B --> A2["A2: main.js 唯一特征源码剔除"]
+    B --> A3["A3: XiaomiPCManager.dll BAML 折叠 + 568→468 + .bmipc IL 桩"]
+    U --> S["B1 逻辑禁用 / B2 物理移除"]
+    S --> W{"核心互联白名单校验"}
+    W -- "放行非核心项" --> V["隔离保险箱 source_version + .reg/.xml 备份"]
+    W -- "核心三件套与静态 DLL" --> P["锁定保护，拒绝触碰"]
+    U --> C["repair-micont / 双层互联自愈"]
+    C --> C1["一层: delayed-auto 依序启动（禁连 DISABLED MiService）"]
+    C --> C2["二层: \\BetterMiPC_ContinuityLogonGuard 仅扫当前 PID"]
 ```
 
 ---
@@ -120,45 +123,50 @@ flowchart LR
 
 ### 方式一：图形界面（推荐）
 
-1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.2.exe`。
+1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.3.exe`。
 2. 双击运行并在 UAC 弹窗中点击**「是」**。
-3. 程序默认加载**「推荐：全面移除」**预设（12 处通用界面项移除 + 冗余服务 B2 移除 + 默认保留首页电池卡、OSD 与核心互联三件套；台式机可在「1. 界面精简 (13 项)」中将「首页顶部电池状态卡片」设为移除，或在两页中逐项微调 / 切换「保守全隐藏」）。
+3. 程序默认加载**「推荐：全面移除」**预设（12 处通用界面项移除 + 冗余服务 B2 移除 + 双层局域网互联修复；默认保留首页电池卡、OSD 与核心互联三件套；台式机可在「1. 界面精简 (13 项)」中将「首页顶部电池状态卡片」设为移除，或在「2. 后台服务与互联」页微调）。
 4. 点击右下角**「立即应用修改」**，完成后重新启动小米电脑管家即可生效。
 
 ### 方式二：命令行（CLI）
 
-在管理员终端中运行 `BetterMiPC_CLI_v1.0.2.exe`：
+在管理员终端中运行 `BetterMiPC_CLI_v1.0.3.exe`：
 
 ```powershell
-# 查看当前安装目录、各层补丁状态与 micont_service 核心互联服务体检结果
-.\BetterMiPC_CLI_v1.0.2.exe status
+# 查看当前安装目录、各层补丁状态、micont_service 体检及双层互联自愈状态
+.\BetterMiPC_CLI_v1.0.3.exe status
 
-# 一键应用推荐全移除方案 (A1 + A2 + A3 + B2)
-.\BetterMiPC_CLI_v1.0.2.exe apply --preset recommended
+# 一键应用推荐全移除方案 (A1 + A2 + A3 + B2 + 双层局域网互联修复)
+.\BetterMiPC_CLI_v1.0.3.exe apply --preset recommended
 
-# 一键应用保守方案 (全部隐藏 + B1 逻辑禁用，不改 main.js、不删文件)
-.\BetterMiPC_CLI_v1.0.2.exe apply --preset hide
+# 仅独立应用或撤销双层局域网互联自愈修复（delayed-auto 依赖链 + 登录守护任务）
+.\BetterMiPC_CLI_v1.0.3.exe continuity apply
+.\BetterMiPC_CLI_v1.0.3.exe continuity revert
+
+# 一键应用保守方案 (全部隐藏 + B1 逻辑禁用 + 双层互联修复，不改 main.js、不删文件)
+.\BetterMiPC_CLI_v1.0.3.exe apply --preset hide
 
 # 混合精细定制示例（逐项覆盖隐藏或移除；台式机可追加 --home-battery remove）
-.\BetterMiPC_CLI_v1.0.2.exe apply --preset recommended `
+.\BetterMiPC_CLI_v1.0.3.exe apply --preset recommended `
   --home-battery remove `
   --home-perf-mode hide `
   --cc-perf-mode hide `
   --tool-display keep `
-  --services b1
+  --services b1 `
+  --lan-continuity-fix false
 
 # 导出 / 加载 JSON 配置文件
-.\BetterMiPC_CLI_v1.0.2.exe export-config --preset recommended my_profile.json
-.\BetterMiPC_CLI_v1.0.2.exe apply --config my_profile.json
+.\BetterMiPC_CLI_v1.0.3.exe export-config --preset recommended my_profile.json
+.\BetterMiPC_CLI_v1.0.3.exe apply --config my_profile.json
 
-# 检测并一键修复/优化核心互联服务 micont_service（解决官方安装超时自删 1060 / DeleteFlag=1 及开机竞态）
-.\BetterMiPC_CLI_v1.0.2.exe repair-micont
+# 检测并一键修复/优化缺失或待删的核心互联服务 micont_service
+.\BetterMiPC_CLI_v1.0.3.exe repair-micont
 
-# 一键完整还原所有界面、DLL、服务、计划任务与保险箱文件
-.\BetterMiPC_CLI_v1.0.2.exe revert
+# 一键完整还原所有界面、DLL、服务、计划任务、互联修复与保险箱文件
+.\BetterMiPC_CLI_v1.0.3.exe revert
 
 # 确认稳定后，永久清空隔离保险箱释放磁盘空间（不可逆）
-.\BetterMiPC_CLI_v1.0.2.exe purge-vault
+.\BetterMiPC_CLI_v1.0.3.exe purge-vault
 ```
 
 > 离线目录沙盒测试可附加 `--dir <副本路径> --files-only --no-kill`，仅对指定副本执行文件级补丁，不触碰真实系统服务。
@@ -214,10 +222,10 @@ flowchart LR
 
 ```powershell
 # 静态代码检查（零告警门禁）
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
-# 运行自动化测试（含服务备份/还原隔离单测；若本机装有 6.0.0.39 会自动基于原厂基线执行全链路沙盒验证）
-cargo test
+# 运行自动化测试（含服务备份/还原/互联状态机与真实 6.0.0.39 沙盒端到端验证）
+cargo test --locked
 
 # 编译 Release 优化产物（自动嵌入 UAC 清单；rustc 逆序匹配 --remap-path-prefix，宽前缀须放前面、精确路径放后面）
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$PWD=/src --remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=/cargo/registry -C link-arg=/PDBALTPATH:%_PDB%"

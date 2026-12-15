@@ -7,14 +7,15 @@
 1. **环境**：Windows x64 + Rust (Edition 2024) + MSVC 构建工具链。
 2. **提交前必跑检查**：
    ```powershell
-   cargo clippy --all-targets -- -D warnings
-   cargo test
+   cargo clippy --locked --all-targets -- -D warnings
+   cargo test --locked
    ```
 3. **代码与安全底线**：
    - 严禁向仓库提交任何小米官方二进制文件、图标、受版权保护资源或个人隐私/凭据信息。
    - 任何新增的前端/BAML 字节特征必须通过 `infra::bytes::locate_unique` 校验唯一性，避免跨版本误改。
    - 任何新增的服务/文件移除规则必须先核查核心可执行文件（尤其是 `MiSmartShareDLL.dll`）的 PE 静态导入表，严禁破坏核心互联白名单（妙享桌面 / 小米互传 / 跨端剪贴板）。
    - 所有修改必须保持可逆与幂等（从 `.orig.bak` 干净基线重打，并完整支持 `revert`）。
+   - 涉及 `micont_service` / 双层局域网互联或隔离保险箱改动时，必须遵守：`MiService` 禁用或缺失时严禁写入/保留 `depend= MiService`，服务变更须留存可回滚前后配置并校验归属，保险箱须绑定 `source_version` 防跨版本覆盖并执行 NTFS 重解析点校验。
 
 ## 适配 6.0.x 新版本提示
 

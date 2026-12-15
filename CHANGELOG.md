@@ -2,6 +2,25 @@
 
 All notable changes to **BetterMiPC** will be documented in this file.
 
+## [1.0.3] - 2026-12-16
+
+### Added
+- **双层局域网互联修复与锁屏登录自愈守护（协同服务排序 + `\BetterMiPC_ContinuityLogonGuard`）**：
+  - 与原有 `micont_service` 1060/`DeleteFlag=1` 重建体检整合，在 CLI（`continuity apply|revert`、`apply --lan-continuity-fix`、`status`）与 GUI「2. 后台服务与互联」提供独立开关、快捷控制与实时状态诊断。
+  - 将 `micont_service` 及本机**未禁用**的关联协同服务（`dist_service`、`DistributedService`、`handoff_service`）配置为 `delayed-auto` 延迟启动并补齐依赖链；`v2` 状态记录与归属校验确保绝不复活 B1/B2 或外部工具已禁用的服务，切预设时先协调旧互联状态，遇到外部修改冲突时保留冲突记录而不强覆盖。
+  - 新增 Windows 登录触发自愈守护任务 `\BetterMiPC_ContinuityLogonGuard`（`LogonTrigger` 延迟 15 秒，`S-1-5-18` 内嵌 UTF-16LE `-EncodedCommand`，`Global\BetterMiPC_ContinuityLogonGuard` 互斥锁防重入）：严格按当前 `micont_service` PID 与进程 `StartTime`（容差防 PID 重用误判旧进程日志）只读排查 `micont_service` 卡死在 `account_id=0000` / 超时未登录态，并在停服前二次复核，自动按序重启恢复桌面互联。
+
+### Fixed
+- **修复 `repair-micont` 在 `MiService` 已禁用时仍写入失效强依赖的问题**：当检测到 `MiService` 处于 `DISABLED` 或缺失时，`repair-micont` 与双层互联修复均严格禁止写入 `depend= MiService`（若现有配置仍残留对其依赖则自动剥离），并在健康体检中准确提示风险，防止 `micont_service` 下次启动失败。
+- **跨版本与旧版保险箱隔离保护**：状态文件记录 `source_version` 并于写前日志（WAL）阶段预先落盘；`preflight_vault_and_state` 与 `preflight_revert` 在终止进程及修改 A1/A2/A3 前执行预检，统一拒绝跨版本及缺少 `source_version` 的旧版/未完成保险箱自动还原，防止覆盖新版本文件或提前回滚旧版本界面。
+- **保险箱与插件同名内容冲突保护**：`move_to_vault` 采用独立暂存目录与全字节一致性校验，冲突时不丢弃源文件；`restore_from_vault` 单文件/目录还原与 B1 插件 `.disabled` 禁用/还原在目标已存在且内容不一致时拒绝覆盖并保留双方副本；崩溃 WAL 对账检测到内容冲突时保留原状不覆写。
+- **清空保险箱安全性与 GUI 状态一致性**：`purge_vault` 改为先严格解析 `service_prune_state.json` 并校验重解析点后再删除备份目录；保留 `purged_*` 永久清理历史记录且还原后不再误报「已完成全量还原」；GUI 新增清空保险箱二次确认条，确认期间及后台忙碌态锁定目录切换与刷新并快照目标路径；状态文件损坏时 `detect_status` 回退统计磁盘条目而非静默归零。
+- **B1 治理与 A2 归属加固**：计划任务 `<Enabled>` 仅检查 `<Settings>` 区块（忽略单个触发器禁用状态）；B1 停服结合阻塞等待与返回码/状态校验，并保留原有自定义 IFEO 调试器；A2 `is_patched`/`revert` 基于自身特征比对 `.orig.bak` 归属以防误覆盖外部修改；`disk_cleanup` 重复执行重扫父目录避免旧版本文件夹遗留。
+- **自查纵深状态与交互细节加固**：`continuity` 查询服务配置时交叉校验 `DeleteFlag` 与 SCM `1060`/`1072`（防止未重启注册态或待删态误判为就绪）；`detect_status` 在仍依赖禁用/缺失 `MiService` 时正确标示未就绪并提示风险；`revert_services_before_reapply` 仅重算关联服务基线并保留 `micont_service`，失败前先落盘剩余状态；`ops::revert_all` 严格校验互联状态文件；GUI 补齐预设按钮忙碌锁定并在切换 Tab 操作前清理待确认清空条。
+
+### Changed
+- **更新 `v1.0.3` GUI 预览截图并同步全部项目文档**：重新渲染 `docs/images/gui_*.png`（修复体检标题 `●` 字形缺字，展示双层互联自愈控制条与清空保险箱二次确认条），同步修订 `README.md`、`SECURITY.md`、`CONTRIBUTING.md` 与 `DISCLAIMER.md`。
+
 ## [1.0.2] - 2026-12-05
 
 ### Added
