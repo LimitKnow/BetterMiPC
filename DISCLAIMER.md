@@ -18,15 +18,16 @@
 
 ## 3. 风险与无担保声明（AS-IS）
 
-本工具依据 [GNU General Public License v3.0](LICENSE) 发布，按**“现状”（AS IS）**提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及不侵权担保）：
+本工具依据 [GNU General Public License v3.0 或更高版本](LICENSE) 发布，按**“现状”（AS IS）**提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及不侵权担保）。
 
-1. **系统级修改风险**：本工具需要 Windows 管理员权限以修改 `C:\Program Files` 下的文件、Windows 服务配置、计划任务及注册表（含可选启用的离线登录自愈守护计划任务 `\BetterMiPC_ContinuityLogonGuard`，支持通过 `continuity revert` 或一键 `revert` 独立撤销）。尽管已内置 `.orig.bak` 备份、`.reg`/`.xml` 导出与核心互联白名单保护，但因不同系统环境、杀毒软件策略或软件热更新导致的异常、闪退或功能失效，作者不承担任何直接或间接责任。
-2. **杀毒软件误报说明**：由于本工具涉及改写本地 `.dll`（PE32+ / .NET IL 重定位）、操作 Windows 服务及写入 IFEO 注册表项，部分安全软件（如 Windows Defender 或第三方杀毒软件）可能触发启发式误报。本项目完全开源且不具备任何联网能力，建议自行审阅源码并通过 `cargo build --release --locked` 从源码自行构建，或校验官方发布的 `SHA256SUMS.txt`。
-3. **不可逆操作提示**：`B2 物理移除` 默认将文件移至隔离保险箱 `_bettermipc_vault` 以支持一键还原；但一旦手动执行 **「清空保险箱 / `purge-vault`」**，相关备份文件将被永久删除且无法通过本工具恢复（需通过官方安装包重新修复安装）。
-4. **版本适配边界**：本工具的特征码与 BAML 补丁仅针对 **`XiaomiPCManager 6.0.0.39`** 验证通过。若官方发布新版本导致特征不匹配，本工具会主动中止写入以防误改。
+1. **系统级修改风险。** 本工具可能以管理员身份修改应用文件、系统服务、驱动配置、计划任务和注册表。IFEO 设置可能影响其他目录中同名的程序。登录守护任务 `\BetterMiPC_ContinuityLogonGuard` 以 SYSTEM 身份运行，可读取本地互联日志并重启相关服务。详情见[安全与隐私说明](SECURITY.md)。不同系统环境、杀毒软件策略或软件热更新可能导致异常、闪退或功能失效。
+2. **安全软件提示。** 本工具会修改本地 DLL、管理 Windows 服务及写入 IFEO 注册表项。遇到安全提示时请先停止操作并核实来源，勿直接当作误报。可审阅源码后使用 `cargo build --release --locked` 构建，或核对同一批发布产物的 `SHA256SUMS.txt` 和可用的构建来源证明。
+3. **恢复限制。** 文件补丁、服务和任务分步执行，失败时可能已经完成部分变更。请另行保留重要文件与配置。`revert` 依赖有效的备份和状态记录。遇到外部修改、文件损坏或服务待删时，可能需要人工核实、重启 Windows 后重试或使用厂商安装包修复。独立的 `repair-micont` 不由 `revert` 撤销。
+4. **永久删除。** B2 会删除部分服务和计划任务，并将对应文件移入保险箱。CLI 的 `purge-vault` 默认预览。使用 `--confirm` 并按提示输入 `PURGE`，或在 GUI 确认永久清理后，已删除的文件无法通过本工具找回，即使清理过程后来报错。
+5. **版本限制。** 补丁针对 `XiaomiPCManager 6.0.0.39` 设计。系统模式会校验安装登记、版本和发布者签名。离线测试会改写副本，请显式指定独立的版本副本目录。请勿将其他版本的文件或备份混用。
 
 ## 4. 第三方开源许可说明
 
-- 本工具源代码采用 **GPL-3.0-or-later** 许可协议。
-- 图形界面使用 [Slint](https://slint.dev/) 构建，在开源分发模式下遵循 GNU GPL v3.0 协议要求；若需以闭源或商业形式二次分发含 Slint 的产物，请自行遵守 Slint 官方许可条款或仅启用无 GUI 依赖的 CLI 构建模式（`cargo build --no-default-features`）。
-- 其余 Rust 依赖库（`clap`、`anyhow`、`serde`、`serde_json`、`winreg`、`sysinfo`、`windows-sys`、`rfd` 等）均遵循其各自的开源许可证（MIT / Apache-2.0）。
+- 本工具源代码采用 **GPL-3.0-or-later** 许可协议；任何再分发或衍生作品（无论是否包含图形界面）均须遵守 GPL 开源义务，**不包含闭源再分发授权**。
+- 图形界面使用 [Slint](https://slint.dev/) 构建，其开源许可选项为 **GPL-3.0-only**（另提供 Slint 官方商业/免版税许可选项）。按 GPL 协议分发含 Slint 的组合 GUI 产物时，整体受 **GNU GPL v3.0（GPL-3.0-only）** 约束；若仅构建命令行版本（`cargo build --no-default-features`），最终 CLI 二进制不会链接 Slint 运行时（注：当前 `Cargo.toml` 中 `slint-build` 仍位于无条件 `[build-dependencies]`，构建过程仍会编译该构建依赖），且 CLI 本体仍受本工具 **GPL-3.0-or-later** 许可约束。
+- 其余 Rust 直接依赖库（`anyhow`、`clap`、`roxmltree`、`serde`、`serde_json`、`sha2`、`winreg`、`sysinfo`、`windows-sys`、`rfd`、`embed-resource`）均遵循各自开源许可证（`MIT` 或 `Apache-2.0`）；完整依赖树与许可清单以 `Cargo.lock` 及各上游包声明为准。

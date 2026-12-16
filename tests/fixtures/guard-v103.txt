@@ -1,0 +1,159 @@
+$ErrorActionPreference = 'SilentlyContinue'
+function Test-MiContLogStuck {
+    param(
+        [string]$LogDir,
+        [int]$ProcId,
+        [long]$MaxBytes,
+        [Nullable[DateTime]]$MinWriteTime = $null
+    )
+    if ($ProcId -le 0 -or -not (Test-Path -LiteralPath $LogDir)) { return $false }
+    $pidTag = ('_{0:D6}_' -f $ProcId)
+    $files = @(Get-ChildItem -LiteralPath $LogDir -Filter "micont_service_micont_*$pidTag*.log" -File |
+        Where-Object { $null -eq $MinWriteTime -or $_.LastWriteTime -ge $MinWriteTime } |
+        Sort-Object Name)
+    if ($files.Count -eq 0) { return $false }
+    $stuck = $false
+    $loggedIn = $false
+    $explicitLogout = $false
+    foreach ($f in $files) {
+        $fs = $null
+        $sr = $null
+        try {
+            $fs = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+            $readBytes = 0L
+            while ($null -ne ($line = $sr.ReadLine())) {
+                $readBytes += [long]$line.Length + 2L
+                if ($readBytes -gt $MaxBytes) { break }
+                if ($line.Contains('MiAccountBase::OnAccountLogin')) {
+                    $loggedIn = $true
+                    $stuck = $false
+                    $explicitLogout = $false
+                } elseif ($line.Contains('MiAccountBase::OnAccountLogout')) {
+                    $loggedIn = $false
+                    $explicitLogout = $true
+                } elseif ($line.Contains('SetAdvertisingConfig')) {
+                    $idx = $line.IndexOf('set account_id=')
+                    if ($idx -ge 0) {
+                        $val = ($line.Substring($idx + 15).Trim() -split '[\s,;\]\)]')[0]
+                        if ($val -match '^0+$') {
+                            $stuck = $true
+                            $loggedIn = $false
+                        } elseif ($val.Length -gt 0) {
+                            $loggedIn = $true
+                            $stuck = $false
+                            $explicitLogout = $false
+                        }
+                    }
+                } elseif (($line.Contains('RefreshAccountRegion') -and $line.Contains('get account region timeout')) -or ($line.Contains('UserInfo::GetRegionCode') -and $line.Contains('can not get user token')) -or $line.Contains('this_account_id=[0000')) {
+                    $stuck = $true
+                }
+            }
+        } finally {
+            if ($null -ne $sr) { $sr.Dispose() }
+            if ($null -ne $fs) { $fs.Dispose() }
+        }
+    }
+    return ($stuck -and -not $loggedIn -and -not $explicitLogout)
+}
+
+$created = $false
+$mtx = New-Object System.Threading.Mutex($false, 'Global\BetterMiPC_ContinuityLogonGuard', [ref]$created)
+$acquired = $false
+try {
+    try {
+        $acquired = $mtx.WaitOne(0)
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    }
+    if (-not $acquired) { return }
+
+    $svc = Get-CimInstance Win32_Service -Filter "Name='micont_service'"
+    if ($null -eq $svc -or $svc.StartMode -eq 'Disabled') { return }
+
+    for ($i = 0; $i -lt 10 -and (($svc.State -replace '\s', '') -match '^(StartPending|StopPending)$'); $i++) {
+        Start-Sleep -Seconds 1
+        $svc = Get-CimInstance Win32_Service -Filter "Name='micont_service'"
+        if ($null -eq $svc -or $svc.StartMode -eq 'Disabled') { return }
+    }
+
+    $sso = Get-CimInstance Win32_Service -Filter "Name='MiService'"
+    if ($null -ne $sso -and $sso.StartMode -ne 'Disabled' -and $sso.State -ne 'Running') {
+        Start-Service -Name 'MiService' -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 3
+        $svc = Get-CimInstance Win32_Service -Filter "Name='micont_service'"
+        if ($null -eq $svc -or $svc.StartMode -eq 'Disabled') { return }
+    }
+
+    $wasRunning = (($svc.State -replace '\s', '') -eq 'Running')
+    $initialPid = [int]$svc.ProcessId
+    $needAction = -not $wasRunning
+
+    if ($wasRunning -and $initialPid -gt 0) {
+        $procStart = $null
+        try {
+            $p = Get-Process -Id $initialPid -ErrorAction Stop
+            if ($null -ne $p.StartTime) { $procStart = $p.StartTime.AddSeconds(-5) }
+        } catch {}
+        $needAction = Test-MiContLogStuck -LogDir 'C:\ProgramData\MI\Lyra\Log' -ProcId $initialPid -MaxBytes 16777216L -MinWriteTime $procStart
+    }
+
+    if (-not $needAction) { return }
+
+    Start-Sleep -Seconds 2
+    $svcNow = Get-CimInstance Win32_Service -Filter "Name='micont_service'"
+    if ($null -eq $svcNow -or $svcNow.StartMode -eq 'Disabled') { return }
+    $nowRunning = (($svcNow.State -replace '\s', '') -eq 'Running')
+    if ($wasRunning) {
+        if ($nowRunning) {
+            $nowPid = [int]$svcNow.ProcessId
+            $nowStart = $null
+            try {
+                $pNow = Get-Process -Id $nowPid -ErrorAction Stop
+                if ($null -ne $pNow.StartTime) { $nowStart = $pNow.StartTime.AddSeconds(-5) }
+            } catch {}
+            if (-not (Test-MiContLogStuck -LogDir 'C:\ProgramData\MI\Lyra\Log' -ProcId $nowPid -MaxBytes 16777216L -MinWriteTime $nowStart)) {
+                return
+            }
+        } else {
+            $wasRunning = $false
+        }
+    } elseif ($nowRunning) {
+        return
+    }
+
+    $deps = @()
+    foreach ($dName in @('dist_service', 'DistributedService', 'handoff_service')) {
+        $dSvc = Get-CimInstance Win32_Service -Filter "Name='$dName'"
+        if ($null -ne $dSvc -and $dSvc.StartMode -ne 'Disabled') {
+            if (($wasRunning -and $dSvc.State -eq 'Running') -or (-not $wasRunning -and $dSvc.StartMode -eq 'Auto')) {
+                $deps += $dName
+            }
+        }
+    }
+
+    if ($wasRunning) {
+        for ($i = $deps.Count - 1; $i -ge 0; $i--) {
+            Stop-Service -Name $deps[$i] -Force -ErrorAction SilentlyContinue
+        }
+        Stop-Service -Name 'micont_service' -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 20; $i++) {
+            $chk = Get-CimInstance Win32_Service -Filter "Name='micont_service'"
+            if ($null -eq $chk -or (($chk.State -replace '\s', '') -eq 'Stopped')) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+
+    Start-Service -Name 'micont_service' -ErrorAction Stop
+    if ($deps.Count -gt 0) {
+        Start-Sleep -Seconds 2
+        foreach ($dName in $deps) {
+            Start-Service -Name $dName -ErrorAction SilentlyContinue
+        }
+    }
+} finally {
+    if ($acquired) {
+        try { $mtx.ReleaseMutex() } catch {}
+    }
+    if ($null -ne $mtx) { $mtx.Dispose() }
+}

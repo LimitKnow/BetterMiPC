@@ -16,12 +16,16 @@ use crate::infra::backup;
 use crate::patches::services;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+mod guard;
+use guard::{GuardKind, GuardSpec, install_guard, remove_guard};
 
 pub const CORE_SERVICE: &str = "micont_service";
 pub const SSO_SERVICE: &str = "MiService";
@@ -129,6 +133,20 @@ impl SavedServiceConfig {
     }
 }
 
+/// 仅在操作未提交时允许识别两步配置写入的中间态。
+/// 保存变更前和计划写入的值，避免将用户事后的单字段修改误认为中断。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ConfigWrite {
+    before: SavedServiceConfig,
+    after: SavedServiceConfig,
+}
+
+impl ConfigWrite {
+    fn matches(&self, current: &SavedServiceConfig) -> bool {
+        self.before.same_effective_config(current) || self.after.same_effective_config(current)
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContinuityFixState {
     #[serde(default)]
@@ -137,6 +155,15 @@ pub struct ContinuityFixState {
     pub conflicts: Vec<SavedServiceConfig>,
     #[serde(default)]
     pub logon_task_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_guard: Option<String>,
+    /// 在替换已核实的旧版任务前，将原定义和注册意图一起原子写入受保护的保险箱。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_guard_xml: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_writes: Vec<ConfigWrite>,
     #[serde(default)]
     pub pending_restart_services: Vec<String>,
     #[serde(default)]
@@ -144,9 +171,72 @@ pub struct ContinuityFixState {
 }
 
 impl ContinuityFixState {
+    fn owns_current(&self, saved: &SavedServiceConfig, current: &SavedServiceConfig) -> bool {
+        saved.matches_applied(current) || self.pending_writes.iter().any(|w| w.matches(current))
+    }
+
+    fn forget_write(&mut self, name: &str) {
+        self.pending_writes
+            .retain(|w| !w.before.name.eq_ignore_ascii_case(name));
+    }
+
+    fn write_config(
+        &mut self,
+        version_dir: &Path,
+        before: &SavedServiceConfig,
+        after: &SavedServiceConfig,
+        exec: &dyn ContinuityExecutor,
+    ) -> Result<()> {
+        let mut current = before.as_original_config();
+        // SCM 分两次更新。每次仅改一个字段，校验该步后再记入下一步的写前状态。
+        if current.start_mode != after.start_mode {
+            let mut step = current.clone();
+            step.start_mode = after.start_mode;
+            self.write_step(version_dir, &current, &step, exec)?;
+            current = step;
+        }
+        if current.dependencies != after.dependencies {
+            self.write_step(version_dir, &current, after, exec)?;
+        }
+        Ok(())
+    }
+
+    fn write_step(
+        &mut self,
+        version_dir: &Path,
+        before: &SavedServiceConfig,
+        after: &SavedServiceConfig,
+        exec: &dyn ContinuityExecutor,
+    ) -> Result<()> {
+        self.forget_write(&before.name);
+        self.pending_writes.push(ConfigWrite {
+            before: before.as_original_config(),
+            after: after.as_original_config(),
+        });
+        save_state(version_dir, self)?;
+        if !exec
+            .query_service_config(&before.name)?
+            .is_some_and(|c| c.same_effective_config(before))
+        {
+            bail!("互联服务 {} 配置在写入前发生变化，已停止操作", before.name);
+        }
+        exec.configure_service(after)?;
+        if !exec
+            .query_service_config(&after.name)?
+            .is_some_and(|c| c.same_effective_config(after))
+        {
+            bail!("互联服务 {} 配置写入后未能核实，已保留重试记录", after.name);
+        }
+        self.forget_write(&before.name);
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.modified_services.is_empty()
             && !self.logon_task_installed
+            && self.pending_guard.is_none()
+            && self.legacy_guard_xml.is_none()
+            && self.pending_writes.is_empty()
             && self.pending_restart_services.is_empty()
             && self.started_disabled_services.is_empty()
     }
@@ -178,8 +268,14 @@ trait ContinuityExecutor {
     fn stop_service(&self, name: &str) -> Result<()>;
     fn start_service(&self, name: &str) -> Result<()>;
     fn query_task_exists(&self, task_name: &str) -> Result<bool>;
-    fn create_task_from_xml(&self, vault_root: &Path, task_name: &str, xml_bytes: &[u8]) -> Result<()>;
-    fn delete_task(&self, task_name: &str) -> Result<bool>;
+    fn task_definition(&self, task_name: &str) -> Result<Option<String>>;
+    fn create_task_from_xml(
+        &self,
+        vault_root: &Path,
+        task_name: &str,
+        xml_bytes: &[u8],
+    ) -> Result<()>;
+    fn delete_task(&self, task_name: &str, expected_xml: &str) -> Result<bool>;
     fn query_running_pid(&self, name: &str) -> Option<u32>;
     fn powershell_path(&self) -> Result<PathBuf>;
     fn sleep(&self, dur: Duration);
@@ -249,23 +345,37 @@ fn read_service_config_from_registry(name: &str) -> Result<Option<SavedServiceCo
         Err(e) => return Err(e).with_context(|| format!("读取服务注册表失败: {name}")),
     };
 
-    let delete_flag: u32 = key.get_value("DeleteFlag").unwrap_or(0);
+    let optional_dword = |value: &str| -> Result<u32> {
+        match key.get_value(value) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e).with_context(|| format!("读取服务 {name} 的 {value} 失败")),
+        }
+    };
+    let delete_flag = optional_dword("DeleteFlag")?;
     if delete_flag != 0 {
-        return Ok(None);
+        bail!("服务 {name} 正在等待删除，已中止互联操作，请重启后重试");
     }
 
     let start: u32 = key
         .get_value("Start")
         .with_context(|| format!("读取服务 {name} Start 键值失败"))?;
-    let delayed: u32 = key.get_value("DelayedAutostart").unwrap_or(0);
+    let delayed = optional_dword("DelayedAutostart")?;
     let start_mode = ServiceStartMode::from_registry_values(start, delayed)?;
 
+    // sc config depend= 会整体替换服务和组依赖。组依赖未纳入快照时不能改写。
+    match key.get_value::<Vec<String>, _>("DependOnGroup") {
+        Ok(groups) if groups.iter().any(|name| !name.is_empty()) => {
+            bail!("服务 {name} 含未纳入快照的组依赖，已停止互联操作")
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("读取服务 {name} 组依赖失败")),
+    }
     let deps_raw: Vec<String> = match key.get_value::<Vec<String>, _>("DependOnService") {
         Ok(v) => v,
-        Err(_) => match key.get_value::<String, _>("DependOnService") {
-            Ok(s) => vec![s],
-            Err(_) => Vec::new(),
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("读取服务 {name} 依赖失败")),
     };
 
     let mut dependencies = Vec::new();
@@ -320,11 +430,14 @@ impl ContinuityExecutor for RealContinuityExecutor {
         let (ok, code, txt) = run_system32_tool("sc.exe", &["qc", name])?;
         if !ok {
             if code == Some(1060)
-                || code == Some(1072)
-                || (!services::is_access_denied_text(&txt)
-                    && (txt.contains("1060") || txt.contains("1072")))
+                || (!services::is_access_denied_text(&txt) && txt.contains("1060"))
             {
-                return Ok(None);
+                bail!("服务 {name} 有注册表记录但 SCM 尚未加载，请重启后再核对依赖");
+            }
+            if code == Some(1072)
+                || (!services::is_access_denied_text(&txt) && txt.contains("1072"))
+            {
+                bail!("服务 {name} 正在等待删除，已中止互联操作，请重启后重试");
             }
             bail!("查询服务 {name} SCM 配置失败 (code={code:?}): {txt}");
         }
@@ -350,16 +463,24 @@ impl ContinuityExecutor for RealContinuityExecutor {
         for dep in &cfg.dependencies {
             validate_continuity_service_name(dep)?;
         }
-        let (ok1, code1, txt1) = run_system32_tool(
-            "sc.exe",
-            &["config", &cfg.name, "start=", cfg.start_mode.as_sc_arg()],
-        )?;
-        if !ok1 {
-            bail!(
-                "修改服务 {} 启动类型 ({}) 失败 (code={code1:?}): {txt1}",
-                cfg.name,
-                cfg.start_mode.as_sc_arg()
-            );
+        let current = self
+            .query_service_config(&cfg.name)?
+            .context("写入前服务已不可用")?;
+        if current.start_mode != cfg.start_mode {
+            if current.dependencies != cfg.dependencies {
+                bail!("服务 {} 在写入时发生外部更改，已停止", cfg.name);
+            }
+            let (ok, code, txt) = run_system32_tool(
+                "sc.exe",
+                &["config", &cfg.name, "start=", cfg.start_mode.as_sc_arg()],
+            )?;
+            if !ok {
+                bail!("修改服务 {} 启动类型失败 (code={code:?}): {txt}", cfg.name);
+            }
+            return Ok(());
+        }
+        if current.dependencies == cfg.dependencies {
+            return Ok(());
         }
 
         let dep_joined = if cfg.dependencies.is_empty() {
@@ -435,11 +556,22 @@ impl ContinuityExecutor for RealContinuityExecutor {
     }
 
     fn query_task_exists(&self, task_name: &str) -> Result<bool> {
+        Ok(self.task_definition(task_name)?.is_some())
+    }
+
+    fn task_definition(&self, task_name: &str) -> Result<Option<String>> {
         validate_continuity_task_name(task_name)?;
-        let (ok, code, txt) = run_system32_tool("schtasks.exe", &["/Query", "/TN", task_name, "/XML"])?;
-        if ok {
-            return Ok(true);
+        let out = Command::new(services::resolve_trusted_system32_rel("schtasks.exe")?)
+            .args(["/Query", "/TN", task_name, "/XML"])
+            .output()?;
+        if out.status.success() {
+            let bytes = services::normalize_task_xml_to_utf16le(&out.stdout)?;
+            let xml = services::decode_utf16_bom(&bytes)?.context("守护任务 XML 编码未知")?;
+            return Ok(Some(xml));
         }
+        let code = out.status.code();
+        let txt = services::decode_console_bytes(&out.stdout)
+            + &services::decode_console_bytes(&out.stderr);
         let lower = txt.to_ascii_lowercase();
         if !services::is_access_denied_text(&txt)
             && (lower.contains("cannot find the file")
@@ -447,12 +579,17 @@ impl ContinuityExecutor for RealContinuityExecutor {
                 || txt.contains("找不到指定的文件")
                 || txt.contains("找不到指定的路径"))
         {
-            return Ok(false);
+            return Ok(None);
         }
         bail!("查询计划任务 {task_name} 失败 (code={code:?}): {txt}");
     }
 
-    fn create_task_from_xml(&self, vault_root: &Path, task_name: &str, xml_bytes: &[u8]) -> Result<()> {
+    fn create_task_from_xml(
+        &self,
+        vault_root: &Path,
+        task_name: &str,
+        xml_bytes: &[u8],
+    ) -> Result<()> {
         validate_continuity_task_name(task_name)?;
         services::validate_task_xml_bytes(xml_bytes, Some(task_name))?;
 
@@ -482,7 +619,7 @@ impl ContinuityExecutor for RealContinuityExecutor {
         let tmp_str = tmp_path.to_string_lossy().to_string();
         let (ok, code, txt) = run_system32_tool(
             "schtasks.exe",
-            &["/Create", "/TN", task_name, "/XML", &tmp_str, "/F"],
+            &["/Create", "/TN", task_name, "/XML", &tmp_str],
         )?;
         if !ok {
             bail!("注册登录守护计划任务 {task_name} 失败 (code={code:?}): {txt}");
@@ -490,10 +627,10 @@ impl ContinuityExecutor for RealContinuityExecutor {
         Ok(())
     }
 
-    fn delete_task(&self, task_name: &str) -> Result<bool> {
+    fn delete_task(&self, task_name: &str, expected_xml: &str) -> Result<bool> {
         validate_continuity_task_name(task_name)?;
-        if !self.query_task_exists(task_name)? {
-            return Ok(false);
+        if self.task_definition(task_name)?.as_deref() != Some(expected_xml) {
+            bail!("登录守护任务在删除前发生变化，已停止操作");
         }
         let (ok, code, txt) =
             run_system32_tool("schtasks.exe", &["/Delete", "/TN", task_name, "/F"])?;
@@ -551,14 +688,38 @@ pub fn load_state_checked(version_dir: &Path) -> Result<ContinuityFixState> {
 
 fn load_state_strict_if_exists(version_dir: &Path) -> Result<ContinuityFixState> {
     let p = state_file_path(version_dir);
-    if !p.exists() && fs::symlink_metadata(&p).is_err() {
-        return Ok(ContinuityFixState::default());
-    }
+    backup::ensure_no_reparse_point(&backup::vault_root_for(version_dir))?;
     backup::ensure_no_reparse_point(&p)?;
-    let raw = fs::read_to_string(&p)
-        .with_context(|| format!("读取局域网互联修复状态文件失败: {}", p.display()))?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("解析局域网互联修复状态文件失败: {}", p.display()))
+    let raw = match fs::read_to_string(&p) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("读取局域网互联修复状态文件失败: {}", p.display()));
+        }
+    };
+    let state: ContinuityFixState = serde_json::from_str(&raw)
+        .with_context(|| format!("解析局域网互联修复状态文件失败: {}", p.display()))?;
+    for svc in &state.modified_services {
+        if !svc.name.eq_ignore_ascii_case(CORE_SERVICE)
+            && !DEPENDENT_SERVICES
+                .iter()
+                .any(|n| svc.name.eq_ignore_ascii_case(n))
+        {
+            bail!("互联修复状态包含不属于此功能的服务，拒绝写入系统");
+        }
+    }
+    for op in &state.pending_writes {
+        if op.before.name != op.after.name
+            || !state
+                .modified_services
+                .iter()
+                .any(|s| s.name == op.before.name)
+        {
+            bail!("互联修复状态的待处理记录不完整，请核对备份");
+        }
+    }
+    Ok(state)
 }
 
 fn service_is_usable(exec: &dyn ContinuityExecutor, name: &str) -> Result<bool> {
@@ -592,12 +753,15 @@ fn detect_status_with_executor(
     version_dir: &Path,
     exec: &dyn ContinuityExecutor,
 ) -> ContinuityStatus {
-    let saved = load_state(version_dir);
-    let has_saved_state = !saved.is_empty();
+    let saved = load_state_checked(version_dir);
+    let has_saved_state = saved.as_ref().is_ok_and(|s| !s.is_empty());
+    let guard = saved
+        .and_then(|state| GuardSpec::new(version_dir, exec)?.check(&state, exec))
+        .map(|found| found.map(|(kind, _)| kind));
+    let logon_task_installed = matches!(guard, Ok(Some(GuardKind::Managed)));
     let core = match exec.query_service_config(CORE_SERVICE) {
         Ok(Some(c)) => c,
         Ok(None) => {
-            let logon_task_installed = exec.query_task_exists(LOGON_TASK_NAME).unwrap_or(false);
             return ContinuityStatus {
                 service_installed: false,
                 service_configured: false,
@@ -619,13 +783,18 @@ fn detect_status_with_executor(
         }
     };
 
-    let sso_usable = service_is_usable(exec, SSO_SERVICE).unwrap_or(false);
+    let sso = service_is_usable(exec, SSO_SERVICE);
+    let sso_usable = matches!(sso, Ok(true));
     let target_core = target_config_for(&core, sso_usable);
-    let broken_sso_dep = !sso_usable && has_dep_ci(&core.dependencies, SSO_SERVICE);
-    let service_configured = core.same_effective_config(&target_core) && !broken_sso_dep;
-    let logon_task_installed = exec.query_task_exists(LOGON_TASK_NAME).unwrap_or(false);
-    let boot_race_detected = detect_latest_boot_race(exec);
-    let summary = format_status_summary(
+    let broken_sso_dep = matches!(sso, Ok(false)) && has_dep_ci(&core.dependencies, SSO_SERVICE);
+    let service_configured =
+        sso.is_ok() && core.same_effective_config(&target_core) && !broken_sso_dep;
+    // 未启用本安装目录的守护时，状态查询也不打开账号诊断日志。
+    let race = logon_task_installed
+        .then(|| detect_latest_boot_race(exec))
+        .flatten();
+    let boot_race_detected = race == Some(true);
+    let mut summary = format_status_summary(
         &core,
         service_configured,
         logon_task_installed,
@@ -633,6 +802,23 @@ fn detect_status_with_executor(
         broken_sso_dep,
         boot_race_detected,
     );
+    if sso.is_err() {
+        summary.push_str("；MiService 状态未知，无法核实依赖");
+    }
+    // GUI 单行状态栏会截断长文本，优先显示迁移或冲突提示。
+    match guard {
+        Ok(Some(GuardKind::Legacy)) => {
+            summary.insert_str(0, "检测到 v1.0.3 登录守护，启用双层自愈时将备份并迁移；")
+        }
+        Ok(Some(GuardKind::Recoverable)) => {
+            summary.insert_str(0, "检测到当前安装的登录守护，启用双层自愈可恢复管理记录；")
+        }
+        Err(_) => summary.insert_str(0, "同名登录守护任务查询失败或归属冲突；"),
+        _ => {}
+    }
+    if logon_task_installed && race.is_none() {
+        summary.push_str("；账号初始化状态未知（无法核实当前进程或日志）");
+    }
 
     ContinuityStatus {
         service_installed: true,
@@ -670,7 +856,7 @@ fn format_status_summary(
         )
     } else if service_configured {
         format!(
-            "部分修复（{}，{}；未注册 BetterMiPC 登录守护任务{backup_text}）",
+            "部分修复（{}，{}；当前版本登录守护尚未确认启用{backup_text}）",
             core.start_mode.label(),
             deps_text
         )
@@ -714,15 +900,24 @@ fn push_unique_ci(list: &mut Vec<String>, item: &str) {
     }
 }
 
-fn is_partial_apply_state(
-    orig: &SavedServiceConfig,
-    applied: &SavedServiceConfig,
-    current: &SavedServiceConfig,
-) -> bool {
-    current.same_effective_config(orig)
-        || current.same_effective_config(applied)
-        || (current.start_mode == applied.start_mode && current.dependencies == orig.dependencies)
-        || (current.start_mode == orig.start_mode && current.dependencies == applied.dependencies)
+/// 在应用预设可能关闭窗口或提交补丁之前，只读核对守护任务。关闭时不接管无记录的任务。
+pub(crate) fn preflight_guard(version_dir: &Path, enable: bool) -> Result<()> {
+    preflight_guard_with_executor(version_dir, enable, &RealContinuityExecutor)
+}
+
+fn preflight_guard_with_executor(
+    version_dir: &Path,
+    enable: bool,
+    exec: &dyn ContinuityExecutor,
+) -> Result<()> {
+    let state = load_state_strict_if_exists(version_dir)?;
+    if enable || state.logon_task_installed || state.pending_guard.is_some() {
+        let guard = GuardSpec::new(version_dir, exec)?.check(&state, exec)?;
+        if !enable && matches!(guard, Some((GuardKind::Recoverable, _))) {
+            bail!("守护任务缺少对应的管理记录，已保留任务");
+        }
+    }
+    Ok(())
 }
 
 fn target_config_for(current: &SavedServiceConfig, sso_usable: bool) -> SavedServiceConfig {
@@ -753,8 +948,11 @@ fn target_config_for(current: &SavedServiceConfig, sso_usable: bool) -> SavedSer
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn plan_target_configs(existing: &[SavedServiceConfig], sso_usable: bool) -> Vec<SavedServiceConfig> {
+#[cfg(test)]
+fn plan_target_configs(
+    existing: &[SavedServiceConfig],
+    sso_usable: bool,
+) -> Vec<SavedServiceConfig> {
     existing
         .iter()
         .filter(|cfg| {
@@ -765,7 +963,7 @@ fn plan_target_configs(existing: &[SavedServiceConfig], sso_usable: bool) -> Vec
         .collect()
 }
 
-pub fn apply(
+pub(crate) fn apply(
     version_dir: &Path,
     enable: bool,
     files_only: bool,
@@ -780,14 +978,23 @@ pub fn apply(
     )
 }
 
-pub fn revert(version_dir: &Path, files_only: bool, restart_services: bool) -> Result<Vec<String>> {
-    revert_with_executor(version_dir, files_only, restart_services, &RealContinuityExecutor)
+pub(crate) fn revert(
+    version_dir: &Path,
+    files_only: bool,
+    restart_services: bool,
+) -> Result<Vec<String>> {
+    revert_with_executor(
+        version_dir,
+        files_only,
+        restart_services,
+        &RealContinuityExecutor,
+    )
 }
 
 /// 在 `ops::apply_all` 重新计算 B1/B2 策略前，先把此前由互联修复改过的关联协同服务
 /// （`DEPENDENT_SERVICES`）还原回基线（保留守护任务与受保护的 `micont_service` 配置，且不重启服务），
 /// 避免 `services::apply` 误将延迟配置当成出厂基线保存。
-pub fn revert_services_before_reapply(version_dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn revert_services_before_reapply(version_dir: &Path) -> Result<Vec<String>> {
     revert_services_before_reapply_with_executor(version_dir, &RealContinuityExecutor)
 }
 
@@ -796,54 +1003,69 @@ fn revert_services_before_reapply_with_executor(
     exec: &dyn ContinuityExecutor,
 ) -> Result<Vec<String>> {
     let mut state = load_state_strict_if_exists(version_dir)?;
-    if state.modified_services.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut logs = Vec::new();
-    let mut remaining = Vec::new();
-    let mut first_err: Option<anyhow::Error> = None;
-    for (idx, saved) in state.modified_services.iter().enumerate() {
-        if saved.name.eq_ignore_ascii_case(CORE_SERVICE) {
-            remaining.push(saved.clone());
+    restore_configs(version_dir, &mut state, true, false, exec, &mut logs)?;
+    Ok(logs)
+}
+
+/// 归属、写前记录和逐项提交由预设切换与完整还原共用。
+fn restore_configs(
+    version_dir: &Path,
+    state: &mut ContinuityFixState,
+    dependents_only: bool,
+    restart: bool,
+    exec: &dyn ContinuityExecutor,
+    logs: &mut Vec<String>,
+) -> Result<()> {
+    for saved in state.modified_services.clone() {
+        let name = &saved.name;
+        let core = name.eq_ignore_ascii_case(CORE_SERVICE);
+        if dependents_only && core {
             continue;
         }
-        match exec.query_service_config(&saved.name) {
-            Ok(Some(cur)) if saved.matches_applied(&cur) => {
-                if let Err(err) = exec.apply_service_config(&saved.as_original_config()) {
-                    remaining.push(saved.clone());
-                    remaining.extend(state.modified_services[idx + 1..].iter().cloned());
-                    first_err = Some(err);
-                    break;
+        let Some(current) = exec.query_service_config(name)? else {
+            logs.push(format!(
+                "• 局域网互联服务 {name} 暂不存在，已保留还原记录以便后续重试"
+            ));
+            continue;
+        };
+        if !current.same_effective_config(&saved) && !state.owns_current(&saved, &current) {
+            if !state
+                .conflicts
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(name))
+            {
+                state.conflicts.push(saved.clone());
+            }
+            logs.push(format!(
+                "⚠ [归属保护] {name} 已被外部修改，跳过覆盖还原并保留冲突记录"
+            ));
+        } else {
+            if !current.same_effective_config(&saved) {
+                state.write_config(version_dir, &current, &saved.as_original_config(), exec)?;
+            }
+            state
+                .conflicts
+                .retain(|c| !c.name.eq_ignore_ascii_case(name));
+            if restart && core {
+                if saved.start_mode == ServiceStartMode::Disabled {
+                    push_unique_ci(&mut state.started_disabled_services, name);
+                } else {
+                    push_unique_ci(&mut state.pending_restart_services, name);
                 }
-                logs.push(format!(
-                    "• [互联重算基线] 已还原先前关联服务配置: {} ({})",
-                    saved.name,
-                    saved.start_mode.as_sc_arg()
-                ));
             }
-            Ok(Some(_)) => {
-                logs.push(format!(
-                    "• [互联重算基线] 服务 {} 已被外部策略修改，跳过覆盖",
-                    saved.name
-                ));
-            }
-            Ok(None) => {
-                remaining.push(saved.clone());
-            }
-            Err(err) => {
-                remaining.push(saved.clone());
-                remaining.extend(state.modified_services[idx + 1..].iter().cloned());
-                first_err = Some(err);
-                break;
-            }
+            logs.push(format!(
+                "✓ 已还原局域网互联服务原始配置: {name} ({})",
+                saved.start_mode.as_sc_arg()
+            ));
         }
+        state.forget_write(name);
+        state
+            .modified_services
+            .retain(|s| !s.name.eq_ignore_ascii_case(name));
+        save_state(version_dir, state)?;
     }
-    state.modified_services = remaining;
-    save_state(version_dir, &state)?;
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    Ok(logs)
+    Ok(())
 }
 
 fn apply_with_executor(
@@ -885,107 +1107,54 @@ fn apply_with_executor(
     }
 
     let mut state = load_state_strict_if_exists(version_dir)?;
-    let mut to_update: Vec<(SavedServiceConfig, SavedServiceConfig)> = Vec::new();
-    let mut already_configured = Vec::new();
+    let spec = GuardSpec::new(version_dir, exec)?;
+    spec.check(&state, exec)?;
+
+    let mut logs = Vec::new();
+    let mut configured = Vec::new();
     for cur in &current_configs {
         let mut tgt = target_config_for(cur, sso_usable);
-        // 若此前由本工具为 micont_service 添加了 MiService 依赖，但 MiService 后续被禁用，则剥离该依赖。
+        let prior = state
+            .modified_services
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&cur.name))
+            .cloned();
         if cur.name.eq_ignore_ascii_case(CORE_SERVICE)
             && !sso_usable
-            && has_dep_ci(&tgt.dependencies, SSO_SERVICE)
-            && state
-                .modified_services
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(CORE_SERVICE))
-                .is_some_and(|saved| !has_dep_ci(&saved.dependencies, SSO_SERVICE))
+            && has_dep_ci(&cur.dependencies, SSO_SERVICE)
         {
+            if !prior.as_ref().is_some_and(|s| {
+                !has_dep_ci(&s.dependencies, SSO_SERVICE) && state.owns_current(s, cur)
+            }) {
+                bail!("核心互联服务仍依赖不可用的 {SSO_SERVICE}，请先核实依赖并运行 repair-micont");
+            }
             tgt.dependencies
                 .retain(|d| !d.eq_ignore_ascii_case(SSO_SERVICE));
         }
         if cur.same_effective_config(&tgt) {
-            already_configured.push(cur.name.clone());
-        } else {
-            to_update.push((cur.clone(), tgt));
+            state.forget_write(&cur.name);
+            continue;
         }
-    }
-
-    let mut state_dirty = false;
-    for (orig, tgt) in &to_update {
-        let prev_conf_len = state.conflicts.len();
+        let mut saved = match prior {
+            Some(s) if state.owns_current(&s, cur) => s,
+            _ => cur.clone(),
+        };
+        saved.applied_start_mode = Some(tgt.start_mode);
+        saved.applied_dependencies = Some(tgt.dependencies.clone());
+        state
+            .modified_services
+            .retain(|s| !s.name.eq_ignore_ascii_case(&cur.name));
         state
             .conflicts
-            .retain(|c| !c.name.eq_ignore_ascii_case(&orig.name));
-        if state.conflicts.len() != prev_conf_len {
-            state_dirty = true;
+            .retain(|s| !s.name.eq_ignore_ascii_case(&cur.name));
+        state.modified_services.push(saved);
+        if restart_services && cur.start_mode == ServiceStartMode::Disabled {
+            push_unique_ci(&mut state.started_disabled_services, &cur.name);
         }
-
-        if let Some(existing) = state
-            .modified_services
-            .iter_mut()
-            .find(|s| s.name.eq_ignore_ascii_case(&orig.name))
-        {
-            // 若当前状态处于上次双步配置写入（start=/depend=）中断后的中间态，保留原始配置而非覆盖。
-            let is_partial = existing
-                .applied_start_mode
-                .map(|m| SavedServiceConfig {
-                    name: existing.name.clone(),
-                    start_mode: m,
-                    dependencies: existing
-                        .applied_dependencies
-                        .clone()
-                        .unwrap_or_else(|| tgt.dependencies.clone()),
-                    applied_start_mode: None,
-                    applied_dependencies: None,
-                })
-                .is_some_and(|prev_app| is_partial_apply_state(existing, &prev_app, orig));
-            if !is_partial && !existing.matches_applied(orig) {
-                existing.start_mode = orig.start_mode;
-                existing.dependencies = orig.dependencies.clone();
-                state_dirty = true;
-            }
-            if existing.applied_start_mode != Some(tgt.start_mode)
-                || existing.applied_dependencies.as_ref() != Some(&tgt.dependencies)
-            {
-                existing.applied_start_mode = Some(tgt.start_mode);
-                existing.applied_dependencies = Some(tgt.dependencies.clone());
-                state_dirty = true;
-            }
-        } else {
-            state.modified_services.push(SavedServiceConfig {
-                name: orig.name.clone(),
-                start_mode: orig.start_mode,
-                dependencies: orig.dependencies.clone(),
-                applied_start_mode: Some(tgt.start_mode),
-                applied_dependencies: Some(tgt.dependencies.clone()),
-            });
-            state_dirty = true;
-        }
-    }
-    if restart_services
-        && current_configs[0].start_mode == ServiceStartMode::Disabled
-        && !state
-            .started_disabled_services
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(CORE_SERVICE))
-    {
-        state.started_disabled_services.push(CORE_SERVICE.to_string());
-        state_dirty = true;
-    }
-    if !state.logon_task_installed {
-        state.logon_task_installed = true;
-        state_dirty = true;
-    }
-    if state_dirty {
+        state.write_config(version_dir, cur, &tgt, exec)?;
         save_state(version_dir, &state)?;
+        configured.push(tgt.name);
     }
-
-    let mut logs = Vec::new();
-    let mut configured = Vec::new();
-    for (_, tgt) in &to_update {
-        exec.configure_service(tgt)?;
-        configured.push(tgt.name.clone());
-    }
-
     if configured.is_empty() {
         logs.push("• 局域网互联服务已处于延迟启动与依赖配置（保持原状态不变）".into());
     } else {
@@ -993,44 +1162,11 @@ fn apply_with_executor(
             "✓ 已配置局域网互联服务延迟启动与依赖链: {}",
             configured.join(", ")
         ));
-        if !already_configured.is_empty() {
-            logs.push(format!(
-                "  以下服务原本已满足配置（未改动）: {}",
-                already_configured.join(", ")
-            ));
-        }
     }
-
-    let task_existed = exec.query_task_exists(LOGON_TASK_NAME)?;
-    let ps_exe = exec.powershell_path()?;
-    let xml = build_logon_task_xml(
-        &ps_exe,
-        LOGON_TASK_NAME,
-        "BetterMiPC LAN Continuity logon self-healing guard for micont_service.",
-    );
-    let xml_bytes = encode_utf16le_with_bom(&xml);
-    let vault_root = backup::vault_root_for(version_dir);
-    exec.create_task_from_xml(&vault_root, LOGON_TASK_NAME, &xml_bytes)?;
-    if task_existed {
-        logs.push(format!("✓ 已刷新登录自检守护计划任务: {LOGON_TASK_NAME}"));
-    } else {
-        logs.push(format!(
-            "✓ 已注册登录自检守护计划任务: {LOGON_TASK_NAME}（防开机/锁屏提前启动失联）"
-        ));
-    }
-
+    logs.push(install_guard(version_dir, &mut state, &spec, exec)?);
     if restart_services {
-        let non_disabled_deps: Vec<&str> = current_configs
-            .iter()
-            .skip(1)
-            .map(|c| c.name.as_str())
-            .collect();
-        let restarted = restart_service_chain(sso_usable, &non_disabled_deps, &[], exec)?;
-        if !restarted.is_empty() {
-            logs.push(format!("✓ 已按依赖顺序重启互联服务: {}", restarted.join(" → ")));
-        }
+        restart_tracked(version_dir, &mut state, exec, &mut logs)?;
     }
-
     Ok(logs)
 }
 
@@ -1048,109 +1184,30 @@ fn revert_with_executor(
 
     let mut state = load_state_strict_if_exists(version_dir)?;
     if state.is_empty() {
-        return Ok(vec!["• 未发现当前目录的局域网互联修复修改记录，跳过还原".into()]);
+        return Ok(vec![
+            "• 未发现当前目录的局域网互联修复修改记录，跳过还原".into(),
+        ]);
     }
-    let task_exists = exec.query_task_exists(LOGON_TASK_NAME)?;
-
     let mut logs = Vec::new();
-    let mut failures = Vec::new();
-
-    if state.logon_task_installed {
-        if task_exists {
-            match exec.delete_task(LOGON_TASK_NAME) {
-                Ok(true) => {
-                    state.logon_task_installed = false;
-                    logs.push(format!("✓ 已移除登录自检守护计划任务: {LOGON_TASK_NAME}"));
-                }
-                Ok(false) => {
-                    state.logon_task_installed = false;
-                }
-                Err(e) => {
-                    failures.push(format!("移除计划任务 {LOGON_TASK_NAME} 失败: {e:#}"));
-                }
-            }
-        } else {
-            state.logon_task_installed = false;
-        }
-    }
-
-    let mut remaining_services = Vec::new();
-    let mut skipped_conflict_services = std::collections::HashSet::new();
-    let mut restored_core = false;
-    for saved_svc in &state.modified_services {
-        match exec.query_service_config(&saved_svc.name) {
-            Ok(Some(current)) => {
-                if !saved_svc.matches_applied(&current) {
-                    skipped_conflict_services.insert(saved_svc.name.to_ascii_lowercase());
-                    if !state
-                        .conflicts
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(&saved_svc.name))
-                    {
-                        state.conflicts.push(saved_svc.clone());
-                    }
-                    logs.push(format!(
-                        "⚠ [归属保护] 服务 {} 已被用户或其它策略改为 {}，已跳过覆盖还原并保留冲突记录",
-                        saved_svc.name,
-                        current.start_mode.label()
-                    ));
-                    continue;
-                }
-                match exec.configure_service(&saved_svc.as_original_config()) {
-                    Ok(()) => {
-                        state
-                            .conflicts
-                            .retain(|c| !c.name.eq_ignore_ascii_case(&saved_svc.name));
-                        if saved_svc.name.eq_ignore_ascii_case(CORE_SERVICE) {
-                            restored_core = true;
-                        }
-                        logs.push(format!(
-                            "✓ 已还原局域网互联服务原始配置: {} ({})",
-                            saved_svc.name,
-                            saved_svc.start_mode.as_sc_arg()
-                        ));
-                    }
-                    Err(e) => {
-                        failures.push(format!("还原服务 {} 配置失败: {e:#}", saved_svc.name));
-                        remaining_services.push(saved_svc.clone());
-                    }
-                }
-            }
-            Ok(None) => {
-                // 服务暂不存在（例如更新重装间隙）：保留原记录以便下次重试还原。
-                remaining_services.push(saved_svc.clone());
-                logs.push(format!(
-                    "• 局域网互联服务 {} 暂不存在，已保留还原记录以便后续重试",
-                    saved_svc.name
-                ));
-            }
-            Err(e) => {
-                failures.push(format!("查询服务 {} 失败: {e:#}", saved_svc.name));
-                remaining_services.push(saved_svc.clone());
-            }
-        }
-    }
-    state.modified_services = remaining_services;
-    save_state(version_dir, &state)?;
-
-    if !failures.is_empty() {
-        bail!(
-            "局域网互联修复部分还原失败（已保留未完成状态供重试）：\n{}",
-            failures.join("\n")
-        );
-    }
+    remove_guard(version_dir, &mut state, exec, &mut logs)?;
+    restore_configs(
+        version_dir,
+        &mut state,
+        false,
+        restart_services,
+        exec,
+        &mut logs,
+    )?;
 
     if restart_services
+        && !state
+            .conflicts
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(CORE_SERVICE))
         && let Some(core_after) = exec.query_service_config(CORE_SERVICE)?
-        && !skipped_conflict_services.contains(&CORE_SERVICE.to_ascii_lowercase())
     {
         if core_after.start_mode == ServiceStartMode::Disabled {
-            let core_started_disabled = restored_core
-                || state
-                    .started_disabled_services
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(CORE_SERVICE));
-            if core_started_disabled
+            if has_dep_ci(&state.started_disabled_services, CORE_SERVICE)
                 && exec.query_service_runtime_state(CORE_SERVICE)? != ServiceRuntimeState::Stopped
             {
                 for &dep in DEPENDENT_SERVICES.iter().rev() {
@@ -1166,60 +1223,71 @@ fn revert_with_executor(
                     "✓ 已停止原本为已禁用状态的核心服务: {CORE_SERVICE}"
                 ));
             }
-            state
-                .started_disabled_services
-                .retain(|s| !s.eq_ignore_ascii_case(CORE_SERVICE));
             state.pending_restart_services.clear();
-            save_state(version_dir, &state)?;
         } else {
-            let sso_usable = service_is_usable(exec, SSO_SERVICE)?;
-            let mut active_deps = Vec::new();
-            for &dep in DEPENDENT_SERVICES {
-                if skipped_conflict_services.contains(&dep.to_ascii_lowercase()) {
-                    continue;
-                }
-                if let Some(cfg) = exec.query_service_config(dep)?
-                    && cfg.start_mode != ServiceStartMode::Disabled
-                {
-                    active_deps.push(dep);
-                }
-            }
-            let prev_pending = state.pending_restart_services.clone();
-            let mut planned_pending = prev_pending.clone();
-            for &dep in &active_deps {
-                if let Some(cfg) = exec.query_service_config(dep)? {
-                    let rt = exec.query_service_runtime_state(dep)?;
-                    let is_active = matches!(
-                        rt,
-                        ServiceRuntimeState::Running
-                            | ServiceRuntimeState::StartPending
-                            | ServiceRuntimeState::StopPending
-                    );
-                    let is_auto = matches!(
-                        cfg.start_mode,
-                        ServiceStartMode::Auto | ServiceStartMode::DelayedAuto
-                    );
-                    if is_active || is_auto {
-                        push_unique_ci(&mut planned_pending, dep);
-                    }
-                }
-            }
-            state.pending_restart_services = planned_pending;
-            save_state(version_dir, &state)?;
+            restart_tracked(version_dir, &mut state, exec, &mut logs)?;
+        }
+        state
+            .started_disabled_services
+            .retain(|s| !s.eq_ignore_ascii_case(CORE_SERVICE));
+        save_state(version_dir, &state)?;
+    }
+    Ok(logs)
+}
 
-            let restarted = restart_service_chain(sso_usable, &active_deps, &prev_pending, exec)?;
-            state.pending_restart_services.clear();
-            state
-                .started_disabled_services
-                .retain(|s| !s.eq_ignore_ascii_case(CORE_SERVICE));
-            save_state(version_dir, &state)?;
-            if !restarted.is_empty() {
-                logs.push(format!("✓ 已按依赖顺序重启互联服务: {}", restarted.join(" → ")));
+/// 在首次停服前持久化核心和关联服务的启动意图。任何步骤失败均保留整组供重试。
+fn restart_tracked(
+    version_dir: &Path,
+    state: &mut ContinuityFixState,
+    exec: &dyn ContinuityExecutor,
+    logs: &mut Vec<String>,
+) -> Result<()> {
+    let sso_usable = service_is_usable(exec, SSO_SERVICE)?;
+    let mut deps = Vec::new();
+    let mut planned = vec![CORE_SERVICE.to_string()];
+    for &dep in DEPENDENT_SERVICES {
+        if state
+            .conflicts
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(dep))
+        {
+            continue;
+        }
+        let Some(cfg) = exec.query_service_config(dep)? else {
+            if has_dep_ci(&state.pending_restart_services, dep) {
+                bail!("待重启的关联服务 {dep} 暂不可用，已保留重试记录");
             }
+            continue;
+        };
+        if cfg.start_mode == ServiceStartMode::Disabled {
+            continue;
+        }
+        if matches!(
+            cfg.start_mode,
+            ServiceStartMode::Auto | ServiceStartMode::DelayedAuto
+        ) || has_dep_ci(&state.pending_restart_services, dep)
+            || exec.query_service_runtime_state(dep)? != ServiceRuntimeState::Stopped
+        {
+            deps.push(dep);
+            planned.push(dep.to_string());
         }
     }
-
-    Ok(logs)
+    state.pending_restart_services = planned;
+    save_state(version_dir, state)?;
+    let restarted =
+        restart_service_chain(sso_usable, &deps, &state.pending_restart_services, exec)?;
+    for name in &state.pending_restart_services {
+        if exec.query_service_runtime_state(name)? != ServiceRuntimeState::Running {
+            bail!("服务 {name} 尚未恢复运行，已保留重试记录");
+        }
+    }
+    state.pending_restart_services.clear();
+    save_state(version_dir, state)?;
+    logs.push(format!(
+        "✓ 已按依赖顺序重启互联服务: {}",
+        restarted.join(" → ")
+    ));
+    Ok(())
 }
 
 fn restart_service_chain(
@@ -1228,15 +1296,17 @@ fn restart_service_chain(
     must_restart_deps: &[String],
     exec: &dyn ContinuityExecutor,
 ) -> Result<Vec<String>> {
-    // 防御性校验：若核心服务仍依赖任何已禁用服务且处于运行中，先中止以免停服后无法拉起。
-    if let Some(core_cfg) = exec.query_service_config(CORE_SERVICE)? {
-        for dep in &core_cfg.dependencies {
-            if let Some(dep_cfg) = exec.query_service_config(dep)?
-                && dep_cfg.start_mode == ServiceStartMode::Disabled
-            {
-                bail!(
-                    "核心服务 {CORE_SERVICE} 当前仍依赖已禁用的服务 {dep}，已中止重启以免服务无法重新启动"
-                );
+    // 无法确认依赖可用时，不能先停止仍在工作的进程。
+    for name in std::iter::once(CORE_SERVICE).chain(non_disabled_dependents.iter().copied()) {
+        let Some(cfg) = exec.query_service_config(name)? else {
+            bail!("服务 {name} 暂不可用，已中止重启");
+        };
+        if cfg.start_mode == ServiceStartMode::Disabled {
+            bail!("服务 {name} 已禁用，已中止重启");
+        }
+        for dep in &cfg.dependencies {
+            if !service_is_usable(exec, dep)? {
+                bail!("服务 {name} 的依赖 {dep} 缺失、待删或已禁用，已在停服前中止");
             }
         }
     }
@@ -1291,26 +1361,13 @@ fn restart_service_chain(
 
     if !target_deps.is_empty() {
         exec.sleep(Duration::from_secs(2));
-        for &(dep, was_active, was_pending) in &target_deps {
-            match exec.start_service(dep) {
-                Ok(()) => restarted.push(dep.to_string()),
-                Err(e) if was_active || was_pending => return Err(e),
-                Err(_) => {}
-            }
+        for &(dep, _, _) in &target_deps {
+            exec.start_service(dep)?;
+            restarted.push(dep.to_string());
         }
     }
 
     Ok(restarted)
-}
-
-trait ContinuityApplyConfigExt {
-    fn apply_service_config(&self, cfg: &SavedServiceConfig) -> Result<()>;
-}
-
-impl ContinuityApplyConfigExt for dyn ContinuityExecutor + '_ {
-    fn apply_service_config(&self, cfg: &SavedServiceConfig) -> Result<()> {
-        self.configure_service(cfg)
-    }
 }
 
 // ── 登录自愈守护任务脚本与 XML 生成 ─────────────────────────────
@@ -1321,33 +1378,46 @@ impl ContinuityApplyConfigExt for dyn ContinuityExecutor + '_ {
 /// 严格仅按当前进程 PID 扫描日志（从不回退到旧进程历史日志），并在 2 秒延迟后二次复核状态。
 pub fn build_logon_guard_script() -> String {
     format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
+        r#"$ErrorActionPreference = 'Stop'
+function Test-ServiceReady([string]$Name) {{
+    if ($Name -notmatch '^[a-zA-Z0-9_.-]+$') {{ return $false }}
+    $key = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    if ($key.Start -notin @(2,3) -or $key.DeleteFlag -or $key.DependOnGroup) {{ return $false }}
+    $null = Get-Service -Name $Name
+    foreach ($dep in $key.DependOnService) {{
+        if ($dep -notmatch '^[a-zA-Z0-9_.-]+$') {{ return $false }}
+        $cfg = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$dep"
+        if ($cfg.Start -notin @(2,3) -or $cfg.DeleteFlag) {{ return $false }}
+        $null = Get-Service -Name $dep
+    }}
+    return $true
+}}
+
 function Test-MiContLogStuck {{
     param(
         [string]$LogDir,
         [int]$ProcId,
         [long]$MaxBytes,
-        [Nullable[DateTime]]$MinWriteTime = $null
+        [DateTime]$MinWriteTime
     )
-    if ($ProcId -le 0 -or -not (Test-Path -LiteralPath $LogDir)) {{ return $false }}
+    if ($ProcId -le 0 -or $MinWriteTime -eq [DateTime]::MinValue -or -not (Test-Path -LiteralPath $LogDir)) {{ return $false }}
     $pidTag = ('_{{0:D6}}_' -f $ProcId)
     $files = @(Get-ChildItem -LiteralPath $LogDir -Filter "micont_service_micont_*$pidTag*.log" -File |
-        Where-Object {{ $null -eq $MinWriteTime -or $_.LastWriteTime -ge $MinWriteTime }} |
+        Where-Object {{ $_.CreationTime -ge $MinWriteTime -and $_.LastWriteTime -ge $MinWriteTime -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }} |
         Sort-Object Name)
     if ($files.Count -eq 0) {{ return $false }}
     $stuck = $false
     $loggedIn = $false
     $explicitLogout = $false
     foreach ($f in $files) {{
+        $MaxBytes -= $f.Length
+        if ($MaxBytes -lt 0) {{ return $false }}
         $fs = $null
         $sr = $null
         try {{
             $fs = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
             $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
-            $readBytes = 0L
             while ($null -ne ($line = $sr.ReadLine())) {{
-                $readBytes += [long]$line.Length + 2L
-                if ($readBytes -gt $MaxBytes) {{ break }}
                 if ($line.Contains('MiAccountBase::OnAccountLogin')) {{
                     $loggedIn = $true
                     $stuck = $false
@@ -1400,9 +1470,11 @@ try {{
         if ($null -eq $svc -or $svc.StartMode -eq 'Disabled') {{ return }}
     }}
 
+    if ($svc.State -notin @('Stopped','Running') -or -not (Test-ServiceReady '{CORE_SERVICE}')) {{ return }}
     $sso = Get-CimInstance Win32_Service -Filter "Name='{SSO_SERVICE}'"
     if ($null -ne $sso -and $sso.StartMode -ne 'Disabled' -and $sso.State -ne 'Running') {{
-        Start-Service -Name '{SSO_SERVICE}' -ErrorAction SilentlyContinue
+        if (-not (Test-ServiceReady '{SSO_SERVICE}')) {{ return }}
+        Start-Service -Name '{SSO_SERVICE}'
         Start-Sleep -Seconds 3
         $svc = Get-CimInstance Win32_Service -Filter "Name='{CORE_SERVICE}'"
         if ($null -eq $svc -or $svc.StartMode -eq 'Disabled') {{ return }}
@@ -1413,11 +1485,8 @@ try {{
     $needAction = -not $wasRunning
 
     if ($wasRunning -and $initialPid -gt 0) {{
-        $procStart = $null
-        try {{
-            $p = Get-Process -Id $initialPid -ErrorAction Stop
-            if ($null -ne $p.StartTime) {{ $procStart = $p.StartTime.AddSeconds(-5) }}
-        }} catch {{}}
+        $procStart = (Get-Process -Id $initialPid).StartTime
+        if ($null -eq $procStart) {{ return }}
         $needAction = Test-MiContLogStuck -LogDir '{LYRA_LOG_DIR}' -ProcId $initialPid -MaxBytes {MAX_LOG_SCAN_BYTES}L -MinWriteTime $procStart
     }}
 
@@ -1425,16 +1494,14 @@ try {{
 
     Start-Sleep -Seconds 2
     $svcNow = Get-CimInstance Win32_Service -Filter "Name='{CORE_SERVICE}'"
-    if ($null -eq $svcNow -or $svcNow.StartMode -eq 'Disabled') {{ return }}
+    if ($null -eq $svcNow -or $svcNow.StartMode -eq 'Disabled' -or $svcNow.State -notin @('Stopped','Running')) {{ return }}
     $nowRunning = (($svcNow.State -replace '\s', '') -eq 'Running')
     if ($wasRunning) {{
         if ($nowRunning) {{
             $nowPid = [int]$svcNow.ProcessId
-            $nowStart = $null
-            try {{
-                $pNow = Get-Process -Id $nowPid -ErrorAction Stop
-                if ($null -ne $pNow.StartTime) {{ $nowStart = $pNow.StartTime.AddSeconds(-5) }}
-            }} catch {{}}
+            if ($nowPid -ne $initialPid) {{ return }}
+            $nowStart = (Get-Process -Id $nowPid).StartTime
+            if ($nowStart -ne $procStart) {{ return }}
             if (-not (Test-MiContLogStuck -LogDir '{LYRA_LOG_DIR}' -ProcId $nowPid -MaxBytes {MAX_LOG_SCAN_BYTES}L -MinWriteTime $nowStart)) {{
                 return
             }}
@@ -1450,28 +1517,35 @@ try {{
         $dSvc = Get-CimInstance Win32_Service -Filter "Name='$dName'"
         if ($null -ne $dSvc -and $dSvc.StartMode -ne 'Disabled') {{
             if (($wasRunning -and $dSvc.State -eq 'Running') -or (-not $wasRunning -and $dSvc.StartMode -eq 'Auto')) {{
+                if (-not (Test-ServiceReady $dName)) {{ return }}
                 $deps += $dName
             }}
         }}
     }}
 
+    if (-not (Test-ServiceReady '{CORE_SERVICE}')) {{ return }}
     if ($wasRunning) {{
-        for ($i = $deps.Count - 1; $i -ge 0; $i--) {{
-            Stop-Service -Name $deps[$i] -Force -ErrorAction SilentlyContinue
-        }}
-        Stop-Service -Name '{CORE_SERVICE}' -Force -ErrorAction SilentlyContinue
-        for ($i = 0; $i -lt 20; $i++) {{
-            $chk = Get-CimInstance Win32_Service -Filter "Name='{CORE_SERVICE}'"
-            if ($null -eq $chk -or (($chk.State -replace '\s', '') -eq 'Stopped')) {{ break }}
-            Start-Sleep -Milliseconds 500
-        }}
+        $last = Get-CimInstance Win32_Service -Filter "Name='{CORE_SERVICE}'"
+        if ($last.ProcessId -ne $initialPid -or (Get-Process -Id $initialPid).StartTime -ne $procStart) {{ return }}
     }}
-
-    Start-Service -Name '{CORE_SERVICE}' -ErrorAction Stop
-    if ($deps.Count -gt 0) {{
-        Start-Sleep -Seconds 2
-        foreach ($dName in $deps) {{
-            Start-Service -Name $dName -ErrorAction SilentlyContinue
+    try {{
+        if ($wasRunning) {{
+            for ($i = $deps.Count - 1; $i -ge 0; $i--) {{
+                Stop-Service -Name $deps[$i]
+            }}
+            Stop-Service -Name '{CORE_SERVICE}'
+        }}
+        Start-Service -Name '{CORE_SERVICE}'
+    }} finally {{
+        if ((Test-ServiceReady '{CORE_SERVICE}') -and (Get-Service -Name '{CORE_SERVICE}').Status -eq 'Stopped') {{
+            Start-Service -Name '{CORE_SERVICE}'
+        }}
+        if ((Get-Service -Name '{CORE_SERVICE}').Status -eq 'Running') {{
+            foreach ($dName in $deps) {{
+                try {{
+                    if (Test-ServiceReady $dName) {{ Start-Service -Name $dName }}
+                }} catch {{ Write-Warning "Unable to resume $dName" }}
+            }}
         }}
     }}
 }} finally {{
@@ -1650,85 +1724,114 @@ fn extract_account_id_value(line: &str) -> Option<&str> {
     (!val.is_empty()).then_some(val)
 }
 
-fn detect_latest_boot_race(exec: &dyn ContinuityExecutor) -> bool {
-    let Ok(entries) = fs::read_dir(LYRA_LOG_DIR) else {
-        return false;
+/// 用 Windows 的 100ns 文件时间比较，避免秒级精度把复用同一 PID 的旧日志纳入诊断。
+#[cfg(windows)]
+fn process_start_time(pid: u32) -> Option<SystemTime> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    let all_logs: Vec<(String, PathBuf)> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if !(name.starts_with("micont_service_micont_") && name.ends_with(".log")) {
-                return None;
-            }
-            let meta = e.metadata().ok()?;
-            (meta.is_file() && meta.len() <= MAX_LOG_SCAN_BYTES).then_some((name, e.path()))
-        })
-        .collect();
 
-    if all_logs.is_empty() {
-        return false;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: 只查询创建时间，四个输出指针在调用期间有效，句柄只在成功打开后关闭一次。
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
     }
-
-    let mut target_files: Vec<(String, PathBuf)> =
-        if let Some(pid) = exec.query_running_pid(CORE_SERVICE) {
-            // 运行中严格仅分析当前 PID 日志；若新进程尚无日志，绝不回退旧 PID 日志。
-            let pid_tag = format!("_{pid:06}_");
-            all_logs
-                .iter()
-                .filter(|(name, _)| name.contains(&pid_tag))
-                .cloned()
-                .collect()
-        } else {
-            let mut sorted = all_logs;
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
-            sorted.pop().into_iter().collect()
-        };
-
-    if target_files.is_empty() {
-        return false;
-    }
-    target_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut state = LogAuthScanState::default();
-    for (_, path) in target_files {
-        let Ok(file) = fs::File::open(path) else {
-            continue;
-        };
-        scan_reader_into_state(BufReader::new(file), &mut state);
-    }
-    state.is_stuck()
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    let delta = ticks.checked_sub(116_444_736_000_000_000)?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(delta.checked_mul(100)?))
 }
 
-fn scan_reader_into_state<R: BufRead>(mut reader: R, state: &mut LogAuthScanState) {
+#[cfg(not(windows))]
+fn process_start_time(_pid: u32) -> Option<SystemTime> {
+    None
+}
+
+fn detect_latest_boot_race(exec: &dyn ContinuityExecutor) -> Option<bool> {
+    let identity = || {
+        if exec.query_service_runtime_state(CORE_SERVICE).ok()? != ServiceRuntimeState::Running {
+            return None;
+        }
+        let pid = exec.query_running_pid(CORE_SERVICE)?;
+        Some((pid, process_start_time(pid)?))
+    };
+    let (pid, started) = identity()?;
+    let pid_tag = format!("_{pid:06}_");
+    let mut target_files = Vec::new();
+    for entry in fs::read_dir(LYRA_LOG_DIR).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("micont_service_micont_")
+            || !name.ends_with(".log")
+            || !name.contains(&pid_tag)
+        {
+            continue;
+        }
+        let meta = entry.metadata().ok()?;
+        if meta.is_file() && meta.created().ok()? >= started && meta.modified().ok()? >= started {
+            target_files.push(entry.path());
+        }
+    }
+    if target_files.is_empty() {
+        return None;
+    }
+    target_files.sort();
+    let mut state = LogAuthScanState::default();
+    let mut remaining = MAX_LOG_SCAN_BYTES;
+    for path in target_files {
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.created().ok()? < started || meta.len() > remaining {
+            return None;
+        }
+        scan_reader_into_state(
+            BufReader::new(file.take(remaining + 1)),
+            &mut state,
+            &mut remaining,
+        )?;
+    }
+    (identity()? == (pid, started)).then(|| state.is_stuck())
+}
+
+fn scan_reader_into_state<R: BufRead>(
+    mut reader: R,
+    state: &mut LogAuthScanState,
+    remaining: &mut u64,
+) -> Option<()> {
     let mut buf = Vec::new();
-    let mut bytes_read = 0u64;
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                bytes_read = bytes_read.saturating_add(n as u64);
-                if bytes_read > MAX_LOG_SCAN_BYTES {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&buf);
-                state.feed_line(&line);
-            }
-            Err(_) => break,
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            return Some(());
         }
+        *remaining = remaining.checked_sub(n as u64)?;
+        state.feed_line(&String::from_utf8_lossy(&buf));
     }
 }
 
 #[cfg(test)]
 fn detect_boot_race_in_reader<R: BufRead>(reader: R) -> bool {
     let mut state = LogAuthScanState::default();
-    scan_reader_into_state(reader, &mut state);
-    state.is_stuck()
+    let mut remaining = MAX_LOG_SCAN_BYTES;
+    scan_reader_into_state(reader, &mut state, &mut remaining).is_some() && state.is_stuck()
 }
 
 #[cfg(test)]
 mod tests {
+    include!("continuity_cases.rs");
     use super::*;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1738,6 +1841,7 @@ mod tests {
         services: BTreeMap<String, (SavedServiceConfig, ServiceRuntimeState)>,
         tasks: BTreeMap<String, Vec<u8>>,
         fail_delete_tasks: BTreeSet<String>,
+        fail_create_count: usize,
         fail_configure_services: BTreeSet<String>,
         fail_stop_services: BTreeSet<String>,
         restarted_log: Vec<String>,
@@ -1752,11 +1856,31 @@ mod tests {
         fn with_full_default() -> Self {
             let mut env = SimContinuityEnv::default();
             for (name, start, rt) in [
-                (SSO_SERVICE, ServiceStartMode::Auto, ServiceRuntimeState::Running),
-                (CORE_SERVICE, ServiceStartMode::Auto, ServiceRuntimeState::Running),
-                ("dist_service", ServiceStartMode::Auto, ServiceRuntimeState::Stopped),
-                ("DistributedService", ServiceStartMode::Auto, ServiceRuntimeState::Running),
-                ("handoff_service", ServiceStartMode::Auto, ServiceRuntimeState::Running),
+                (
+                    SSO_SERVICE,
+                    ServiceStartMode::Auto,
+                    ServiceRuntimeState::Running,
+                ),
+                (
+                    CORE_SERVICE,
+                    ServiceStartMode::Auto,
+                    ServiceRuntimeState::Running,
+                ),
+                (
+                    "dist_service",
+                    ServiceStartMode::Auto,
+                    ServiceRuntimeState::Stopped,
+                ),
+                (
+                    "DistributedService",
+                    ServiceStartMode::Auto,
+                    ServiceRuntimeState::Running,
+                ),
+                (
+                    "handoff_service",
+                    ServiceStartMode::Auto,
+                    ServiceRuntimeState::Running,
+                ),
             ] {
                 env.services.insert(
                     name.to_string(),
@@ -1841,6 +1965,13 @@ mod tests {
             Ok(self.env.borrow().tasks.contains_key(task_name))
         }
 
+        fn task_definition(&self, task_name: &str) -> Result<Option<String>> {
+            match self.env.borrow().tasks.get(task_name) {
+                Some(bytes) => services::decode_utf16_bom(bytes),
+                None => Ok(None),
+            }
+        }
+
         fn create_task_from_xml(
             &self,
             _vault_root: &Path,
@@ -1848,14 +1979,22 @@ mod tests {
             xml_bytes: &[u8],
         ) -> Result<()> {
             services::validate_task_xml_bytes(xml_bytes, Some(task_name))?;
-            self.env
-                .borrow_mut()
-                .tasks
-                .insert(task_name.to_string(), xml_bytes.to_vec());
+            let mut env = self.env.borrow_mut();
+            if env.fail_create_count > 0 {
+                env.fail_create_count -= 1;
+                bail!("simulated task registration failure");
+            }
+            if env.tasks.contains_key(task_name) {
+                bail!("simulated task already exists");
+            }
+            env.tasks.insert(task_name.to_string(), xml_bytes.to_vec());
             Ok(())
         }
 
-        fn delete_task(&self, task_name: &str) -> Result<bool> {
+        fn delete_task(&self, task_name: &str, expected_xml: &str) -> Result<bool> {
+            if self.task_definition(task_name)?.as_deref() != Some(expected_xml) {
+                bail!("simulated task changed before deletion");
+            }
             let mut env = self.env.borrow_mut();
             if env.fail_delete_tasks.contains(task_name) {
                 bail!("simulated delete failure");
@@ -1882,9 +2021,7 @@ mod tests {
             tag,
             std::process::id()
         ));
-        if root.exists() {
-            let _ = fs::remove_dir_all(&root);
-        }
+        fs::create_dir(&root).unwrap();
         let ver = root.join("6.0.0.39");
         fs::create_dir_all(&ver).unwrap();
         ver
@@ -1906,13 +2043,19 @@ mod tests {
 
         let logs = apply_with_executor(&ver, true, false, true, &exec).unwrap();
         assert!(logs.iter().any(|l| l.contains("已配置局域网互联服务")));
-        assert!(logs.iter().any(|l| l.contains("已注册登录自检守护计划任务")));
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("已注册登录自检守护计划任务"))
+        );
 
         let env = exec.env.borrow();
         let core = &env.services[CORE_SERVICE].0;
         assert_eq!(core.start_mode, ServiceStartMode::DelayedAuto);
         assert_eq!(core.dependencies, vec![SSO_SERVICE]);
-        assert_eq!(env.services["dist_service"].0.start_mode, ServiceStartMode::Disabled);
+        assert_eq!(
+            env.services["dist_service"].0.start_mode,
+            ServiceStartMode::Disabled
+        );
         assert_eq!(
             env.services["DistributedService"].0.dependencies,
             vec![CORE_SERVICE]
@@ -1924,17 +2067,35 @@ mod tests {
         // 幂等二次执行
         let logs2 = apply_with_executor(&ver, true, false, false, &exec).unwrap();
         assert!(logs2.iter().any(|l| l.contains("已处于延迟启动与依赖配置")));
-        assert!(logs2.iter().any(|l| l.contains("已刷新登录自检守护计划任务")));
+        assert!(
+            logs2
+                .iter()
+                .any(|l| l.contains("已刷新登录自检守护计划任务"))
+        );
 
         // 切回关闭态 (enable = false) 自动精确还原
         let revert_logs = apply_with_executor(&ver, false, false, true, &exec).unwrap();
-        assert!(revert_logs.iter().any(|l| l.contains("已移除登录自检守护计划任务")));
-        assert!(revert_logs.iter().any(|l| l.contains("已还原局域网互联服务原始配置")));
+        assert!(
+            revert_logs
+                .iter()
+                .any(|l| l.contains("已移除登录自检守护计划任务"))
+        );
+        assert!(
+            revert_logs
+                .iter()
+                .any(|l| l.contains("已还原局域网互联服务原始配置"))
+        );
 
         let env = exec.env.borrow();
-        assert_eq!(env.services[CORE_SERVICE].0.start_mode, ServiceStartMode::Auto);
+        assert_eq!(
+            env.services[CORE_SERVICE].0.start_mode,
+            ServiceStartMode::Auto
+        );
         assert!(env.services[CORE_SERVICE].0.dependencies.is_empty());
-        assert_eq!(env.services["dist_service"].0.start_mode, ServiceStartMode::Disabled);
+        assert_eq!(
+            env.services["dist_service"].0.start_mode,
+            ServiceStartMode::Disabled
+        );
         assert!(!env.tasks.contains_key(LOGON_TASK_NAME));
         assert!(load_state(&ver).is_empty());
 
@@ -1963,9 +2124,15 @@ mod tests {
 
         apply_with_executor(&ver, true, false, false, &exec).unwrap();
         let env = exec.env.borrow();
-        assert_eq!(env.services[CORE_SERVICE].0.start_mode, ServiceStartMode::DelayedAuto);
+        assert_eq!(
+            env.services[CORE_SERVICE].0.start_mode,
+            ServiceStartMode::DelayedAuto
+        );
         assert_eq!(env.services[CORE_SERVICE].0.dependencies, vec![SSO_SERVICE]);
-        assert_eq!(env.services["dist_service"].0.start_mode, ServiceStartMode::Disabled);
+        assert_eq!(
+            env.services["dist_service"].0.start_mode,
+            ServiceStartMode::Disabled
+        );
         drop(env);
 
         let _ = fs::remove_dir_all(ver.parent().unwrap());
@@ -2044,7 +2211,10 @@ mod tests {
         }
         apply_with_executor(&ver, true, false, true, &exec).unwrap();
         let env = exec.env.borrow();
-        assert_eq!(env.services[CORE_SERVICE].0.dependencies, Vec::<String>::new());
+        assert_eq!(
+            env.services[CORE_SERVICE].0.dependencies,
+            Vec::<String>::new()
+        );
         assert!(!env.restarted_log.iter().any(|n| n == SSO_SERVICE));
         let _ = fs::remove_dir_all(ver.parent().unwrap());
     }
@@ -2091,10 +2261,7 @@ mod tests {
             env.stop_log.iter().any(|n| n == CORE_SERVICE),
             "处于 STOP_PENDING 时必须先等待停稳再启动"
         );
-        assert_eq!(
-            env.services[CORE_SERVICE].1,
-            ServiceRuntimeState::Running
-        );
+        assert_eq!(env.services[CORE_SERVICE].1, ServiceRuntimeState::Running);
         let _ = fs::remove_dir_all(ver.parent().unwrap());
     }
 
@@ -2152,7 +2319,10 @@ SERVICE_NAME: micont_service \r\n\
         STATE              : 4  RUNNING \r\n\
         PID                : 4321\r\n";
         assert_eq!(parse_sc_queryex_pid(sample_queryex), Some(4321));
-        assert_eq!(parse_sc_queryex_pid("        PID                : 0\r\n"), None);
+        assert_eq!(
+            parse_sc_queryex_pid("        PID                : 0\r\n"),
+            None
+        );
     }
 
     #[test]
@@ -2269,7 +2439,12 @@ SERVICE_NAME: micont_service \r\n\
         let ver4 = temp_version_dir("r2_missing");
         let exec4 = SimContinuityExecutor::with_full_default();
         apply_with_executor(&ver4, true, false, false, &exec4).unwrap();
-        let removed = exec4.env.borrow_mut().services.remove("dist_service").unwrap();
+        let removed = exec4
+            .env
+            .borrow_mut()
+            .services
+            .remove("dist_service")
+            .unwrap();
         revert_with_executor(&ver4, false, false, &exec4).unwrap();
         exec4
             .env
@@ -2379,10 +2554,7 @@ SERVICE_NAME: micont_service \r\n\
             env.services[CORE_SERVICE].0.start_mode,
             ServiceStartMode::DelayedAuto
         );
-        assert_eq!(
-            env.services[CORE_SERVICE].0.dependencies,
-            vec![SSO_SERVICE]
-        );
+        assert_eq!(env.services[CORE_SERVICE].0.dependencies, vec![SSO_SERVICE]);
         for dep in DEPENDENT_SERVICES {
             assert_eq!(env.services[*dep].0.start_mode, ServiceStartMode::Auto);
             assert!(env.services[*dep].0.dependencies.is_empty());

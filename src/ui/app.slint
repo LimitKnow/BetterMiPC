@@ -271,6 +271,9 @@ export component AppWindow inherits Window {
 
     in-out property <int> active-tab: 0;
     in-out property <string> target-dir: "自动探测中...";
+    in-out property <bool> target-ready: false;
+    in-out property <bool> files-only: true;
+    in-out property <string> vault-warning: "";
     in-out property <string> status-badge: "未检测";
     in-out property <string> micont-status-text: "正在检测 micont_service 状态...";
     in-out property <bool> micont-broken: false;
@@ -279,8 +282,8 @@ export component AppWindow inherits Window {
     in-out property <bool> continuity-warning: false;
     in-out property <int> vaulted-items-count: 0;
     in-out property <bool> confirm-purge-open: false;
-    in-out property <string> confirm-purge-target: "";
-    in-out property <string> log-text: "就绪。默认已载入推荐配置（12 处通用冗余界面移除 + B2 永久移除冗余服务 + 双层局域网互联修复；首页电池卡默认保留，台式机适合移除，核心互联三件套已锁定保护）。";
+    in-out property <string> purge-preview: "";
+    in-out property <string> log-text: "";
     in-out property <bool> busy: false;
 
     // 随应用启用的双层局域网互联修复开关
@@ -309,7 +312,7 @@ export component AppWindow inherits Window {
     in-out property <int> svc-audio-cast: 2;
     in-out property <int> svc-camera-stream: 2;
     in-out property <int> svc-dist-handoff: 2;
-    in-out property <int> svc-osd: 0;
+    in-out property <int> svc-osd: 2;
     in-out property <int> svc-anti-resurrect: 2;
     in-out property <int> svc-disk-cleanup: 2;
 
@@ -351,7 +354,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 10px;
                         Text {
-                            text: "BetterMiPC · 小米电脑管家 6.0 精简美化";
+                            text: !root.target-ready ? "BetterMiPC" : (root.files-only ? "BetterMiPC · 离线文件" : "BetterMiPC · 本机安装");
                             font-size: 16px;
                             font-weight: 700;
                             color: #f8fafc;
@@ -372,7 +375,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        if root.micont-broken: Rectangle {
+                        if (root.micont-broken && !root.files-only): Rectangle {
                             height: 22px;
                             border-radius: 6px;
                             background: #451a03;
@@ -380,13 +383,13 @@ export component AppWindow inherits Window {
                             border-color: #d97706;
                             TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.active-tab = 1; }
+                                clicked => { if (!root.confirm-purge-open) { root.active-tab = 1; } }
                             }
                             HorizontalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
                                 Text {
-                                    text: "⚠ 互联服务异常（点击修复）";
+                                    text: "⚠ 互联服务异常";
                                     font-size: 11px;
                                     font-weight: 600;
                                     color: #fbbf24;
@@ -417,7 +420,7 @@ export component AppWindow inherits Window {
                     PillButton {
                         label: "刷新状态";
                         clicked => {
-                            if (!root.busy) {
+                            if (!root.busy && !root.confirm-purge-open) {
                                 root.refresh-status();
                             }
                         }
@@ -436,12 +439,12 @@ export component AppWindow inherits Window {
                 PillButton {
                     label: "1. 界面精简 (13 项)";
                     active: root.active-tab == 0;
-                    clicked => { root.active-tab = 0; }
+                    clicked => { if (!root.confirm-purge-open) { root.active-tab = 0; } }
                 }
                 PillButton {
-                    label: "2. 后台服务与互联";
+                    label: root.files-only ? "2. 插件与文件" : "2. 后台服务与互联";
                     active: root.active-tab == 1;
-                    clicked => { root.active-tab = 1; }
+                    clicked => { if (!root.confirm-purge-open) { root.active-tab = 1; } }
                 }
                 PillButton {
                     label: "3. 执行日志与保险箱";
@@ -453,13 +456,13 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 spacing: 6px;
                 PillButton {
-                    label: "推荐全移除";
+                    label: "推荐移除";
                     bg: #1e3a5f;
                     fg: #bae6fd;
                     clicked => { if (!root.busy) { root.preset-recommended(); } }
                 }
                 PillButton {
-                    label: "保守全隐藏";
+                    label: "保守隐藏";
                     clicked => { if (!root.busy) { root.preset-hide(); } }
                 }
                 PillButton {
@@ -600,13 +603,13 @@ export component AppWindow inherits Window {
                             alignment: center;
                             spacing: 2px;
                             Text {
-                                text: "🔒 核心互联硬编码保护白名单（任何模式下绝不禁用或删除）";
+                                text: root.files-only ? "离线模式 · 以下选项只处理副本文件" : "核心互联保护名单";
                                 font-size: 12px;
                                 font-weight: 700;
                                 color: #4ade80;
                             }
                             Text {
-                                text: "妙享桌面 · 小米互传 · 跨端剪贴板（MiService / micont_service / XiaomiService / XiaomiHost / XiaomiClipboard / MiSmartShareHost / MiScreenShare / MiDropTransfer）";
+                                text: root.files-only ? "跳过进程、系统服务、计划任务、注册表和互联修复。B1 可以重命名插件，B2 可将文件移入保险箱。" : "妙享桌面 · 小米互传 · 跨端剪贴板（MiService / micont_service / XiaomiService / XiaomiHost / XiaomiClipboard 等）";
                                 font-size: 10.5px;
                                 color: #86efac;
                                 overflow: elide;
@@ -615,7 +618,7 @@ export component AppWindow inherits Window {
                     }
 
                     // 核心互联服务 micont_service 体检与一键修复卡片
-                    Rectangle {
+                    if (!root.files-only): Rectangle {
                         height: 58px;
                         border-radius: 9px;
                         background: root.micont-broken ? #2b1a10 : #132233;
@@ -652,14 +655,14 @@ export component AppWindow inherits Window {
                                     label: root.micont-broken ? "一键修复互联服务" : (root.micont-optimal ? "重新校验修复" : "优化延迟与依赖");
                                     bg: root.micont-broken ? #b45309 : #1e3a5f;
                                     fg: root.micont-broken ? #ffffff : #bae6fd;
-                                    clicked => { if (!root.busy) { root.repair-micont-clicked(); } }
+                                    clicked => { if (!root.busy && !root.files-only) { root.repair-micont-clicked(); } }
                                 }
                             }
                         }
                     }
 
                     // 双层局域网互联自愈诊断与快捷控制条
-                    Rectangle {
+                    if (!root.files-only): Rectangle {
                         height: 46px;
                         border-radius: 9px;
                         background: root.continuity-warning ? #2b1e10 : #161e2e;
@@ -685,19 +688,19 @@ export component AppWindow inherits Window {
                                     label: "启用双层自愈";
                                     bg: #1e3a5f;
                                     fg: #bae6fd;
-                                    clicked => { if (!root.busy) { root.continuity-apply-clicked(); } }
+                                    clicked => { if (!root.busy && !root.files-only) { root.continuity-apply-clicked(); } }
                                 }
                                 PillButton {
                                     label: "撤销自愈";
                                     bg: #263145;
                                     fg: #cbd5e1;
-                                    clicked => { if (!root.busy) { root.continuity-revert-clicked(); } }
+                                    clicked => { if (!root.busy && !root.files-only) { root.continuity-revert-clicked(); } }
                                 }
                             }
                         }
                     }
 
-                    BooleanOptionRow {
+                    if (!root.files-only): BooleanOptionRow {
                         title: "随应用启用双层局域网互联修复（防开机/锁屏失联）";
                         desc: "协同服务 delayed-auto 依赖链 + 登录桌面 15s 自动自检恢复任务（不复活已禁用服务）";
                         value <=> root.opt-lan-continuity-fix;
@@ -712,7 +715,7 @@ export component AppWindow inherits Window {
                     }
                     OptionRow {
                         title: "网络防护内核驱动 (netfilter2)";
-                        desc: "停止/永久卸载 netfilter2 服务与驱动 + PluginNetProtect.dll";
+                        desc: root.files-only ? "PluginNetProtect.dll / Plugins\\netfilter2" : "netfilter2 服务与插件文件（保留驱动包）";
                         opt1: "B1 禁用";
                         opt2: "B2 移除";
                         value <=> root.svc-net-protect;
@@ -726,7 +729,7 @@ export component AppWindow inherits Window {
                     }
                     OptionRow {
                         title: "辅助修复插件与开机宿主计划任务";
-                        desc: "禁用/删除 \\XiaomiPCHostTask 计划任务 + PluginAppRepair / AppRecovery / ECLog";
+                        desc: root.files-only ? "PluginAppRepair / AppRecovery / ECLog" : "\\XiaomiPCHostTask 计划任务 + PluginAppRepair / AppRecovery / ECLog";
                         opt1: "B1 禁用";
                         opt2: "B2 移除";
                         value <=> root.svc-aux-plugins;
@@ -753,8 +756,8 @@ export component AppWindow inherits Window {
                         value <=> root.svc-dist-handoff;
                     }
                     OptionRow {
-                        title: "桌面快捷键 / 亮度音量 OSD 提示（默认保留）";
-                        desc: "OSDLauncher.exe / OSDUtility.exe，若不需要屏幕指示浮标可禁用或移除";
+                        title: "桌面快捷键 / 亮度音量 OSD 提示（默认 B2 移除）";
+                        desc: "B2 同时移除「工具 → OSD 设置」及其通知开关逻辑，B1 保留设置页";
                         opt1: "B1 禁用";
                         opt2: "B2 移除";
                         value <=> root.svc-osd;
@@ -767,8 +770,8 @@ export component AppWindow inherits Window {
                         value <=> root.svc-anti-resurrect;
                     }
                     OptionRow {
-                        title: "大体积安装包与旧版本目录清理 (约 400MB)";
-                        desc: "仅 B2 生效：移出 MiService2_Setup.exe (271MB)、runtime (59MB) 与旧版 5.3.2.401";
+                        title: "当前版本安装包清理";
+                        desc: "B2 可移出 MiService2_Setup.exe 和运行库安装包。旧版本目录需在命令行单独选择。";
                         opt1: "B1 跳过";
                         opt2: "B2 清理";
                         value <=> root.svc-disk-cleanup;
@@ -784,15 +787,15 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "执行日志（修改均有 .orig.bak / .reg / .xml 与保险箱备份；清空保险箱后对应文件备份将无法本地还原）";
+                        text: root.confirm-purge-open ? "清空预览 · 请核对下方来源版本、保险箱路径和清单" : "执行日志 · 保险箱记录 " + root.vaulted-items-count + " 项文件或目录";
                         font-size: 12px;
                         color: #94a3b8;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    PillButton {
-                        label: "清空保险箱释放空间";
+                    if (!root.confirm-purge-open && root.target-ready): PillButton {
+                        label: "预览清空保险箱";
                         bg: #451a24;
                         fg: #fda4af;
                         clicked => {
@@ -813,7 +816,7 @@ export component AppWindow inherits Window {
                         spacing: 10px;
                         alignment: space-between;
                         Text {
-                            text: "⚠ 危险操作二次确认（目标：" + root.confirm-purge-target + "）：将永久删除隔离保险箱中的 " + root.vaulted-items-count + " 项文件/旧版本备份且无法本地还原（服务与任务等其余状态不受影响）。";
+                            text: "⚠ 将永久删除下方列出的备份，无法再从本地还原。";
                             font-size: 11.5px;
                             color: #fecdd3;
                             wrap: word-wrap;
@@ -855,10 +858,10 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             Text {
-                                text: root.log-text;
+                                text: root.confirm-purge-open ? root.purge-preview : (root.vault-warning == "" ? root.log-text : "⚠ " + root.vault-warning + "\n\n" + root.log-text);
                                 font-size: 12px;
                                 color: #cbd5e1;
-                                wrap: word-wrap;
+                                wrap: char-wrap;
                             }
                         }
                     }
@@ -872,22 +875,27 @@ export component AppWindow inherits Window {
             alignment: space-between;
 
             Text {
-                text: root.busy ? "正在执行修改，请稍候..." : "提示：建议应用后重新启动小米电脑管家查看精简后的首页与控制中心效果";
+                text: root.busy ? "正在处理，请稍候..." :
+                     !root.target-ready ? "请选择管家安装目录或独立的版本副本。" :
+                     root.confirm-purge-open ? "确认前可滚动查看完整清单。" :
+                     root.vault-warning != "" ? "保险箱需要核对，请查看执行日志。" :
+                     root.files-only ? "离线模式仅修改副本文件，不变更系统设置。" :
+                     "本机模式可修改系统服务、任务和注册表。";
                 font-size: 11.5px;
-                color: #94a3b8;
+                color: root.vault-warning != "" ? #fbbf24 : #94a3b8;
                 vertical-alignment: center;
             }
 
-            HorizontalLayout {
+            if (root.target-ready && !root.confirm-purge-open): HorizontalLayout {
                 spacing: 10px;
                 PillButton {
-                    label: "一键完整还原";
+                    label: root.files-only ? "还原副本文件" : "还原修改";
                     bg: #3b232a;
                     fg: #fecdd3;
                     clicked => { if (!root.busy) { root.revert-clicked(); } }
                 }
                 PillButton {
-                    label: "立即应用修改";
+                    label: root.files-only ? "应用到副本" : "应用到本机";
                     bg: #2563eb;
                     fg: #ffffff;
                     clicked => { if (!root.busy) { root.apply-clicked(); } }

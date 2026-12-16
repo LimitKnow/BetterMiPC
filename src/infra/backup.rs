@@ -56,22 +56,27 @@ pub struct OperationLock {
     handle: *mut core::ffi::c_void,
 }
 
-// Windows Mutex HANDLE 跨线程仅由持有者释放；OperationLock 仅在单线程作用域持有。
-unsafe impl Send for OperationLock {}
-
 impl OperationLock {
     pub fn acquire(version_dir: &Path) -> Result<Self> {
-        let key = lock_key_for(version_dir);
+        Self::acquire_key(lock_key_for(version_dir), false)
+    }
+
+    /// 不同安装目录和登录守护共享系统服务，无法获取全局互斥锁时必须停止。
+    pub fn acquire_system() -> Result<Self> {
+        Self::acquire_key("BetterMiPC_ContinuityLogonGuard".to_owned(), true)
+    }
+
+    fn acquire_key(key: String, system: bool) -> Result<Self> {
         {
             let mut set = in_process_locks().lock().unwrap();
             if !set.insert(key.clone()) {
-                bail!("已有另一个 BetterMiPC 操作正在处理目录 {}，请等待其完成后再试", version_dir.display());
+                bail!("已有另一个 BetterMiPC 操作正在处理相同资源，请等待其完成后再试");
             }
         }
 
         #[cfg(windows)]
         {
-            match acquire_windows_mutex(&key) {
+            match acquire_windows_mutex(&key, system) {
                 Ok(handle) => Ok(Self { key, handle }),
                 Err(err) => {
                     in_process_locks().lock().unwrap().remove(&key);
@@ -82,6 +87,7 @@ impl OperationLock {
 
         #[cfg(not(windows))]
         {
+            let _ = system;
             Ok(Self { key })
         }
     }
@@ -113,7 +119,7 @@ fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn acquire_windows_mutex(key: &str) -> Result<*mut core::ffi::c_void> {
+fn acquire_windows_mutex(key: &str, system: bool) -> Result<*mut core::ffi::c_void> {
     use std::ffi::OsStr;
 
     #[link(name = "kernel32")]
@@ -144,7 +150,7 @@ fn acquire_windows_mutex(key: &str) -> Result<*mut core::ffi::c_void> {
             break;
         }
         last_err = unsafe { GetLastError() };
-        if last_err != ERROR_ACCESS_DENIED {
+        if system || last_err != ERROR_ACCESS_DENIED {
             break;
         }
     }
@@ -377,40 +383,18 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 首次修改前创建不可变 `.orig.bak` 副本；若已存在则保留首次备份绝不覆盖。
-pub fn ensure_backup(path: &Path) -> Result<PathBuf> {
-    ensure_no_reparse_point(path)?;
-    let bak = backup_path(path);
-    ensure_no_reparse_point(&bak)?;
-    if !bak.exists() {
-        fs::copy(path, &bak)
-            .with_context(|| format!("创建原始备份失败: {} -> {}", path.display(), bak.display()))?;
-    }
-    Ok(bak)
-}
-
-/// 读取干净的原始基线字节（优先读 `.orig.bak`，不存在则先创建备份再读）。
-pub fn read_clean_baseline(path: &Path) -> Result<Vec<u8>> {
-    let bak = ensure_backup(path)?;
-    fs::read(&bak).with_context(|| format!("读取原始基线备份失败: {}", bak.display()))
-}
-
-/// 从 `.orig.bak` 还原文件并移除 `.orig.bak`；若不存在备份则返回 `Ok(false)`。
-pub fn restore_backup_if_exists(path: &Path) -> Result<bool> {
-    let bak = backup_path(path);
-    if !bak.exists() {
-        return Ok(false);
-    }
-    ensure_no_reparse_point(&bak)?;
-    let bytes = fs::read(&bak).with_context(|| format!("读取备份失败: {}", bak.display()))?;
-    write_file_atomic(path, &bytes)?;
-    let _ = fs::remove_file(&bak);
-    Ok(true)
+/// 首次备份先在同目录写完、刷盘并逐字节校验，再以不允许覆盖的方式发布。
+pub(crate) fn create_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_staged(path, data, true)
 }
 
 /// 同目录临时文件 + 刷盘 + 同卷原子覆盖替换写入（Windows 下使用 `ReplaceFileW` / `MoveFileExW`）。
-/// 绝不先删旧目标文件，替换失败时原有文件内容完整保留且可读。
+/// 不先删除目标。若短时占用，仅在文件内容不变时有限重试。
 pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_staged(path, data, false)
+}
+
+fn write_staged(path: &Path, data: &[u8], create_only: bool) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("路径缺少父目录: {}", path.display()))?;
@@ -424,24 +408,48 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
     tmp.push(format!(".{}.{seq}.bettermipc.tmp", std::process::id()));
     let tmp_path = PathBuf::from(tmp);
 
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .with_context(|| format!("创建临时文件失败: {}", tmp_path.display()))?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| format!("创建临时文件失败: {}", tmp_path.display()))?;
+    let publish = (|| -> Result<()> {
         f.write_all(data)
             .with_context(|| format!("写入临时文件失败: {}", tmp_path.display()))?;
         f.sync_all()
             .with_context(|| format!("刷盘临时文件失败: {}", tmp_path.display()))?;
-    }
-
-    let replace_res = replace_file_same_volume(&tmp_path, path);
-    if let Err(err) = replace_res {
+        drop(f);
+        if create_only {
+            if fs::read(&tmp_path)? != data {
+                bail!("暂存文件校验失败: {}", path.display());
+            }
+            #[cfg(windows)]
+            {
+                // MoveFileW 不带 REPLACE_EXISTING，目标已存在时绝不覆盖。
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
+                }
+                let from = to_wide_null(tmp_path.as_os_str());
+                let to = to_wide_null(path.as_os_str());
+                if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                fs::hard_link(&tmp_path, path)?;
+                fs::remove_file(&tmp_path)?;
+            }
+            Ok(())
+        } else {
+            replace_file_same_volume(&tmp_path, path)
+        }
+    })();
+    if publish.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
-    Ok(())
+    publish.with_context(|| format!("提交文件失败: {}", path.display()))
 }
 
 #[cfg(windows)]
@@ -465,43 +473,48 @@ fn replace_file_same_volume(tmp_path: &Path, dst_path: &Path) -> Result<()> {
     }
 
     const REPLACEFILE_WRITE_THROUGH: u32 = 0x0000_0001;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_UNABLE_TO_REMOVE_REPLACED: u32 = 1175;
 
     let tmp_w = to_wide_null(tmp_path.as_os_str());
     let dst_w = to_wide_null(dst_path.as_os_str());
 
-    if dst_path.exists() {
-        let ok = unsafe {
-            ReplaceFileW(
-                dst_w.as_ptr(),
-                tmp_w.as_ptr(),
-                std::ptr::null(),
-                REPLACEFILE_WRITE_THROUGH,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        let err = unsafe { GetLastError() };
-        if err != ERROR_FILE_NOT_FOUND {
+    if dst_path.try_exists()? {
+        let original = fs::read(dst_path)?;
+        let mut delays = [10, 25, 50, 100, 200].into_iter();
+        loop {
+            let ok = unsafe {
+                ReplaceFileW(
+                    dst_w.as_ptr(),
+                    tmp_w.as_ptr(),
+                    std::ptr::null(),
+                    REPLACEFILE_WRITE_THROUGH,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = unsafe { GetLastError() };
+            if matches!(err, 32 | 33 | ERROR_UNABLE_TO_REMOVE_REPLACED)
+                && let Some(delay) = delays.next()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                ensure_no_reparse_point(dst_path)?;
+                ensure_no_reparse_point(tmp_path)?;
+                if fs::read(dst_path)? == original && tmp_path.is_file() {
+                    continue;
+                }
+            }
             bail!(
-                "原子替换目标文件失败（原文件保持完好，Win32 error {err}）: {}",
+                "原子替换目标文件失败或文件已变化（Win32 error {err}），请核对文件后重试: {}",
                 dst_path.display()
             );
         }
     }
 
-    let moved = unsafe {
-        MoveFileExW(
-            tmp_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    let moved = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if moved == 0 {
         let err = unsafe { GetLastError() };
         bail!(
@@ -515,8 +528,13 @@ fn replace_file_same_volume(tmp_path: &Path, dst_path: &Path) -> Result<()> {
 
 #[cfg(not(windows))]
 fn replace_file_same_volume(tmp_path: &Path, dst_path: &Path) -> Result<()> {
-    fs::rename(tmp_path, dst_path)
-        .with_context(|| format!("原子替换失败: {} -> {}", tmp_path.display(), dst_path.display()))
+    fs::rename(tmp_path, dst_path).with_context(|| {
+        format!(
+            "原子替换失败: {} -> {}",
+            tmp_path.display(),
+            dst_path.display()
+        )
+    })
 }
 
 /// 隔离保险箱根目录：放在产品安装根目录同级的 `_bettermipc_vault`（若存在历史旧版 `_mipcm_slimmer_vault` 则自动兼容沿用），
@@ -615,7 +633,10 @@ fn collect_tree_entries(root: &Path) -> Result<BTreeMap<String, (TreeEntryKind, 
             } else if meta.is_file() {
                 out.insert(rel, (TreeEntryKind::File, path));
             } else {
-                bail!("安全护栏拦截：不支持的非标准文件系统对象 {}", path.display());
+                bail!(
+                    "安全护栏拦截：不支持的非标准文件系统对象 {}",
+                    path.display()
+                );
             }
         }
         Ok(())
@@ -659,12 +680,15 @@ pub fn paths_equal_recursive(a: &Path, b: &Path) -> Result<bool> {
 }
 
 fn copy_file_via_staging(src: &Path, dst: &Path) -> Result<()> {
-    let bytes = fs::read(src)
-        .with_context(|| format!("读取源文件失败: {}", src.display()))?;
+    let bytes = fs::read(src).with_context(|| format!("读取源文件失败: {}", src.display()))?;
     write_file_atomic(dst, &bytes)?;
     if !files_byte_equal(src, dst)? {
         let _ = fs::remove_file(dst);
-        bail!("复制后完整性校验失败: {} -> {}", src.display(), dst.display());
+        bail!(
+            "复制后完整性校验失败: {} -> {}",
+            src.display(),
+            dst.display()
+        );
     }
     Ok(())
 }
@@ -735,11 +759,9 @@ pub fn move_to_vault(src: &Path, vault_dst: &Path) -> Result<bool> {
     }
 
     if src.is_dir() {
-        fs::remove_dir_all(src)
-            .with_context(|| format!("移除原目录失败: {}", src.display()))?;
+        fs::remove_dir_all(src).with_context(|| format!("移除原目录失败: {}", src.display()))?;
     } else {
-        fs::remove_file(src)
-            .with_context(|| format!("移除原文件失败: {}", src.display()))?;
+        fs::remove_file(src).with_context(|| format!("移除原文件失败: {}", src.display()))?;
     }
     Ok(true)
 }
@@ -806,11 +828,42 @@ mod tests {
             tag,
             std::process::id()
         ));
-        if p.exists() {
-            let _ = fs::remove_dir_all(&p);
-        }
-        fs::create_dir_all(&p).unwrap();
+        fs::create_dir(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn atomic_backup_never_replaces_existing_bytes() {
+        let dir = temp_dir("create_only");
+        let target = backup_path(&dir.join("main.js"));
+        create_file_atomic(&target, b"first").unwrap();
+        assert!(create_file_atomic(&target, b"second").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn state_replacement_tolerates_short_read_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("short_lock");
+        let path = dir.join("state.json");
+        write_file_atomic(&path, b"one").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(reader);
+        });
+        let result = write_file_atomic(&path, b"two");
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"two");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -862,7 +915,9 @@ mod tests {
     fn test_operation_lock_rejects_concurrent_acquisition_and_releases_on_drop() {
         let dir = temp_dir("op_lock");
         let lock1 = OperationLock::acquire(&dir).unwrap();
-        let err = OperationLock::acquire(&dir).err().expect("重复获取锁应失败");
+        let err = OperationLock::acquire(&dir)
+            .err()
+            .expect("重复获取锁应失败");
         assert!(format!("{err:#}").contains("正在处理"));
         drop(lock1);
 
@@ -897,10 +952,7 @@ mod tests {
 
         let res = move_to_vault(&src, &dst);
         assert!(res.is_err(), "保险箱已存在残缺目标时应报错保留源数据");
-        assert!(
-            src.join("part2").is_file(),
-            "源文件 part2 绝不可被丢弃"
-        );
+        assert!(src.join("part2").is_file(), "源文件 part2 绝不可被丢弃");
         assert_eq!(fs::read(src.join("part2")).unwrap(), b"b");
         assert!(dst.join("part1").is_file());
 

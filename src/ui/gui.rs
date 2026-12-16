@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use bettermipc::config::{ServiceConfig, ServiceMode, SlimmerConfig, UiAction, UiConfig};
+use bettermipc::patches::services::PurgePlan;
 use bettermipc::{elevate, ops};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -37,8 +38,8 @@ fn read_config_from_ui(win: &AppWindow) -> SlimmerConfig {
             anti_resurrect: ServiceMode::from_index(win.get_svc_anti_resurrect()),
             disk_cleanup: ServiceMode::from_index(win.get_svc_disk_cleanup()),
         },
-        lan_continuity_fix: win.get_opt_lan_continuity_fix(),
-        files_only: false,
+        lan_continuity_fix: !win.get_files_only() && win.get_opt_lan_continuity_fix(),
+        files_only: win.get_files_only(),
     }
 }
 
@@ -67,13 +68,65 @@ fn write_config_to_ui(win: &AppWindow, cfg: &SlimmerConfig) {
     win.set_svc_osd(cfg.services.osd.to_index());
     win.set_svc_anti_resurrect(cfg.services.anti_resurrect.to_index());
     win.set_svc_disk_cleanup(cfg.services.disk_cleanup.to_index());
-    win.set_opt_lan_continuity_fix(cfg.lan_continuity_fix);
+    // 执行范围由目标目录决定，预设只改变选项。
+    win.set_opt_lan_continuity_fix(!win.get_files_only() && cfg.lan_continuity_fix);
 }
 
-fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, sync_applied_cfg: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Select,
+    Status,
+    Applied,
+}
+
+fn load_target_options(
+    win: &AppWindow,
+    offline: bool,
+    saved: Option<&SlimmerConfig>,
+    reason: Refresh,
+) {
+    // 同一目录的状态刷新不能扩大执行范围，只有重新选择目录才重新确定模式。
+    let files_only = offline
+        || saved.is_some_and(|cfg| cfg.files_only)
+        || (reason != Refresh::Select && win.get_files_only());
+    win.set_files_only(files_only);
+    if reason != Refresh::Status {
+        write_config_to_ui(win, saved.unwrap_or(&SlimmerConfig::default()));
+    } else if files_only {
+        win.set_opt_lan_continuity_fix(false);
+    }
+}
+
+fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Option<PathBuf> {
     match ops::detect_status(custom_dir.as_deref()) {
         Ok(st) => {
+            let reason = if !win.get_target_ready() || custom_dir.as_ref() != Some(&st.version_dir)
+            {
+                Refresh::Select
+            } else {
+                reason
+            };
+            load_target_options(win, st.files_only, st.applied_config.as_ref(), reason);
+            win.set_target_ready(true);
             win.set_target_dir(st.version_dir.to_string_lossy().to_string().into());
+            win.set_vault_warning(st.vault_warning.unwrap_or_default().into());
+            if reason == Refresh::Select {
+                let source = if st.applied_config.is_some() {
+                    "已载入此目录的配置"
+                } else if !win.get_files_only()
+                    && st.b1_b2_active
+                    && (st.a1_active || st.a2_active || st.a3_active)
+                    && !st.continuity_active
+                {
+                    win.set_active_tab(2);
+                    "检测到文件补丁和后台精简记录，未找到完整配置。界面显示默认预设。\n若上次仅互联自愈未完成，请到「2. 后台服务与互联」点击「启用双层自愈」，无需再次点击「应用到本机」"
+                } else {
+                    "已载入默认预设"
+                };
+                win.set_log_text(
+                    format!("{source}。目标目录为 {}", st.version_dir.display()).into(),
+                );
+            }
             let mut tags = Vec::new();
             if st.a1_active {
                 tags.push("A1");
@@ -91,41 +144,48 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, sync_applied_cfg: bool
                 tags.push("互联修复");
             }
             let badge = if tags.is_empty() {
-                format!("v{} · 原版未改", st.version_name)
+                format!("v{} · 未检测到补丁", st.version_name)
             } else {
                 format!("v{} · 已启用 {}", st.version_name, tags.join("+"))
             };
             win.set_status_badge(badge.into());
             win.set_micont_status_text(st.micont_health.summary_text().into());
-            win.set_micont_broken(st.micont_health.is_broken());
+            win.set_micont_broken(!win.get_files_only() && st.micont_health.is_broken());
             win.set_micont_optimal(st.micont_health.is_optimal());
             win.set_continuity_status(st.continuity_summary.into());
             win.set_continuity_warning(st.continuity_race_detected);
             win.set_vaulted_items_count(st.vaulted_items as i32);
-            if sync_applied_cfg
-                && let Some(applied) = &st.applied_config
-            {
-                write_config_to_ui(win, applied);
-            }
+            Some(st.version_dir)
         }
         Err(e) => {
+            win.set_target_ready(false);
+            win.set_files_only(true);
+            write_config_to_ui(win, &SlimmerConfig::all_keep());
+            win.set_vault_warning("".into());
+            if reason == Refresh::Select {
+                win.set_log_text(format!("✖ 无法选择此目录：\n{e:#}").into());
+            }
             win.set_target_dir(format!("未检测到安装目录 ({e})").into());
             win.set_status_badge("未检测到目录".into());
             win.set_continuity_status("未检测到安装目录".into());
             win.set_continuity_warning(false);
             win.set_vaulted_items_count(0);
-            let mh = bettermipc::patches::services::detect_micont_health();
-            win.set_micont_status_text(mh.summary_text().into());
-            win.set_micont_broken(mh.is_broken());
-            win.set_micont_optimal(mh.is_optimal());
+            win.set_micont_status_text("未检测".into());
+            win.set_micont_broken(false);
+            win.set_micont_optimal(false);
+            custom_dir.clone()
         }
     }
 }
 
-fn clear_pending_purge(win: &AppWindow, purge_ref: &RefCell<Option<PathBuf>>) {
-    *purge_ref.borrow_mut() = None;
+fn clear_pending_purge(win: &AppWindow, purge_ref: &std::sync::Mutex<Option<PurgePlan>>) {
+    *purge_ref.lock().unwrap() = None;
     win.set_confirm_purge_open(false);
-    win.set_confirm_purge_target("".into());
+    win.set_purge_preview("".into());
+}
+
+fn can_modify(win: &AppWindow) -> bool {
+    win.get_target_ready() && !win.get_busy() && !win.get_confirm_purge_open()
 }
 
 fn main() -> anyhow::Result<()> {
@@ -134,16 +194,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     let win = AppWindow::new()?;
-    let custom_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
-    let pending_purge_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
-
-    write_config_to_ui(&win, &SlimmerConfig::recommended_remove());
-    refresh(&win, &custom_dir.borrow(), true);
+    let custom_dir = Rc::new(RefCell::new(refresh(&win, &None, Refresh::Select)));
+    let pending_purge = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
+        let purge_ref = pending_purge.clone();
         win.on_pick_dir(move || {
             let Some(win) = w.upgrade() else { return };
             if win.get_busy() || win.get_confirm_purge_open() {
@@ -154,8 +211,7 @@ fn main() -> anyhow::Result<()> {
                 .pick_folder()
             {
                 clear_pending_purge(&win, purge_ref.as_ref());
-                *dir_ref.borrow_mut() = Some(folder);
-                refresh(&win, &dir_ref.borrow(), true);
+                *dir_ref.borrow_mut() = refresh(&win, &Some(folder), Refresh::Select);
             }
         });
     }
@@ -166,8 +222,10 @@ fn main() -> anyhow::Result<()> {
         win.on_refresh_status(move || {
             if let Some(win) = w.upgrade()
                 && !win.get_busy()
+                && !win.get_confirm_purge_open()
             {
-                refresh(&win, &dir_ref.borrow(), false);
+                let target = refresh(&win, &dir_ref.borrow(), Refresh::Status);
+                *dir_ref.borrow_mut() = target;
             }
         });
     }
@@ -176,10 +234,12 @@ fn main() -> anyhow::Result<()> {
         let w = win.as_weak();
         win.on_preset_recommended(move || {
             if let Some(win) = w.upgrade()
-                && !win.get_busy()
+                && can_modify(&win)
             {
                 write_config_to_ui(&win, &SlimmerConfig::recommended_remove());
-                win.set_log_text("已切换为「推荐：全面移除」预设（12 处通用冗余界面移除 + B2 永久移除冗余服务 + 双层局域网互联修复；首页电池卡默认保留，台式机可单独设为移除，核心互联三件套锁定保护）。".into());
+                win.set_log_text(
+                    "已切换为推荐预设，保留首页电池卡，B2 移除 OSD 和工具页 OSD 设置。".into(),
+                );
             }
         });
     }
@@ -188,10 +248,12 @@ fn main() -> anyhow::Result<()> {
         let w = win.as_weak();
         win.on_preset_hide(move || {
             if let Some(win) = w.upgrade()
-                && !win.get_busy()
+                && can_modify(&win)
             {
                 write_config_to_ui(&win, &SlimmerConfig::conservative_hide());
-                win.set_log_text("已切换为「保守：全隐藏/B1禁用」预设（不修改 main.js 源码、不删除任何文件 + 双层局域网互联修复；首页电池卡默认保留，台式机可单独设为隐藏）。".into());
+                win.set_log_text(
+                    "已切换为保守预设。OSD 默认使用 B2 移除，包括工具页 OSD 设置。如需保留，请在后台服务页修改。".into(),
+                );
             }
         });
     }
@@ -200,7 +262,7 @@ fn main() -> anyhow::Result<()> {
         let w = win.as_weak();
         win.on_preset_keep(move || {
             if let Some(win) = w.upgrade()
-                && !win.get_busy()
+                && can_modify(&win)
             {
                 write_config_to_ui(&win, &SlimmerConfig::all_keep());
                 win.set_log_text("已切换为「全部保留」预设。".into());
@@ -211,30 +273,40 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
         win.on_apply_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if !can_modify(&win) {
                 return;
             }
-            clear_pending_purge(&win, purge_ref.as_ref());
             let cfg = read_config_from_ui(&win);
             let dir = dir_ref.borrow().clone();
             win.set_busy(true);
             win.set_active_tab(2);
-            win.set_log_text("正在关闭占用进程并应用 A1/A2/A3/B1/B2 与局域网互联修改...".into());
+            win.set_log_text(
+                if cfg.files_only {
+                    "正在应用离线文件修改..."
+                } else {
+                    "正在应用所选配置..."
+                }
+                .into(),
+            );
 
             let w_done = win.as_weak();
             std::thread::spawn(move || {
                 let res = ops::apply_all(dir.as_deref(), &cfg, false);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = w_done.upgrade() {
+                        let reason = if res.is_ok() {
+                            Refresh::Applied
+                        } else {
+                            Refresh::Status
+                        };
                         match res {
                             Ok(lines) => win.set_log_text(lines.join("\n").into()),
                             Err(e) => win.set_log_text(format!("✖ 执行失败：\n{e:#}").into()),
                         }
                         win.set_busy(false);
-                        refresh(&win, &dir, true);
+                        let _ = refresh(&win, &dir, reason);
                     }
                 });
             });
@@ -244,21 +316,27 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
         win.on_revert_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if !can_modify(&win) {
                 return;
             }
-            clear_pending_purge(&win, purge_ref.as_ref());
             let dir = dir_ref.borrow().clone();
             win.set_busy(true);
             win.set_active_tab(2);
-            win.set_log_text("正在执行一键完整还原...".into());
+            let files_only = win.get_files_only();
+            win.set_log_text(
+                if files_only {
+                    "正在还原离线文件..."
+                } else {
+                    "正在还原并核对剩余记录..."
+                }
+                .into(),
+            );
 
             let w_done = win.as_weak();
             std::thread::spawn(move || {
-                let res = ops::revert_all(dir.as_deref(), false, false);
+                let res = ops::revert_all(dir.as_deref(), files_only, false);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = w_done.upgrade() {
                         match res {
@@ -266,7 +344,7 @@ fn main() -> anyhow::Result<()> {
                             Err(e) => win.set_log_text(format!("✖ 还原失败：\n{e:#}").into()),
                         }
                         win.set_busy(false);
-                        refresh(&win, &dir, false);
+                        let _ = refresh(&win, &dir, Refresh::Status);
                     }
                 });
             });
@@ -276,13 +354,11 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
         win.on_repair_micont_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if !can_modify(&win) || win.get_files_only() {
                 return;
             }
-            clear_pending_purge(&win, purge_ref.as_ref());
             let dir = dir_ref.borrow().clone();
             win.set_busy(true);
             win.set_active_tab(2);
@@ -295,10 +371,12 @@ fn main() -> anyhow::Result<()> {
                     if let Some(win) = w_done.upgrade() {
                         match res {
                             Ok(lines) => win.set_log_text(lines.join("\n").into()),
-                            Err(e) => win.set_log_text(format!("✖ 修复互联服务失败：\n{e:#}").into()),
+                            Err(e) => {
+                                win.set_log_text(format!("✖ 修复互联服务失败：\n{e:#}").into())
+                            }
                         }
                         win.set_busy(false);
-                        refresh(&win, &dir, false);
+                        let _ = refresh(&win, &dir, Refresh::Status);
                     }
                 });
             });
@@ -308,13 +386,11 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
         win.on_continuity_apply_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if !can_modify(&win) || win.get_files_only() {
                 return;
             }
-            clear_pending_purge(&win, purge_ref.as_ref());
             let dir = dir_ref.borrow().clone();
             win.set_busy(true);
             win.set_active_tab(2);
@@ -330,10 +406,12 @@ fn main() -> anyhow::Result<()> {
                                 win.set_log_text(lines.join("\n").into());
                                 win.set_opt_lan_continuity_fix(true);
                             }
-                            Err(e) => win.set_log_text(format!("✖ 启用双层互联自愈失败：\n{e:#}").into()),
+                            Err(e) => {
+                                win.set_log_text(format!("✖ 启用双层互联自愈失败：\n{e:#}").into())
+                            }
                         }
                         win.set_busy(false);
-                        refresh(&win, &dir, false);
+                        let _ = refresh(&win, &dir, Refresh::Status);
                     }
                 });
             });
@@ -343,13 +421,11 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
         win.on_continuity_revert_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if !can_modify(&win) || win.get_files_only() {
                 return;
             }
-            clear_pending_purge(&win, purge_ref.as_ref());
             let dir = dir_ref.borrow().clone();
             win.set_busy(true);
             win.set_active_tab(2);
@@ -365,10 +441,12 @@ fn main() -> anyhow::Result<()> {
                                 win.set_log_text(lines.join("\n").into());
                                 win.set_opt_lan_continuity_fix(false);
                             }
-                            Err(e) => win.set_log_text(format!("✖ 撤销双层互联自愈失败：\n{e:#}").into()),
+                            Err(e) => {
+                                win.set_log_text(format!("✖ 撤销双层互联自愈失败：\n{e:#}").into())
+                            }
                         }
                         win.set_busy(false);
-                        refresh(&win, &dir, false);
+                        let _ = refresh(&win, &dir, Refresh::Status);
                     }
                 });
             });
@@ -378,39 +456,54 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
+        let purge_ref = pending_purge.clone();
         win.on_purge_vault_clicked(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if !can_modify(&win) {
                 return;
             }
-            let dir = dir_ref.borrow().clone();
-            match ops::detect_status(dir.as_deref()) {
-                Ok(st) => {
-                    win.set_confirm_purge_target(
-                        st.version_dir.to_string_lossy().to_string().into(),
-                    );
-                    win.set_vaulted_items_count(st.vaulted_items as i32);
-                    *purge_ref.borrow_mut() = Some(st.version_dir);
-                    win.set_confirm_purge_open(true);
-                }
-                Err(e) => {
-                    *purge_ref.borrow_mut() = None;
-                    win.set_confirm_purge_open(false);
-                    win.set_log_text(format!("✖ 无法定位待清空的保险箱目录：\n{e:#}").into());
-                }
-            }
+            let Some(dir) = dir_ref.borrow().clone() else {
+                return;
+            };
+            win.set_busy(true);
+            win.set_log_text("正在核对保险箱来源和清单...".into());
+            let w_done = win.as_weak();
+            let purge_ref = purge_ref.clone();
+            std::thread::spawn(move || {
+                let result = ops::preview_purge(Some(&dir));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = w_done.upgrade() {
+                        win.set_busy(false);
+                        win.set_active_tab(2);
+                        match result {
+                            Ok(plan) if plan.is_empty() => {
+                                win.set_log_text("没有需要清空的文件备份。".into())
+                            }
+                            Ok(plan) if plan.version_dir == dir => {
+                                win.set_purge_preview(plan.summary().into());
+                                *purge_ref.lock().unwrap() = Some(plan);
+                                win.set_confirm_purge_open(true);
+                            }
+                            Ok(_) => win.set_log_text("✖ 目标路径已变化，请重新选择目录。".into()),
+                            Err(e) => {
+                                win.set_log_text(format!("✖ 无法预览清空清单：\n{e:#}").into())
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 
     {
         let w = win.as_weak();
-        let purge_ref = pending_purge_dir.clone();
+        let purge_ref = pending_purge.clone();
         win.on_cancel_purge_vault(move || {
             if let Some(win) = w.upgrade() {
                 clear_pending_purge(&win, purge_ref.as_ref());
+                win.set_log_text("已取消清空，未删除备份。".into());
             } else {
-                *purge_ref.borrow_mut() = None;
+                *purge_ref.lock().unwrap() = None;
             }
         });
     }
@@ -418,32 +511,27 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
-        let purge_ref = pending_purge_dir.clone();
+        let purge_ref = pending_purge.clone();
         win.on_confirm_purge_vault(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() {
+            if win.get_busy() || !win.get_confirm_purge_open() || !win.get_target_ready() {
                 return;
             }
-            let confirmed_dir = purge_ref.borrow_mut().take();
+            let confirmed = purge_ref.lock().unwrap().take();
             win.set_confirm_purge_open(false);
-            win.set_confirm_purge_target("".into());
-            let Some(target_dir) = confirmed_dir else {
-                win.set_log_text("✖ 清空保险箱已取消：未锁定待确认的目标目录。".into());
+            win.set_purge_preview("".into());
+            let current_dir = dir_ref.borrow().clone();
+            let Some(plan) =
+                confirmed.filter(|plan| Some(&plan.version_dir) == current_dir.as_ref())
+            else {
+                win.set_log_text("✖ 未锁定清单或目标已变更，请重新预览。".into());
                 return;
             };
-            let current_dir = dir_ref.borrow().clone();
             win.set_busy(true);
-            win.set_log_text(
-                format!(
-                    "正在清空隔离保险箱并同步清理备份索引（目标：{}）...",
-                    target_dir.display()
-                )
-                .into(),
-            );
-
+            win.set_log_text("正在复核并清空已确认的备份...".into());
             let w_done = win.as_weak();
             std::thread::spawn(move || {
-                let res = ops::purge_vault(Some(&target_dir));
+                let res = ops::confirm_purge(&plan);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = w_done.upgrade() {
                         match res {
@@ -451,7 +539,7 @@ fn main() -> anyhow::Result<()> {
                             Err(e) => win.set_log_text(format!("✖ 清空保险箱失败：\n{e:#}").into()),
                         }
                         win.set_busy(false);
-                        refresh(&win, &current_dir, false);
+                        let _ = refresh(&win, &current_dir, Refresh::Status);
                     }
                 });
             });
@@ -460,4 +548,50 @@ fn main() -> anyhow::Result<()> {
 
     win.run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{self, Platform, PlatformError, WindowAdapter};
+
+    struct Headless;
+
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn offline_scope_survives_presets_and_refresh_until_new_selection() {
+        platform::set_platform(Box::new(Headless)).unwrap();
+        let win = AppWindow::new().unwrap();
+        let mut saved = SlimmerConfig::all_keep();
+        saved.files_only = true;
+        load_target_options(&win, false, Some(&saved), Refresh::Select);
+        assert_eq!(read_config_from_ui(&win), saved);
+
+        for cfg in [
+            SlimmerConfig::recommended_remove(),
+            SlimmerConfig::conservative_hide(),
+            SlimmerConfig::all_keep(),
+        ] {
+            write_config_to_ui(&win, &cfg);
+            load_target_options(&win, false, None, Refresh::Status);
+            let read = read_config_from_ui(&win);
+            assert!(read.files_only);
+            assert!(!read.lan_continuity_fix);
+            assert_eq!(read.ui, cfg.ui);
+            assert_eq!(read.services, cfg.services);
+        }
+
+        load_target_options(&win, false, None, Refresh::Select);
+        assert_eq!(read_config_from_ui(&win), SlimmerConfig::default());
+        assert_eq!(win.get_svc_osd(), 2);
+        load_target_options(&win, true, Some(&SlimmerConfig::default()), Refresh::Select);
+        assert!(read_config_from_ui(&win).files_only);
+        assert!(!read_config_from_ui(&win).lan_continuity_fix);
+    }
 }

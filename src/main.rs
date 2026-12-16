@@ -17,9 +17,9 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PresetArg {
-    /// 推荐：全部 12 处界面设为「移除」(A1美化+A2源码+A3控制中心/IL)，冗余服务 B2 永久移除
+    /// 推荐：推荐界面项设为「移除」(A1美化+A2源码+A3控制中心/IL)，冗余服务 B2 永久移除
     Recommended,
-    /// 保守：全部 12 处界面设为「隐藏」(A1+A3-BAML)，冗余服务 B1 逻辑禁用
+    /// 保守：隐藏推荐界面项，其余后台组以 B1 为主，OSD 默认 B2 移除
     Hide,
     /// 全部保留
     Keep,
@@ -77,12 +77,16 @@ enum Commands {
         /// 从 JSON 配置文件加载（优先于 --preset）
         #[arg(long)]
         config: Option<PathBuf>,
-        /// 仅处理文件补丁，跳过 sc/schtasks/注册表（用于离线目录测试）
+        /// 仅处理离线副本的文件，必须用 --dir 指定副本版本目录
         #[arg(long)]
         files_only: bool,
         /// 不自动关闭运行中进程
         #[arg(long)]
         no_kill: bool,
+
+        /// 仅当 --dir 指向已登记的产品根且启用磁盘 B2 时，额外隔离核验过的旧版本
+        #[arg(long, requires = "dir", conflicts_with = "files_only")]
+        cleanup_old_versions: bool,
 
         // 13 处界面的逐项覆盖开关
         #[arg(long, value_enum)]
@@ -116,7 +120,7 @@ enum Commands {
         /// 统一覆盖除 OSD 外的全部冗余服务组模式
         #[arg(long, value_enum)]
         services: Option<ServiceModeArg>,
-        /// 单独设置桌面 OSD 提示模式
+        /// 单独设置 OSD。推荐和保守预设均默认 b2，同时移除工具页 OSD 设置及其逻辑
         #[arg(long, value_enum)]
         osd: Option<ServiceModeArg>,
         /// 单独覆盖双层局域网互联修复开关（true / false）
@@ -145,8 +149,10 @@ enum Commands {
         #[arg(long)]
         no_kill: bool,
     },
-    /// 彻底清空隔离保险箱中备份的冗余文件以释放磁盘空间（不可逆）
+    /// 预览可清理的保险箱备份。永久清理需 --confirm 和交互确认
     PurgeVault {
+        #[arg(long)]
+        confirm: bool,
         #[arg(long)]
         dir: Option<PathBuf>,
     },
@@ -191,11 +197,15 @@ fn main() -> Result<()> {
 
     let needs_admin = matches!(
         cli.command,
-        Commands::Apply { files_only: false, .. }
-            | Commands::Revert { files_only: false, .. }
-            | Commands::Continuity { .. }
+        Commands::Apply {
+            files_only: false,
+            ..
+        } | Commands::Revert {
+            files_only: false,
+            ..
+        } | Commands::Continuity { .. }
             | Commands::RepairMicont { .. }
-            | Commands::PurgeVault { .. }
+            | Commands::PurgeVault { confirm: true, .. }
     );
     if needs_admin && elevate::try_relaunch_elevated()? {
         return Ok(());
@@ -204,27 +214,70 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Status { dir } => {
             let st = ops::detect_status(dir.as_deref())?;
-            println!("安装版本目录: {} ({})", st.version_dir.display(), st.version_name);
             println!(
-                "旧版本残留  : {}",
+                "模式        : {}",
+                if st.files_only {
+                    "离线文件"
+                } else {
+                    "已核验安装"
+                }
+            );
+            if let Some(warning) = &st.vault_warning {
+                println!("⚠ 恢复提示：{warning}");
+            }
+            println!(
+                "安装版本目录: {} ({})",
+                st.version_dir.display(),
+                st.version_name
+            );
+            println!(
+                "旧版本候选  : {}",
                 if st.older_versions.is_empty() {
-                    "无".into()
+                    "未列出（仅选择产品根时扫描）".into()
                 } else {
                     st.older_versions.join(", ")
                 }
             );
-            println!("A1 前端美化 : {}", if st.a1_active { "已启用" } else { "未启用" });
-            println!("A2 源码剔除 : {}", if st.a2_active { "已应用" } else { "原版" });
-            println!("A3 控制中心 : {}", if st.a3_active { "已应用" } else { "原版" });
+            println!(
+                "A1 前端美化 : {}",
+                if st.a1_active {
+                    "已启用"
+                } else {
+                    "未启用"
+                }
+            );
+            println!(
+                "A2 源码剔除 : {}",
+                if st.a2_active {
+                    "已应用"
+                } else {
+                    "未确认有修改"
+                }
+            );
+            println!(
+                "A3 控制中心 : {}",
+                if st.a3_active {
+                    "已应用"
+                } else {
+                    "未确认有修改"
+                }
+            );
             println!(
                 "B1/B2 服务  : {} (保险箱留档 {} 项)",
-                if st.b1_b2_active { "已精简" } else { "原版" },
+                if st.b1_b2_active {
+                    "已精简"
+                } else {
+                    "未确认有修改"
+                },
                 st.vaulted_items
             );
             println!("核心互联保护: 妙享桌面 / 小米互传 / 跨端剪贴板 [已锁定保护]");
-            println!("互联服务状态: micont_service — {}", st.micont_health.summary_text());
+            println!(
+                "互联服务状态: micont_service — {}",
+                st.micont_health.summary_text()
+            );
             println!("局域网互联  : {}", st.continuity_summary);
-            if st.micont_health.is_broken() {
+            if !st.files_only && st.micont_health.is_broken() {
                 println!("修复建议    : 运行 BetterMiPC_CLI repair-micont 一键修复并配置延迟启动");
             }
         }
@@ -234,6 +287,7 @@ fn main() -> Result<()> {
             config,
             files_only,
             no_kill,
+            cleanup_old_versions,
             top_app_store,
             top_migrate,
             nav_feedback,
@@ -321,7 +375,9 @@ fn main() -> Result<()> {
                 cfg.lan_continuity_fix = enabled;
             }
 
-            for line in ops::apply_all(dir.as_deref(), &cfg, no_kill)? {
+            for line in
+                ops::apply_all_with_cleanup(dir.as_deref(), &cfg, no_kill, cleanup_old_versions)?
+            {
                 println!("{line}");
             }
         }
@@ -351,8 +407,23 @@ fn main() -> Result<()> {
                 println!("{line}");
             }
         }
-        Commands::PurgeVault { dir } => {
-            for line in ops::purge_vault(dir.as_deref())? {
+        Commands::PurgeVault { dir, confirm } => {
+            let plan = ops::preview_purge(dir.as_deref())?;
+            println!("{}", plan.summary());
+            if !confirm || plan.is_empty() {
+                return Ok(());
+            }
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("永久清理需要在交互式终端确认")
+            }
+            println!("输入 PURGE 确认永久清理清单中的全部备份，其他输入取消。");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "PURGE" {
+                anyhow::bail!("已取消，本次未删除文件")
+            }
+            for line in ops::confirm_purge(&plan)? {
                 println!("{line}");
             }
         }
@@ -364,4 +435,41 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn osd_removal_defaults_and_explicit_keep() {
+        assert_eq!(SlimmerConfig::default().services.osd, ServiceMode::RemoveB2);
+        for preset in [PresetArg::Recommended, PresetArg::Hide] {
+            assert_eq!(preset_to_config(preset).services.osd, ServiceMode::RemoveB2);
+        }
+        assert_eq!(
+            preset_to_config(PresetArg::Keep).services.osd,
+            ServiceMode::Keep
+        );
+    }
+
+    #[test]
+    fn purge_and_cleanup_require_explicit_flags() {
+        let cli = Cli::try_parse_from(["bm", "purge-vault"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::PurgeVault { confirm: false, .. }
+        ));
+        assert!(Cli::try_parse_from(["bm", "apply", "--cleanup-old-versions"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "bm",
+                "apply",
+                "--dir",
+                "copy",
+                "--files-only",
+                "--cleanup-old-versions"
+            ])
+            .is_err()
+        );
+    }
 }

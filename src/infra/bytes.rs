@@ -38,7 +38,12 @@ pub fn locate_unique(haystack: &[u8], needle: &[u8], label: &str) -> Result<usiz
 }
 
 /// 精确唯一替换（允许变长，用于文本/JS 补丁）。
-pub fn replace_unique(data: &mut Vec<u8>, needle: &[u8], replacement: &[u8], label: &str) -> Result<()> {
+pub fn replace_unique(
+    data: &mut Vec<u8>,
+    needle: &[u8],
+    replacement: &[u8],
+    label: &str,
+) -> Result<()> {
     let pos = locate_unique(data, needle, label)?;
     data.splice(pos..pos + needle.len(), replacement.iter().copied());
     Ok(())

@@ -52,18 +52,26 @@ struct MetadataView<'a> {
 }
 
 fn rd16(b: &[u8], o: usize) -> Result<u16> {
-    let s = b.get(o..o + 2).ok_or_else(|| anyhow::anyhow!("metadata u16 越界"))?;
+    let s = b
+        .get(o..o + 2)
+        .ok_or_else(|| anyhow::anyhow!("metadata u16 越界"))?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn rd32(b: &[u8], o: usize) -> Result<u32> {
-    let s = b.get(o..o + 4).ok_or_else(|| anyhow::anyhow!("metadata u32 越界"))?;
+    let s = b
+        .get(o..o + 4)
+        .ok_or_else(|| anyhow::anyhow!("metadata u32 越界"))?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn rd64(b: &[u8], o: usize) -> Result<u64> {
-    let s = b.get(o..o + 8).ok_or_else(|| anyhow::anyhow!("metadata u64 越界"))?;
-    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    let s = b
+        .get(o..o + 8)
+        .ok_or_else(|| anyhow::anyhow!("metadata u64 越界"))?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 fn rd_idx(b: &[u8], o: usize, sz: usize) -> Result<usize> {
@@ -75,18 +83,28 @@ fn rd_idx(b: &[u8], o: usize, sz: usize) -> Result<usize> {
 }
 
 fn decode_compressed_uint(b: &[u8], pos: &mut usize) -> Result<usize> {
-    let b0 = *b.get(*pos).ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
+    let b0 = *b
+        .get(*pos)
+        .ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
     if (b0 & 0x80) == 0 {
         *pos += 1;
         Ok(b0)
     } else if (b0 & 0xC0) == 0x80 {
-        let b1 = *b.get(*pos + 1).ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
+        let b1 = *b
+            .get(*pos + 1)
+            .ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
         *pos += 2;
         Ok(((b0 & 0x3F) << 8) | b1)
     } else {
-        let b1 = *b.get(*pos + 1).ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
-        let b2 = *b.get(*pos + 2).ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
-        let b3 = *b.get(*pos + 3).ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
+        let b1 = *b
+            .get(*pos + 1)
+            .ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
+        let b2 = *b
+            .get(*pos + 2)
+            .ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
+        let b3 = *b
+            .get(*pos + 3)
+            .ok_or_else(|| anyhow::anyhow!("compressed uint 越界"))? as usize;
         *pos += 4;
         Ok(((b0 & 0x1F) << 24) | (b1 << 16) | (b2 << 8) | b3)
     }
@@ -160,7 +178,8 @@ impl<'a> MetadataView<'a> {
         let mut row_sizes = [0usize; 64];
         row_sizes[0x00] = 2 + str_idx_sz + guid_idx_sz * 3; // Module
         row_sizes[0x01] = coded_sz(&[0x00, 0x1A, 0x23, 0x01], 2) + str_idx_sz * 2; // TypeRef
-        row_sizes[0x02] = 4 + str_idx_sz * 2 + coded_sz(&[0x02, 0x01, 0x1B], 2) + tbl_sz(0x04) + tbl_sz(0x06); // TypeDef
+        row_sizes[0x02] =
+            4 + str_idx_sz * 2 + coded_sz(&[0x02, 0x01, 0x1B], 2) + tbl_sz(0x04) + tbl_sz(0x06); // TypeDef
         row_sizes[0x04] = 2 + str_idx_sz + blob_idx_sz; // Field
         row_sizes[0x06] = 4 + 2 + 2 + str_idx_sz + blob_idx_sz + tbl_sz(0x08); // MethodDef
         row_sizes[0x08] = 2 + 2 + str_idx_sz; // Param
@@ -222,7 +241,9 @@ impl<'a> MetadataView<'a> {
             pos += 1;
             let _ = decode_compressed_uint(sig, &mut pos)?;
         }
-        let ret = *sig.get(pos).ok_or_else(|| anyhow::anyhow!("方法签名缺少返回类型"))?;
+        let ret = *sig
+            .get(pos)
+            .ok_or_else(|| anyhow::anyhow!("方法签名缺少返回类型"))?;
         Ok(match ret {
             0x01 => ReturnKind::Void,
             0x02 => ReturnKind::Bool,
@@ -252,7 +273,11 @@ impl<'a> MetadataView<'a> {
         for i in 0..td_rows {
             let ro = td_off + i * td_rs;
             let name = self.get_str(rd_idx(self.data, ro + 4, self.str_idx_sz)?);
-            let ns = self.get_str(rd_idx(self.data, ro + 4 + self.str_idx_sz, self.str_idx_sz)?);
+            let ns = self.get_str(rd_idx(
+                self.data,
+                ro + 4 + self.str_idx_sz,
+                self.str_idx_sz,
+            )?);
             let full = if ns.is_empty() {
                 name.to_string()
             } else {
@@ -382,7 +407,7 @@ pub fn apply_method_stubs(data: &mut Vec<u8>, specs: &[MethodPatchSpec]) -> Resu
         rel_offsets.push((m.rva_file_offset, rel));
 
         let il: Vec<u8> = match behavior {
-            StubBehavior::ReturnVoid => vec![0x2A], // ret
+            StubBehavior::ReturnVoid => vec![0x2A],        // ret
             StubBehavior::ReturnFalse => vec![0x16, 0x2A], // ldc.i4.0; ret
             StubBehavior::ReturnCompletedTask => {
                 let tok = completed_task_tok.unwrap();

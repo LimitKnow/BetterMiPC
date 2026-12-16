@@ -2,12 +2,35 @@
 
 All notable changes to **BetterMiPC** will be documented in this file.
 
+## [1.0.4] - 2026-12-16
+
+### 使用方式变化
+
+- 「推荐移除」和「保守隐藏」默认对 OSD 使用 B2。「全部保留」和已有配置沿用原选择。B2 同时移除「工具 → OSD 设置」、页面组件和通知开关逻辑，停用管家内对应的专用请求处理。
+- 系统操作限定为已登记、通过版本和小米发布者签名校验的 `6.0.0.39`。默认只请求目标目录内相关窗口正常关闭。GUI 切换目录时重新核对模式，切换预设时保留离线限制，离线 CLI 需要显式指定 `--dir <版本副本> --files-only`。
+- 旧版目录清理改为单独选择。只有 CLI `apply` 显式指定产品根目录、`--cleanup-old-versions` 且 `disk_cleanup` 设为 B2 时才会移出已核验的旧版本。离线副本不迁移同级目录。
+- `purge-vault` 默认只预览路径、来源版本和清单。CLI 需使用 `--confirm` 并输入 `PURGE` 才会永久清理。GUI 和 CLI 在执行前复核计划，清理进度逐项记录。
+- 状态诊断先确认登录守护任务归属，再按当前进程 PID 和启动时间读取相关日志。更新[安全与隐私说明](SECURITY.md)，说明账号字段的本地处理和恢复限制。
+
+### 修复
+
+- 关闭目标应用窗口时跳过隐藏托盘窗口、附属窗口和无标题窗口，避免管家后台驻留时托盘图标被单独关闭。应用后需完整退出并重新启动管家以加载新文件。
+- 兼容重装管家后遗留的 v1.0.3 登录守护。启用时先核对完整任务定义，备份后再迁移。当前安装的同版任务丢失管理记录时可核对后重新登记。遇到不匹配的同名任务，应用和还原操作会在修改文件及后台服务前报告冲突。
+- A1、A2、A3 先生成全部目标内容，再提交文件。新备份记录版本、长度和 SHA-256。已有旧版备份时核对补丁重放结果，保留无法确认归属的文件。补齐主文件丢失、外部编辑、清单缺失和跨版本冲突处理。
+- 服务和任务记录区分操作结果未知、待删与待重启。重试时核实当前状态。保留 IFEO 既有值和未完成操作的恢复信息，插件重复文件处理先记录意图。
+- 协同服务配置及重启支持按步骤重试。依赖查询失败时保留原设置。登录守护和 B2 任务核对已有定义及归属，遇到外部变更保留冲突。
+
+### 验证与构建
+
+- 增加离线文件、状态写入失败、服务恢复和任务冲突回归用例。依赖本机安装和真实样本的测试显式标记为 `ignored`，通过 `--include-ignored` 单独启用。
+- 发布工作流固定外部动作的提交 SHA，锁定测试和构建依赖，分离只读构建、构建来源证明和标签发布权限。手动运行只构建。
+
 ## [1.0.3] - 2026-12-16
 
 ### Added
 - **双层局域网互联修复与锁屏登录自愈守护（协同服务排序 + `\BetterMiPC_ContinuityLogonGuard`）**：
   - 与原有 `micont_service` 1060/`DeleteFlag=1` 重建体检整合，在 CLI（`continuity apply|revert`、`apply --lan-continuity-fix`、`status`）与 GUI「2. 后台服务与互联」提供独立开关、快捷控制与实时状态诊断。
-  - 将 `micont_service` 及本机**未禁用**的关联协同服务（`dist_service`、`DistributedService`、`handoff_service`）配置为 `delayed-auto` 延迟启动并补齐依赖链；`v2` 状态记录与归属校验确保绝不复活 B1/B2 或外部工具已禁用的服务，切预设时先协调旧互联状态，遇到外部修改冲突时保留冲突记录而不强覆盖。
+  - 将 `micont_service` 及本机**未禁用**的关联协同服务（`dist_service`、`DistributedService`、`handoff_service`）配置为 `delayed-auto` 延迟启动并补齐依赖链；`v2` 状态记录与归属校验用于避免复活 B1/B2 或外部工具已禁用的服务，切预设时先协调旧互联状态，遇到外部修改冲突时保留冲突记录而不强覆盖。
   - 新增 Windows 登录触发自愈守护任务 `\BetterMiPC_ContinuityLogonGuard`（`LogonTrigger` 延迟 15 秒，`S-1-5-18` 内嵌 UTF-16LE `-EncodedCommand`，`Global\BetterMiPC_ContinuityLogonGuard` 互斥锁防重入）：严格按当前 `micont_service` PID 与进程 `StartTime`（容差防 PID 重用误判旧进程日志）只读排查 `micont_service` 卡死在 `account_id=0000` / 超时未登录态，并在停服前二次复核，自动按序重启恢复桌面互联。
 
 ### Fixed
@@ -52,4 +75,4 @@ All notable changes to **BetterMiPC** will be documented in this file.
 - **A1 自适应自然排版**：首页剩余卡片按可见数量自动重排（全移除时顶行收紧为全宽电池状态横幅、底行舒展为「小米互传 + 妙享桌面」对称双大卡），原生适配深色/浅色主题。
 - **A2 + A3 源码与托管壳裁剪**：精准剔除前端轮询定时器与后端扫描订阅，并注入 `WebViewService::TryStartCheckUpdateAfterMiServicePrivacyAcceptedAsync` IL 桩阻断静默自动更新。
 - **B1 逻辑禁用 & B2 物理永久移除**：支持 10 组后台服务、内核驱动（`netfilter2.sys` 等）、计划任务（`\XiaomiPCHostTask`）、动态插件与大体积残留清理。
-- **硬编码核心互联白名单与全量还原**：锁定保护妙享桌面 / 小米互传 / 跨端剪贴板及其全部静态导入 DLL；自动生成 `.orig.bak`、`.reg`、`.xml` 与 `_bettermipc_vault` 隔离保险箱，支持任意模式切换与一键完整还原。
+- **硬编码核心互联白名单与全量还原**：锁定保护妙享桌面 / 小米互传 / 跨端剪贴板及其全部静态导入 DLL；自动生成 `.orig.bak`、`.reg`、`.xml` 与 `_bettermipc_vault` 隔离保险箱，支持模式切换与按记录还原。

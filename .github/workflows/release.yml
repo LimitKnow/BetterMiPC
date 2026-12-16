@@ -7,36 +7,42 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Check package version and release tag
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = @($metadata.packages | Where-Object name -eq 'bettermipc')
+          if ($package.Count -ne 1) { throw "Expected one bettermipc package" }
+          $tag = "v$($package[0].version)"
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -cne "refs/tags/$tag") {
+            throw "Release tag must match Cargo.toml ($tag)"
+          }
+          "PACKAGE_TAG=$tag" >> $env:GITHUB_ENV
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run Tests
-        run: cargo test
+        run: cargo test --locked --all-targets
 
       - name: Build Release Binaries (Sanitized Paths)
         shell: pwsh
@@ -88,12 +94,14 @@ jobs:
           $failed = $false
           foreach ($bin in @("target\release\BetterMiPC_CLI.exe", "target\release\BetterMiPC_GUI.exe")) {
             $bytes = [System.IO.File]::ReadAllBytes($bin)
-            $ascii = [System.Text.Encoding]::Latin1.GetString($bytes)
+            $utf8 = [System.Text.Encoding]::UTF8.GetString($bytes)
             $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+            $utf16Odd = [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
             foreach ($tok in $forbidden) {
-              if ($ascii.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                  $utf16.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                Write-Error "HOST PATH LEAK DETECTED in ${bin}: matched token '$tok'"
+              if ($utf8.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                  $utf16.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                  $utf16Odd.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                Write-Error "HOST PATH LEAK DETECTED in $bin"
                 $failed = $true
               }
             }
@@ -104,7 +112,7 @@ jobs:
       - name: Package Release Assets
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v1.0.3" }
+          $tag = $env:PACKAGE_TAG
           New-Item -ItemType Directory -Path release_out -Force | Out-Null
           New-Item -ItemType Directory -Path pkg_stage -Force | Out-Null
 
@@ -117,7 +125,7 @@ jobs:
 
           Copy-Item target\release\BetterMiPC_GUI.exe pkg_stage\BetterMiPC_GUI.exe
           Copy-Item target\release\BetterMiPC_CLI.exe pkg_stage\BetterMiPC_CLI.exe
-          Copy-Item README.md, LICENSE, DISCLAIMER.md, SECURITY.md, CHANGELOG.md pkg_stage\
+          Copy-Item README.md, LICENSE, DISCLAIMER.md, SECURITY.md, CHANGELOG.md, CONTRIBUTING.md pkg_stage\
           Copy-Item -Recurse docs pkg_stage\docs
 
           Compress-Archive -Path pkg_stage\* -DestinationPath "release_out\$zipName" -Force
@@ -128,9 +136,53 @@ jobs:
           }
           $hashes | Set-Content -Path release_out\SHA256SUMS.txt -Encoding UTF8
 
+      - name: Upload release assets
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bettermipc-win64-${{ github.run_attempt }}
+          path: release_out/*
+          if-no-files-found: error
+
+  attest:
+    needs: build-windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download verified build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build-windows.outputs.artifact-id }}
+          merge-multiple: true
+          path: release_out
+          digest-mismatch: error
+      - name: Attest binaries, archive and SHA-256 manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release_out/*
+          create-storage-record: false
+
+  publish:
+    needs: [build-windows, attest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the same artifact used for attestation
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build-windows.outputs.artifact-id }}
+          merge-multiple: true
+          path: release_out
+          digest-mismatch: error
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: release_out/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

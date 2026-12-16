@@ -1,13 +1,14 @@
 //! A2: 前端 `dist/static/js/main.js` 源码级定向剔除补丁。
 //!
-//! 仅对配置为 `UiAction::Remove` 的 Web 界面项生效：
+//! 对配置为 `UiAction::Remove` 的 Web 界面项和 B2 移除的 OSD 设置生效。
 //! 彻底从 React 路由/导航数组/首页渲染树和自动扫描 useEffect 中移除，
 //! 避免隐藏后仍在后台触发垃圾扫描、开机加速扫描、驱动服务器请求和应用商店查询。
 //! 所有操作均从不可变 `.orig.bak` 干净基线执行，任意切换 保留↔隐藏↔移除 均可幂等重打。
 
 use crate::config::{UiAction, UiConfig};
-use crate::infra::{backup, bytes};
+use crate::infra::{bytes, file_plan};
 use anyhow::{Result, bail};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const MAIN_JS_REL: &str = "dist/static/js/main.js";
@@ -30,9 +31,11 @@ const SIG_HOME_BOTTOM_Z: &[u8] = br#"z=Object(a.useMemo)((()=>[{key:"speedup",co
 
 // 5. 首页电池卡片内「性能模式」四按钮区与两个性能模式轮询 useEffect
 const SIG_BATTERY_EFFECTS: &[u8] = br#"Object(a.useEffect)((()=>{Mh((e=>{v(e.result)}),(e=>{console.log("error",e)}))}),[]),Object(a.useEffect)((()=>{t&&Eh().then((({enable:e})=>{b(e)})).catch((e=>{console.error("error",e)}))}),[t]);"#;
-const REPL_BATTERY_EFFECTS_NOOP: &[u8] = br#"Object(a.useEffect)((()=>{}),[]),Object(a.useEffect)((()=>{}),[t]);"#;
+const REPL_BATTERY_EFFECTS_NOOP: &[u8] =
+    br#"Object(a.useEffect)((()=>{}),[]),Object(a.useEffect)((()=>{}),[t]);"#;
 const SIG_BATTERY_MODE_LIST_START: &[u8] = br#",Object(c.jsx)("div",{className:Me()(UD.a["mode-list"],{[UD.a["mode-list--three"]]:3===y.length,[UD.a["mode-list--four"]]:4===y.length}),children:h?"#;
-const SIG_BATTERY_MODE_LIST_TAIL: &[u8] = br#"Object(c.jsx)("div",{className:UD.a["mode-loading-item"]})]})})]}),u]})"#;
+const SIG_BATTERY_MODE_LIST_TAIL: &[u8] =
+    br#"Object(c.jsx)("div",{className:UD.a["mode-loading-item"]})]})})]}),u]})"#;
 const REPL_BATTERY_MODE_LIST_TAIL_KEEP: &[u8] = br#"]}),u]})"#;
 
 // 6. 「工具」页左侧分组导航 tV 中的「屏幕与显示」「电脑清理」「开机加速」
@@ -41,7 +44,62 @@ const REPL_TOOL_DISPLAY_REMOVED: &[u8] = br#",tab:ob.Touchpad}}]}"#;
 const SIG_TOOL_CLEANUP_ITEM: &[u8] = br#"{value:"cleanup",label:"\u7535\u8111\u6e05\u7406",kind:"component",icon:"cleanup",render:()=>Object(c.jsx)(yL,{})}"#;
 const SIG_TOOL_SPEEDUP_ITEM: &[u8] = br#"{value:"speedup",label:"\u5f00\u673a\u52a0\u901f",kind:"component",icon:"speedup",render:()=>Object(c.jsx)(eV,{})}"#;
 
+const OSD_MENU: &[u8] = br#"{value:"osd",label:"OSD\u8bbe\u7f6e",kind:"component",icon:"osd",render:()=>Object(c.jsx)(sX,{})},"#;
+const OSD_PAGE: &[u8] = b"var aX=n(67),iX=n.n(aX);const oX=[zv.P58],sX=()=>{";
+const OSD_ART: &[u8] = b"const Ob={headerIcon:mg,illustration:";
+
+/// 6.0.0.39 的独立设置页。只动专属代码，不删快捷键指南用的 osdPageRef、
+/// MiDeviceService 状态订阅或共享的 webpack 模块。旧 tab 会由工具页自行回退。
+pub(crate) fn remove_osd_settings(data: &mut Vec<u8>) -> Result<()> {
+    // 先验证全部编辑位置，再从末尾向前拼接。组件含内联 SVG，必须核实整段内容。
+    let mut edits: Vec<(usize, usize, &[u8])> = Vec::new();
+    for (marker, len, expected) in [
+        (
+            OSD_PAGE,
+            8441,
+            "4bd6671d8feb11f1de25b567c088fec8121d1e453380bbccf83ae66c1fe8c09c",
+        ),
+        (
+            OSD_ART,
+            868,
+            "f33dd9d35fa54655da48e9063c7e4d4091d1b2510734e447c5b15e610346753d",
+        ),
+    ] {
+        let pos = bytes::locate_unique(data, marker, "OSD 设置组件")?;
+        let end = pos + len;
+        if !data
+            .get(pos..end)
+            .is_some_and(|part| format!("{:x}", Sha256::digest(part)) == expected)
+        {
+            bail!("OSD 设置组件与支持的 6.0.0.39 不符，已停止移除");
+        }
+        edits.push((pos, end, b""));
+    }
+    for (from, to) in [
+        (OSD_MENU, b"".as_slice()),
+        (br#"e.Osd="osd","#, b""),
+        (
+            b"ob.Speedup,ob.Osd].includes(t)",
+            b"ob.Speedup].includes(t)",
+        ),
+        (br#"var mg=n.p+"static/media/osd_icon.png",vg="#, b"var vg="),
+    ] {
+        let pos = bytes::locate_unique(data, from, "OSD 设置入口和路由")?;
+        edits.push((pos, pos + from.len(), to));
+    }
+    edits.sort_unstable_by_key(|e| e.0);
+    if edits.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        bail!("OSD 设置组件位置重叠，已停止移除");
+    }
+    for (start, end, to) in edits.into_iter().rev() {
+        data.splice(start..end, to.iter().copied());
+    }
+    Ok(())
+}
+
 const A2_REMOVAL_SIGNATURES: &[&[u8]] = &[
+    OSD_MENU,
+    OSD_PAGE,
     SIG_NAV_FEEDBACK,
     SIG_TOP_APP_STORE_ITEM,
     SIG_TOP_MIGRATE_ITEM,
@@ -55,25 +113,14 @@ const A2_REMOVAL_SIGNATURES: &[&[u8]] = &[
     SIG_TOOL_SPEEDUP_ITEM,
 ];
 
-fn has_a2_modifications(current: &[u8], baseline: &[u8]) -> bool {
+pub(crate) fn lost_signature(current: &[u8], baseline: &[u8]) -> bool {
     A2_REMOVAL_SIGNATURES.iter().any(|sig| {
         bytes::find_bytes(baseline, sig).is_some() && bytes::find_bytes(current, sig).is_none()
     })
 }
 
 pub fn is_patched(version_dir: &Path) -> bool {
-    let path = version_dir.join(MAIN_JS_REL);
-    let bak = backup::backup_path(&path);
-    if !path.is_file() || !bak.is_file() {
-        return false;
-    }
-    let Ok(current) = std::fs::read(&path) else {
-        return false;
-    };
-    let Ok(baseline) = std::fs::read(&bak) else {
-        return false;
-    };
-    has_a2_modifications(&current, &baseline)
+    file_plan::is_active(version_dir, file_plan::Layer::A2)
 }
 
 /// 纯内存补丁函数（便于离线单元测试与真实文件校验）。
@@ -166,7 +213,9 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
             logs.push("✓ [A2] main.js: 已彻底移除首页「垃圾清理」组件及自动扫描订阅".into());
         }
         if ui.home_battery == UiAction::Remove {
-            logs.push("✓ [A2] main.js: 已彻底移除首页「电池状态与充电进度」整张卡片（含电量订阅）".into());
+            logs.push(
+                "✓ [A2] main.js: 已彻底移除首页「电池状态与充电进度」整张卡片（含电量订阅）".into(),
+            );
         }
     }
 
@@ -184,7 +233,12 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
         items.push(r#"{key:"shareDesktop",component:Object(c.jsx)(CB,{})}"#);
 
         let repl = format!("z=Object(a.useMemo)((()=>[{}]),[])", items.join(","));
-        bytes::replace_unique(data, SIG_HOME_BOTTOM_Z, repl.as_bytes(), "首页底行卡片数组 z")?;
+        bytes::replace_unique(
+            data,
+            SIG_HOME_BOTTOM_Z,
+            repl.as_bytes(),
+            "首页底行卡片数组 z",
+        )?;
         if ui.home_boot_boost == UiAction::Remove {
             logs.push("✓ [A2] main.js: 已彻底移除首页「开机加速」组件及自动扫描".into());
         }
@@ -202,10 +256,12 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
             "首页性能模式轮询 useEffect",
         )?;
 
-        let start = bytes::locate_unique(data, SIG_BATTERY_MODE_LIST_START, "首页性能模式列表起点")?;
+        let start =
+            bytes::locate_unique(data, SIG_BATTERY_MODE_LIST_START, "首页性能模式列表起点")?;
         let search_end_limit = (start + 2500).min(data.len());
-        let rel_tail = bytes::find_bytes(&data[start..search_end_limit], SIG_BATTERY_MODE_LIST_TAIL)
-            .ok_or_else(|| anyhow::anyhow!("未找到首页性能模式列表结束锚点"))?;
+        let rel_tail =
+            bytes::find_bytes(&data[start..search_end_limit], SIG_BATTERY_MODE_LIST_TAIL)
+                .ok_or_else(|| anyhow::anyhow!("未找到首页性能模式列表结束锚点"))?;
         let end = start + rel_tail + SIG_BATTERY_MODE_LIST_TAIL.len();
         if end - start > 2200 || end - start < 900 {
             bail!("首页性能模式列表区间长度异常 ({})，已中止", end - start);
@@ -274,36 +330,28 @@ pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<Stri
 }
 
 pub fn apply(version_dir: &Path, ui: &UiConfig) -> Result<Vec<String>> {
-    let path = version_dir.join(MAIN_JS_REL);
-    if !path.is_file() {
-        bail!("未找到前端脚本: {}", path.display());
-    }
-
-    if !ui.any_web_remove() {
-        return revert(version_dir);
-    }
-
-    let mut data = backup::read_clean_baseline(&path)?;
-    let logs = patch_main_js_bytes(&mut data, ui)?;
-    backup::write_file_atomic(&path, &data)?;
-    Ok(logs)
+    file_plan::single(version_dir, file_plan::Layer::A2, ui, None)
 }
 
 pub fn revert(version_dir: &Path) -> Result<Vec<String>> {
-    let path = version_dir.join(MAIN_JS_REL);
-    if !is_patched(version_dir) {
-        return Ok(Vec::new());
-    }
-    if backup::restore_backup_if_exists(&path)? {
-        Ok(vec![format!("✓ [A2] 已从 .orig.bak 还原: {}", path.display())])
-    } else {
-        Ok(Vec::new())
-    }
+    apply(version_dir, &UiConfig::all_keep())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infra::backup;
+
+    #[test]
+    fn rejects_changed_or_truncated_osd_before_editing() {
+        let mut data = [OSD_MENU, OSD_PAGE, &[0; 8441]].concat();
+        let before = data.clone();
+        assert!(remove_osd_settings(&mut data).is_err());
+        assert_eq!(data, before);
+        let mut short = OSD_PAGE.to_vec();
+        assert!(remove_osd_settings(&mut short).is_err());
+        assert_eq!(short, OSD_PAGE);
+    }
 
     #[test]
     fn non_a2_modified_main_js_with_backup_is_not_clobbered_by_hide_or_revert() {

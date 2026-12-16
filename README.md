@@ -1,13 +1,15 @@
 # BetterMiPC
 
-面向 **小米电脑管家 `6.0.0.39`**（Windows x64）的独立开源界面精简美化与后台服务清理工具，使用纯 Rust 编写，提供原生图形界面（Slint）与命令行（CLI）双端入口。
+面向 **小米电脑管家 `6.0.0.39`**（Windows x64）的独立开源界面精简美化与后台服务清理工具，主体使用 Rust 编写，提供原生图形界面（Slint）与命令行（CLI）双端入口。
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)
 ![Target](https://img.shields.io/badge/Target-XiaomiPCManager%206.0.0.39-FF6900?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-2EA043?style=flat-square)
 
-> **适用边界**：本项目面向已安装官方 **小米电脑管家 `6.0.0.39`** 的 Windows 用户，用于按需精简冗余界面卡片、收紧控制中心浮窗高度，以及禁用或卸载不需要的后台服务/插件/驱动，同时通过硬编码白名单全程保护 **妙享桌面 / 小米互传 / 跨端剪贴板** 正常可用。使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
+> **本文适用于 BetterMiPC v1.0.4。** 下方截图来自 v1.0.3，按钮文案、IL 桩数量（v1.0.4 含 OSD 为 12 个）、离线模式和清空确认界面以当前版本为准。下载后请先用同批次的 `SHA256SUMS.txt` 核对文件，也可[从源码构建](#从源码构建与验证)。
+>
+> 推荐预设会删除部分 Windows 服务和计划任务，并默认启用登录守护。工具会跳过受保护的核心服务和文件，但不能保证妙享桌面、小米互传或跨端剪贴板在所有环境下都正常。执行前请备份重要数据，阅读[操作与恢复](#操作与恢复)和[风险说明](DISCLAIMER.md)。
 
 ---
 
@@ -30,51 +32,48 @@
 ## 核心特性
 
 - **13 处界面元素独立三态控制（`保留` / `隐藏` / `移除`）**
-  - **隐藏模式**：前端采用 A1 外挂 CSS/JS 隐藏并自适应重排；控制中心采用 A3 BAML 原生 `Visibility="Collapsed"` + 窗口高度 `568px → 468px` 收紧，零黑底空洞。
+  - **隐藏模式**：前端采用 A1 外挂 CSS/JS 隐藏并自适应重排；控制中心采用 A3 BAML 原生 `Visibility="Collapsed"` + 窗口高度 `568px → 468px` 收紧，减少空白区域。
   - **移除模式**：前端额外采用 A2 从 `dist/static/js/main.js` 源码级剔除路由、组件与后台轮询定时器；控制中心与后端扫描额外采用 A3 纯 Rust ECMA-335 IL 重定位补丁停用初始化。
 - **自适应自然排版（支持深色 / 浅色双主题）**
   - 首页去除 4 张冗余卡片与性能模式四按钮后，顶行自动收紧为全宽电池状态横幅，底行自动舒展为「小米互传 + 妙享桌面」对称双大卡；台式机用户还可将顶部「电池状态卡片」设为隐藏/移除，令双卡自然铺满整个主页，任意部分勾选组合亦自动重算列数与分组间距。
-- **10 组后台服务、驱动与残留双模式治理（`B1 逻辑禁用` / `B2 物理永久移除`）**
-  - **B1 逻辑禁用**：停止并禁用服务/计划任务、IFEO 静默拦截冗余进程、将动态插件改名 `.disabled`，不删文件。
-  - **B2 物理永久移除**：先完成全组查询与 `.reg`（服务）/ 标准 UTF-16LE `.xml`（计划任务）备份验证后再执行 `sc delete` / `schtasks /Delete`，确认服务与任务实际删除后再将同组冗余组件与大体积安装包移入隔离保险箱（为保证 100% 可回滚，暂跳过不可逆 `pnputil` 驱动存储卸载），并通过 A3 IL 补丁阻断自动更新防覆盖。
-- **核心互联硬编码保护白名单 + 一键无损还原**
-  - 严格锁定 **妙享桌面 / 小米互传 / 跨端剪贴板** 及其全部核心服务与 `MiSmartShareDLL.dll` 静态导入 DLL，拒绝任何破坏性误删。
-  - 所有改写均基于首次不可变 `.orig.bak` 基线（A2 附带归属校验）与同级 `_bettermipc_vault` 隔离保险箱（记录 `source_version` 跨版本隔离、暂存全字节校验与同名内容冲突不覆盖、GUI 清空保险箱二次确认锁目标），支持随时在 `保留 ↔ 隐藏 ↔ 移除` 及 `B1 ↔ B2` 间反复切换（含未重启连续切换 B2/B1 时的注册表 `RegistryOnly` 态精确清理），并可一键还原出厂状态。
-  - **零联网、零遥测、完全离线本地运行**：独立按目标设计并演进，不依赖其他外部补丁项目。
-- **核心互联服务 `micont_service` 体检修复 + 双层局域网互联自愈（v1.0.2 ~ v1.0.3）**
-  - **缺失/待删一键重建（`repair-micont`）**：自动检测官方安装 60 秒超时自删导致的 `micont_service` 缺失（`1060`）、`DeleteFlag=1` 待删锁定及禁用/停止状态，可基于受保护的当前版本 `MiSmartShare\micont_service.exe` 重建或优化服务并配置 5 秒异常自动重启策略。
-  - **双层局域网互联自愈（`continuity apply|revert`）**：① 服务启动排序层：将 `micont_service` 及本机**未禁用**的关联协同服务（`dist_service`、`DistributedService`、`handoff_service`）设为 `delayed-auto` 并补齐依赖链，同时**严格禁止**将已被禁用的 `MiService` 纳入强依赖，并通过 `v2` 修改归属校验确保绝不复活 B1/B2 或外部工具已禁用的服务；② 登录自愈守护层：注册登录触发计划任务 `\BetterMiPC_ContinuityLogonGuard`（15 秒延迟、`S-1-5-18` 内嵌 UTF-16LE 脚本、`Global\` 互斥锁），仅按当前进程 PID 与 `StartTime` 只读排查锁屏停留导致的 `account_id=0000` / 超时卡死并复核重启。
+- **10 组后台服务、驱动与残留文件**
+  - **B1 逻辑禁用**会按分组停用服务或任务、设置 IFEO `Debugger` 值，或给动态插件加上 `.disabled` 后缀。IFEO 按可执行文件名生效，可能影响其他目录的同名程序。
+  - **B2 物理移除**会在预检并备份服务和任务后执行删除。确认相关服务和任务已删除后，再将同组文件移入保险箱。保留驱动程序存储中的驱动包。
+- **文件补丁和恢复**在改写前核对内容、生成备份并记录摘要。系统修改另有状态记录，支持按记录重试。清空保险箱会使对应文件失去本地恢复来源。
+- **核心互联服务 `micont_service` 体检与修复**
+  - `repair-micont` 可单独检查和修复缺失、禁用或停止的服务。该命令可能重建服务或更改其启动、依赖和故障恢复设置。请单独保留原配置，`revert` 不负责撤销这次独立修复。
+  - `continuity apply` 调整服务启动顺序与依赖，并创建以 SYSTEM 身份运行的登录守护任务 `\BetterMiPC_ContinuityLogonGuard`。该任务可检查本地互联日志并重启相关服务，详见[隐私说明](SECURITY.md)。可用 `continuity revert` 单独撤销。
 
 ---
 
 ## 进程、内存与磁盘瘦身实测
 
-> 以下数据均采集自 **Windows x64 + 小米电脑管家 `6.0.0.39`** 真机运行态（PowerShell `Get-Process` 实测 `WorkingSet` / `PrivateMemorySize`，以及隔离保险箱目录实际体积统计），仅列出可核验的真实测量值。
+> 下表保留早期版本在 Windows x64、管家 `6.0.0.39` 上的进程内存快照和保险箱大小。合计按进程占用相加，共享页可能重复计入。各行描述预期效果，不代表 1.0.4 的实测收益。移入同盘保险箱通常不会立即释放磁盘空间。
 
 ### 瘦身总览
 
-| 维度 | 推荐预设（保留 OSD，其余 B2 移除） | 全量 B2 移除（含 OSD） | 说明 |
+| 维度 | 手动保留 OSD，其余 B2 移除 | 推荐预设，含 OSD 的 B2 移除 | 说明 |
 |---|---|---|---|
 | **减少常驻后台进程** | **-6 个** | **-7 个** | 另消除 6 类按需拉起组件与 `netfilter2.sys` 内核驱动 |
-| **直接释放常驻内存（Working Set）** | **~96.0 MB** | **~127.0 MB** | 对应私有工作集（Private）释放 **~51.5 MB ～ ~59.6 MB** |
+| **进程工作集合计（Working Set）** | **~96.0 MB** | **~127.0 MB** | 对应私有内存（Private）约 **~51.5 MB ～ ~59.6 MB** |
 | **消除运行时峰值开销** | 停用首页 4 卡扫描 + 定时轮询 + 自动更新 | 同左 | 打开主界面不再触发垃圾清理 / 开机加速 / 驱动扫描抖动 |
-| **可释放磁盘体积** | **~385 MB**（保留音频/接力时实测 **`346.45 MB`**） | **~388 MB**（含旧版本目录可达 **400 MB+**） | 默认先移入隔离保险箱，执行 `purge-vault` 后释放物理空间 |
+| **可释放磁盘体积** | **~385 MB**（保留音频/接力时实测 **`346.45 MB`**） | **~388 MB**（含旧版本目录可达 **400 MB+**） | 默认先移入隔离保险箱，确认永久清理后才释放对应空间 |
 
 ### 1. 可剔除的冗余后台进程、驱动与内存占用实测
 
 | 对应清理分组 | 进程 / 驱动名 | 实测 Working Set | 实测 Private | 清理后效果 |
 |---|---|---:|---:|---|
-| 音频流转 / 妙播（3 进程） | `MAFSvr.exe` / `MiPCAudio.exe` / `MiPlayCastService.exe` | 23.28 + 18.22 + 8.64 = **50.14 MB** | **26.97 MB** | B1 禁用或 B2 永久卸载服务，不再随系统常驻 |
+| 音频流转 / 妙播（3 进程） | `MAFSvr.exe` / `MiPCAudio.exe` / `MiPlayCastService.exe` | 23.28 + 18.22 + 8.64 = **50.14 MB** | **26.97 MB** | B1 禁用或 B2 删除相关服务，减少随系统启动的进程 |
 | 应用接力与分布式文件（2 常驻 + 按需） | `handoff_svc.exe` / `DistributedService.exe`（另含按需 `SambaServer.exe` / `distfile.exe`） | 18.48 + 14.14 = **32.62 MB** | **21.48 MB** | 卸载 `handoff_service` / `dist_service` 并移除 SMB 服务端 |
-| 桌面按键 OSD（1 进程，推荐预设保留） | `OSDUtility.exe`（及启动器 `OSDLauncher.exe`） | **30.96 MB** | **8.11 MB** | 若无需桌面快捷键提示，可选 B1/B2 移除 |
-| 辅助插件宿主与扫描引擎（1 进程） | `XiaomiPcHost.exe`（挂载 `PluginJunkCleaner` / `CleanerEngine` / `PluginSystemBoost` / `PluginNetProtect`） | **13.27 MB**（空壳态） | **3.07 MB**（空壳态） | 删除 `\XiaomiPCHostTask` 并 IFEO 拦截，重启后彻底消失且不再产生扫描峰值 |
+| 桌面按键 OSD（1 进程） | `OSDUtility.exe`（及启动器 `OSDLauncher.exe`） | **30.96 MB** | **8.11 MB** | 默认 B2 移除，同时移除工具页的 OSD 设置 |
+| 辅助插件宿主与扫描引擎（1 进程） | `XiaomiPcHost.exe`（挂载 `PluginJunkCleaner` / `CleanerEngine` / `PluginSystemBoost` / `PluginNetProtect`） | **13.27 MB**（空壳态） | **3.07 MB**（空壳态） | 删除 `\XiaomiPCHostTask` 并 IFEO 拦截，减少后台扫描 |
 | 网络防护内核驱动 | `netfilter2.sys`（`netfilter2` 服务） | 内核态非分页池 | — | B2 卸载并重启后退出内核网络过滤栈 |
-| 按需触发与驻留组件 | `XaAppStore.exe`、`PcyybAssistant.exe`、`AndrowsInstaller.exe`、`MiDistributedCameraBroker*.exe`、`mistreamservice.exe`、`FixServiceTool.exe` | 按需拉起 | — | B2 物理移出隔离区，杜绝后台静默拉起、修复复活与更新回滚 |
-| **常驻冗余合计（7 进程）** | — | **126.99 MB** | **59.63 MB** | 推荐预设（保留 OSD）直接释放 **96.03 MB WS / 51.52 MB Priv** |
+| 按需触发与驻留组件 | `XaAppStore.exe`、`PcyybAssistant.exe`、`AndrowsInstaller.exe`、`MiDistributedCameraBroker*.exe`、`mistreamservice.exe`、`FixServiceTool.exe` | 按需拉起 | — | B2 将分组文件移入保险箱，减少按需启动 |
+| **常驻冗余合计（7 进程）** | — | **126.99 MB** | **59.63 MB** | 扣除 OSD 后合计 **96.03 MB WS / 51.52 MB Priv** |
 
 ### 2. 硬编码保留的核心互联进程基线（7 个）
 
-为了确保 **妙享桌面 / 小米互传 / 跨端剪贴板** 与主界面稳定工作，以下 7 个核心进程被纳入硬编码白名单，程序**绝不禁用或删除**：
+下表记录了保留核心互联功能时的进程占用。具体保护范围见源码 `src/config.rs` 中的服务名和相对路径。
 
 | 核心进程 | 职责 | 实测 Working Set | 实测 Private |
 |---|---|---:|---:|
@@ -87,9 +86,9 @@
 | `XiaomiService.exe` | 管家主系统服务 | 10.86 MB | 2.04 MB |
 | **核心 7 进程合计（主窗口打开态）** | — | **~588.5 MB** | **~342.1 MB** |
 
-> **内存与生效说明**：
-> 1. 主界面采用 WebView2 渲染，打开主窗口时会额外派生若干 `msedgewebview2.exe` 子进程；**关闭主窗口退居托盘后**，WebView2 页面渲染内存会自动释放，仅保留上述后台常驻进程。
-> 2. 界面精简（A1/A2/A3）在**重启小米电脑管家**后立即生效；B2 卸载的 Windows 服务、`netfilter2.sys` 内核驱动及已启动的 `XiaomiPcHost.exe` 等常驻进程在**重启系统后**完全退出。
+> **内存与生效说明**
+> 1. 主界面采用 WebView2 渲染，打开主窗口时会额外派生若干 `msedgewebview2.exe` 子进程。**关闭主窗口退居托盘后**，可再次查看任务管理器，核实 WebView2 进程的占用。
+> 2. 界面精简（A1/A2/A3）后，请**重启小米电脑管家**检查效果。B2 卸载的 Windows 服务、`netfilter2.sys` 内核驱动及已启动的 `XiaomiPcHost.exe` 等常驻进程可能需要**重启系统**后复查。
 > 3. 磁盘瘦身明细（实测 `6.0.0.39`）：`MiService2_Setup.exe`（`271.36 MB`）、`windowsdesktop-runtime-8.0.29-win-x64.exe`（`58.70 MB`）、`MiSmartShare\handoff`（`~16.2 MB`）、`SambaServer.exe`（`15.46 MB`）、`mistreamservice.exe`（`10.14 MB`）、`AndrowsInstaller.exe`（`6.89 MB`）、音频流转组件（`~6.4 MB`）、应用宝及插件/驱动集合（`~13 MB`）等。
 
 ---
@@ -98,14 +97,14 @@
 
 ```mermaid
 flowchart LR
-    U["GUI / CLI 配置"] --> B["不可变 .orig.bak 基线"]
+    U["GUI / CLI 配置"] --> B["核对 .orig.bak 基线及文件摘要"]
     B --> A1["A1: index.html 外挂 CSS/JS 自适应重排"]
     B --> A2["A2: main.js 唯一特征源码剔除"]
     B --> A3["A3: XiaomiPCManager.dll BAML 折叠 + 568→468 + .bmipc IL 桩"]
     U --> S["B1 逻辑禁用 / B2 物理移除"]
     S --> W{"核心互联白名单校验"}
     W -- "放行非核心项" --> V["隔离保险箱 source_version + .reg/.xml 备份"]
-    W -- "核心三件套与静态 DLL" --> P["锁定保护，拒绝触碰"]
+    W -- "核心三件套与静态 DLL" --> P["跳过 B1/B2 清理"]
     U --> C["repair-micont / 双层互联自愈"]
     C --> C1["一层: delayed-auto 依序启动（禁连 DISABLED MiService）"]
     C --> C2["二层: \\BetterMiPC_ContinuityLogonGuard 仅扫当前 PID"]
@@ -118,58 +117,64 @@ flowchart LR
 ### 前置条件
 
 - Windows 10 / Windows 11 (x64)
-- 已安装小米电脑管家 **`6.0.0.39`**（默认探测 `C:\Program Files\MI\XiaomiPCManager`）
-- 管理员权限（修改 `Program Files`、系统服务与计划任务必需；Release 产物已内嵌 UAC 提权清单）
+- 系统操作只支持在 Windows 登记的 **小米电脑管家 `6.0.0.39`**，并校验管家主程序的版本和小米发布者签名。重建互联服务前还会校验服务程序。安装登记或验签失败时请先核对安装来源。
+- Release 构建包含管理员权限清单。请只在可信目录内使用可信的安装文件、配置、备份和状态记录。
 
-### 方式一：图形界面（推荐）
+### 图形界面
 
-1. 从 `dist/` 或 Releases 页面获取 `BetterMiPC_GUI_v1.0.3.exe`。
-2. 双击运行并在 UAC 弹窗中点击**「是」**。
-3. 程序默认加载**「推荐：全面移除」**预设（12 处通用界面项移除 + 冗余服务 B2 移除 + 双层局域网互联修复；默认保留首页电池卡、OSD 与核心互联三件套；台式机可在「1. 界面精简 (13 项)」中将「首页顶部电池状态卡片」设为移除，或在「2. 后台服务与互联」页微调）。
-4. 点击右下角**「立即应用修改」**，完成后重新启动小米电脑管家即可生效。
+1. 解压 Windows 完整包后启动 `BetterMiPC_GUI.exe`，或直接运行单独下载的 `BetterMiPC_GUI_v1.0.4.exe`，核对目标版本和操作模式。未通过安装核验的目录按离线模式处理，禁用系统修复入口。
+2. 先查看已加载的配置。推荐预设移除 12 处通用界面项，保留首页电池卡，后台分组使用 B2，并启用双层局域网互联修复。**推荐移除和保守隐藏均默认 B2 移除 OSD**。如需键盘状态提示，请在后台服务页将 OSD 改为「保留」。已有配置按保存的选择加载。
+3. 应用后查看执行日志。关闭主窗口时管家可能仍在运行。请从托盘完整退出后再启动管家，或重启 Windows 以加载新文件。出现待删、待重启或冲突提示时，按下方说明核实。
 
-### 方式二：命令行（CLI）
+### 命令行
 
-在管理员终端中运行 `BetterMiPC_CLI_v1.0.3.exe`：
+以下 PowerShell 示例按用途单独运行，假定当前目录为完整包解压目录或自行编译的 `target\release` 目录。先查看状态，再决定是否修改。应用新配置前会尝试恢复上次的设置，因此改为「保留」也可能触发还原操作。
 
 ```powershell
-# 查看当前安装目录、各层补丁状态、micont_service 体检及双层互联自愈状态
-.\BetterMiPC_CLI_v1.0.3.exe status
+.\BetterMiPC_CLI.exe status
 
-# 一键应用推荐全移除方案 (A1 + A2 + A3 + B2 + 双层局域网互联修复)
-.\BetterMiPC_CLI_v1.0.3.exe apply --preset recommended
+# 只隐藏通用界面项，保留后台分组，关闭互联修复
+.\BetterMiPC_CLI.exe apply --preset hide --services keep --osd keep --lan-continuity-fix false
 
-# 仅独立应用或撤销双层局域网互联自愈修复（delayed-auto 依赖链 + 登录守护任务）
-.\BetterMiPC_CLI_v1.0.3.exe continuity apply
-.\BetterMiPC_CLI_v1.0.3.exe continuity revert
+# 导出推荐预设，检查 JSON 后再应用
+.\BetterMiPC_CLI.exe export-config --preset recommended my_profile.json
+.\BetterMiPC_CLI.exe apply --config my_profile.json
 
-# 一键应用保守方案 (全部隐藏 + B1 逻辑禁用 + 双层互联修复，不改 main.js、不删文件)
-.\BetterMiPC_CLI_v1.0.3.exe apply --preset hide
+# 独立管理登录守护和协同服务配置
+.\BetterMiPC_CLI.exe continuity apply
+.\BetterMiPC_CLI.exe continuity revert
 
-# 混合精细定制示例（逐项覆盖隐藏或移除；台式机可追加 --home-battery remove）
-.\BetterMiPC_CLI_v1.0.3.exe apply --preset recommended `
-  --home-battery remove `
-  --home-perf-mode hide `
-  --cc-perf-mode hide `
-  --tool-display keep `
-  --services b1 `
-  --lan-continuity-fix false
+# 仅在核实服务异常后考虑单独修复
+.\BetterMiPC_CLI.exe repair-micont
 
-# 导出 / 加载 JSON 配置文件
-.\BetterMiPC_CLI_v1.0.3.exe export-config --preset recommended my_profile.json
-.\BetterMiPC_CLI_v1.0.3.exe apply --config my_profile.json
-
-# 检测并一键修复/优化缺失或待删的核心互联服务 micont_service
-.\BetterMiPC_CLI_v1.0.3.exe repair-micont
-
-# 一键完整还原所有界面、DLL、服务、计划任务、互联修复与保险箱文件
-.\BetterMiPC_CLI_v1.0.3.exe revert
-
-# 确认稳定后，永久清空隔离保险箱释放磁盘空间（不可逆）
-.\BetterMiPC_CLI_v1.0.3.exe purge-vault
+# 按本机现有记录恢复
+.\BetterMiPC_CLI.exe revert
 ```
 
-> 离线目录沙盒测试可附加 `--dir <副本路径> --files-only --no-kill`，仅对指定副本执行文件级补丁，不触碰真实系统服务。
+**离线副本**请放在单独的父目录中。程序会拒绝对与已登记安装共享产品根目录的副本执行离线修改。显式传入 `--dir` 指向副本的版本目录，并加 `--files-only`。它跳过 Windows 服务、任务及注册表修改，但仍会按预设修改副本中的插件和文件，并在父目录保存保险箱。
+
+```powershell
+$copy = 'D:\MiPC-test\6.0.0.39'
+.\BetterMiPC_CLI.exe apply --dir $copy --files-only --preset recommended
+.\BetterMiPC_CLI.exe revert --dir $copy --files-only
+```
+
+**旧版目录清理**默认关闭，GUI 不提供此选项。指定版本目录或离线操作不会扫描同级旧版。只有 CLI 的 `apply` 显式选择产品根目录、添加 `--cleanup-old-versions` 且 `disk_cleanup` 为 B2 时，才会将通过产品、版本和签名核验的较旧目录移入保险箱。下面的应用命令还会执行推荐预设的其他修改。
+
+```powershell
+$root = 'C:\Program Files\MI\XiaomiPCManager'
+.\BetterMiPC_CLI.exe status --dir $root
+.\BetterMiPC_CLI.exe apply --dir $root --preset recommended --cleanup-old-versions
+```
+
+## 操作与恢复
+
+- **重装后发现旧登录守护。** 启用双层自愈时，工具会核对 v1.0.3 的原始任务定义，匹配后先备份再升级。请勿手动删除同名任务。若上次界面和后台精简已完成、仅互联自愈失败，保留保险箱，在「2. 后台服务与互联」点击「启用双层自愈」，或运行 `BetterMiPC_CLI.exe continuity apply`。该操作不会重做精简。若已选择还原且提示服务待重启，请先重启 Windows 并再次还原核对。
+- **先保存工作。** 系统模式默认只向目标安装内相关程序的窗口发送正常关闭请求。`--no-kill` 可跳过窗口关闭请求，B1/B2 仍可能停用或删除服务。
+- **保留备份和清单。** A1、A2、A3 会先在内存中计算补丁，再分步提交。版本目录内的 `.bettermipc-patches.json` 记录原件和输出的长度、SHA-256。对于只有 `.orig.bak` 的旧版备份，若现用文件与备份不同，需要根据配置重放补丁并逐字节核对。不能确认归属时请保留两份文件和旧配置，不要删除状态文件绕过拦截。
+- **确认保险箱的来源。** 默认使用版本目录旁的 `_bettermipc_vault`，该目录不存在时会沿用已有的 `_mipcm_slimmer_vault`。如果缺少索引、来源版本不明或发现跨版本冲突，请先备份目录并核对原始版本。请勿用清空操作处理冲突。
+- **区分部分成功与完成。** 文件、系统服务、计划任务和互联修复分别记录进度，整次操作不会自动一起回滚。遇到文件占用请解除占用后重试。服务待删或导入后待重启时，请保留记录，重启 Windows 后重新查看状态。如正在还原，请再次运行 `revert` 核实并继续处理。若外部程序已更改配置或任务定义，应先核实冲突，避免覆盖新设置。
+- **永久清理无法撤销。** `purge-vault` 默认只列出来源版本、保险箱路径和待清理项。确认已另存必要文件后，才考虑运行 `purge-vault --confirm`，复核列表并按提示输入 `PURGE`。程序在锁内复核并逐项记录结果。中断时已删除的项目无法用 `revert` 找回，保留状态并重新预览剩余项目。
 
 ---
 
@@ -199,46 +204,51 @@ flowchart LR
 |---|---|---|
 | 垃圾清理与开机加速插件 | `Plugins\PluginJunkCleaner.dll` / `CleanerEngine.dll` / `PluginSystemBoost.dll` / `bootacc.*` | B2 移除 |
 | 网络防护内核驱动 | `netfilter2` 服务与 `netfilter2.sys` 驱动 + `PluginNetProtect.dll` | B2 移除 |
-| 应用商店 / 应用宝 / 换机助手 | `XaAppStore.exe` / `AppStore*Plugs.dll` / `PcyybAssistant.exe` / `AndrowsInstaller.exe` / `MiMigrateCSharp.dll` | B2 移除 |
+| 应用商店 / 应用宝 / 换机助手 | `XaAppStore.exe` / `AppShorePlugs.dll` / `AppStore*Plugs.dll` / `PcyybAssistant.exe` / `AndrowsInstaller.exe` / `MiMigrateCSharp.dll` | B2 移除 |
 | 辅助修复插件与计划任务 | `\XiaomiPCHostTask` + `XiaomiPcHost.exe` + `PluginAppRepair` / `AppRecovery` / `CheckExplorer` / `ECLog` | B2 移除 |
 | 音频流转 / 妙播服务 | `MiPlayCastService` / `MAFSvr` / `MiPCAudio.exe` + 音频驱动（保留静态导入 DLL） | B2 移除 |
 | 跨设备虚拟相机与串流 | `MiDistributedCameraBroker*.exe` / `mistreamservice.exe` + 虚拟相机驱动 | B2 移除 |
 | 应用接力与分布式文件/SMB | `handoff_service` (`handoff_svc.exe` + `MiSmartShare\handoff`) / `dist_service` / `DistributedService` / `SambaServer.exe`（保留核心 SDK DLL） | B2 移除 |
-| 桌面按键 OSD 提示 | `OSDLauncher.exe` / `OSDUtility.exe` | **保留** |
+| 桌面按键 OSD 提示 | `OSDLauncher.exe` / `OSDUtility.exe`、工具页 OSD 设置及专用请求处理 | **B2 移除** |
 | 防复活与去自动更新 | A3 IL 阻断自动检查更新 + 拦截/移除 `FixServiceTool.exe` | B2 移除 |
-| 大体积安装包与旧版残留 | `MiService2_Setup.exe` (271 MB)、`windowsdesktop-runtime-*.exe` (59 MB) 及旧版本目录 | B2 清理 |
+| 大体积安装包 | `MiService2_Setup.exe` (271 MB)、`windowsdesktop-runtime-8.0.29-win-x64.exe` (59 MB) | B2 清理，旧版目录另需显式选择 |
 
-### 3. 硬编码核心保护白名单（永不禁用、永不移除）
+OSD 独立于 `--services`。选择 `--osd b2` 时，两个程序移入保险箱，A2 移除「工具 → OSD 设置」、页面组件和 CapsLock / NumLock 的读写与订阅，A3 停用 OSD 专用请求处理。选择 `--osd b1` 或 `--osd keep` 会保留设置页及其逻辑。快捷键指南与控制中心共用的服务状态不受该选项影响。
+
+### 3. B1/B2 清理排除项
 
 - **核心服务**：`MiService`、`micont_service`、`XiaomiService`、`MiDeviceService`
-- **核心进程与互联三件套**：`XiaomiPCManager.exe/.dll`、`XiaomiHost.exe`、`XiaomiClipboard.exe/.dll`、`MiSmartShareHost.exe`、`MiSmartShareDevice.exe`、`MiScreenShare.exe`、`MiDropTransfer.dll`、`MiDropShellExt.dll`、`micont_rtm.dll`、`MiSmartShareDLL.dll`、`MiSSO.dll`
-- **`MiSmartShareDLL.dll` 静态导入 DLL**：`OneTrackDll.dll`、`MiEventTrack.dll`、`Update.dll`、`MiPlayPCAudioDll.dll`、`MiDistributedCamera.dll`、`MiDistributedFileServer.dll`、`MiDistributedAudio.dll`、`dist_*_sdk.dll`、`lyra_dist_srv_sdk.dll`
+- **核心进程与互联三件套**：`XiaomiPCManager.exe/.dll`、`XiaomiHost.exe`、`XiaomiClipboard.exe/.dll`、`MiSmartShareHost.exe`、`MiSmartShareDevice.exe`、`MiScreenShare.exe`、`MiDropTransfer.dll`、`MiDropShellExt.dll`、`micont_service.exe`、`micont_rtm.dll`、`MiSmartShareDLL.dll`、`MiSmartShareClrWrapper.dll`、`MiSSO.dll`
+- **`MiSmartShareDLL.dll` 静态导入 DLL**：`OneTrackDll.dll`、`MiEventTrack.dll`、`Update.dll`、`MiPlayPCAudioDll.dll`、`MiDistributedCamera.dll`、`MiDistributedFileServer.dll`、`MiDistributedAudio.dll`、`dist_handoff_sys_sdk.dll`、`dist_data_sdk.dll`、`dist_hw_srv_sdk.dll`、`lyra_dist_srv_sdk.dll`
 
 ---
 
 ## 从源码构建与验证
 
-需要 Rust `1.88+`（Edition 2024，本项目使用 Rust 1.100 与锁定 `Cargo.lock` 验证通过）及 MSVC 工具链：
+使用 Rust `1.100.0`（Edition 2024）与 MSVC 工具链。默认测试显式跳过需要本机安装或真实样本的用例。仅在具备相应安装及基线文件的受控环境中运行 `--include-ignored`，详见[贡献指南](CONTRIBUTING.md)。
 
 ```powershell
 # 静态代码检查（零告警门禁）
 cargo clippy --locked --all-targets -- -D warnings
 
-# 运行自动化测试（含服务备份/还原/互联状态机与真实 6.0.0.39 沙盒端到端验证）
-cargo test --locked
+# 运行常规测试
+cargo test --locked --all-targets
+
+# 另行验证本机安装身份和真实文件副本
+cargo test --locked --all-targets -- --include-ignored
 
 # 编译 Release 优化产物（自动嵌入 UAC 清单；rustc 逆序匹配 --remap-path-prefix，宽前缀须放前面、精确路径放后面）
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$PWD=/src --remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=/cargo/registry -C link-arg=/PDBALTPATH:%_PDB%"
 cargo build --release --locked
 ```
 
-产物位于 `target\release\BetterMiPC_GUI.exe` 与 `target\release\BetterMiPC_CLI.exe`。调试时可设置环境变量 `BETTERMIPC_SKIP_MANIFEST=1` 跳过清单嵌入，或设置 `BETTERMIPC_NO_ELEVATE=1` 跳过运行时自提权。
+产物位于 `target\release\BetterMiPC_GUI.exe` 与 `target\release\BetterMiPC_CLI.exe`。若构建路径含空格或自定义了 `CARGO_TARGET_DIR`，请改用 `CARGO_ENCODED_RUSTFLAGS`（详见 `.github/workflows/release.yml`）。调试时可设置环境变量 `BETTERMIPC_SKIP_MANIFEST=1` 跳过清单嵌入，或设置 `BETTERMIPC_NO_ELEVATE=1` 跳过运行时自提权。
 
 ---
 
 ## 文档导航、协议与免责声明
 
-- **开源协议**：本项目依据 [GNU General Public License v3.0 or later (LICENSE)](LICENSE) 开源（与所依赖的 Slint 开源版协议保持完全合规）。
+- **开源协议**：本项目源代码依据 [GNU General Public License v3.0 or later (LICENSE)](LICENSE) 开源；按 GPL 分发含 Slint 的组合 GUI 产物时整体受 GPL-3.0-only 约束，详见 [DISCLAIMER.md](DISCLAIMER.md)。
 - **免责声明**：使用或分发前请务必完整阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 - **安全与隐私**：详见 [SECURITY.md](SECURITY.md)。
 - **版本记录与贡献**：详见 [CHANGELOG.md](CHANGELOG.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。

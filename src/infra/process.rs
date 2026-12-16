@@ -6,132 +6,291 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_INSTALL_ROOT: &str = r"C:\Program Files\MI\XiaomiPCManager";
 
-pub const PROC_UI_SHELL: &[&str] = &[
-    "XiaomiPCManager",
-    "XiaomiPcHost",
-    "XiaomiHost",
-    "XiaomiClipboard",
-    "OSDLauncher",
-    "OSDUtility",
-    "XaAppStore",
-    "PcyybAssistant",
-    "FixServiceTool",
-];
+use super::backup;
+use anyhow::bail;
+#[cfg(windows)]
+mod identity;
 
-pub const PROC_OPTIONAL_SMARTSHARE: &[&str] = &[
-    "MiPCAudio",
-    "MiPlayCastService",
-    "MAFSvr",
-    "MiDistributedCameraBroker",
-    "MiDistributedCameraBroker32",
-    "MiSmartShareHandoff",
-    "handoff_svc",
-    "dist_service",
-    "DistributedService",
-    "distfile",
-    "SambaServer",
-    "mistreamservice",
-];
+pub const SUPPORTED_VERSION: &str = "6.0.0.39";
 
 pub fn find_install_root() -> Option<PathBuf> {
-    let default = PathBuf::from(DEFAULT_INSTALL_ROOT);
-    if default.is_dir() {
-        return Some(default);
+    #[cfg(windows)]
+    if let Some(dir) = identity::registered_dir() {
+        return dir.parent().map(Path::to_owned);
     }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        let p = Path::new(&pf).join("MI").join("XiaomiPCManager");
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    None
+    let root = PathBuf::from(DEFAULT_INSTALL_ROOT);
+    root.is_dir().then_some(root)
 }
 
 pub fn parse_version(s: &str) -> Option<Vec<u64>> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let parts: Vec<u64> = s
+    let v = s
         .split('.')
-        .map(|p| p.parse::<u64>().ok())
-        .collect::<Option<_>>()?;
-    if parts.len() >= 2 { Some(parts) } else { None }
+        .map(|p| {
+            if !p.bytes().all(|c| c.is_ascii_digit()) || (p.starts_with('0') && p.len() > 1) {
+                return None;
+            }
+            p.parse::<u16>().ok().map(u64::from)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (v.len() == 4).then_some(v)
 }
 
-/// 扫描安装根目录下最高版本目录（如 `6.0.0.39`），并返回其余旧版本目录列表。
+fn check_path(p: &Path) -> Result<()> {
+    for part in p.ancestors().filter(|x| x.parent().is_some()) {
+        backup::ensure_no_reparse_point(part)?;
+    }
+    if !p.is_dir() {
+        bail!("找不到目标目录：{}", p.display())
+    }
+    Ok(())
+}
+
+pub fn verify_product(dir: &Path) -> Result<()> {
+    check_path(dir)?;
+    let exe = backup::safe_join_under(dir, "XiaomiPCManager.exe")?;
+    let version = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if parse_version(version).is_none()
+        || !exe.is_file()
+        || !backup::safe_join_under(dir, "XiaomiPCManager.dll")?.is_file()
+    {
+        bail!("无法确认小米电脑管家版本目录：{}", dir.display())
+    }
+    #[cfg(windows)]
+    {
+        if identity::version(&exe)? != version {
+            bail!("管家可执行文件版本和目录名不一致")
+        }
+        identity::verify_publisher(&exe)?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    bail!("需要在 Windows 上确认管家版本")
+}
+
+pub fn verify_older_version(current: &Path, old: &Path) -> Result<()> {
+    let number = |dir: &Path| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_version)
+            .context("版本目录名无效")
+    };
+    if old.parent() != current.parent() || number(old)? >= number(current)? {
+        bail!("拒绝处理不同安装根或非旧版本目录：{}", old.display())
+    }
+    verify_product(old)
+}
+
+pub fn require_copy(dir: &Path) -> Result<()> {
+    check_path(dir)?;
+    #[cfg(windows)]
+    if let Some(real) = identity::registered_dir()
+        && fs::canonicalize(real.parent().context("登记路径无效")?)?
+            == fs::canonicalize(dir.parent().context("副本路径无效")?)?
+    {
+        bail!("离线模式不能使用实际安装根中的目录，请将版本目录复制到单独的临时目录")
+    }
+    Ok(())
+}
+
+pub fn require_install(dir: &Path, check_core: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let registered = identity::registered_dir()
+            .context("未找到当前小米电脑管家安装登记，副本请使用 --files-only")?;
+        if dir.file_name() != Some(std::ffi::OsStr::new(SUPPORTED_VERSION))
+            || fs::canonicalize(&registered)? != fs::canonicalize(dir)?
+        {
+            bail!("仅允许对登记的 {SUPPORTED_VERSION} 安装目录修改系统。副本请使用 --files-only")
+        }
+        verify_product(dir)?;
+        if check_core {
+            let exe = backup::safe_join_under(dir, "MiSmartShare/micont_service.exe")?;
+            identity::verify_publisher(&exe)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dir, check_core);
+        bail!("系统操作仅支持 Windows")
+    }
+}
+
+/// 只列出文件版本与目录匹配、带受信任发布者签名的管家。无关数字目录不会入选。
 pub fn detect_versions(root: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
-    let mut dirs: Vec<(Vec<u64>, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(root).with_context(|| format!("无法读取目录: {}", root.display()))? {
+    check_path(root)?;
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(ver) = parse_version(&name) {
-            dirs.push((ver, entry.path()));
+        if entry.file_type()?.is_dir()
+            && let Some(ver) = parse_version(&entry.file_name().to_string_lossy())
+            && verify_product(&entry.path()).is_ok()
+        {
+            versions.push((ver, entry.path()));
         }
     }
-    dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    let latest = dirs
+    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    let latest = versions
         .pop()
-        .map(|(_, p)| p)
-        .ok_or_else(|| anyhow::anyhow!("在 {} 下未找到任何版本目录", root.display()))?;
-    let older = dirs.into_iter().map(|(_, p)| p).collect();
-    Ok((latest, older))
+        .context("未找到可验证的管家版本目录。离线测试请直接选择副本的版本目录")?
+        .1;
+    Ok((latest, versions.into_iter().map(|x| x.1).collect()))
 }
 
-/// 若传入的是版本号目录本身（包含 `XiaomiPCManager.exe` 或 `dist\index.html`），直接使用；
-/// 否则按产品根目录解析出最新版本目录。
+/// 指定版本目录不扫描父目录。只有选择产品根时才枚举候选旧版。
 pub fn resolve_version_dir(override_dir: Option<&Path>) -> Result<(PathBuf, Vec<PathBuf>)> {
-    if let Some(p) = override_dir {
-        if p.join("XiaomiPCManager.exe").is_file() || p.join("dist").is_dir() {
-            let older = p
-                .parent()
-                .and_then(|parent| detect_versions(parent).ok())
-                .map(|(latest, olds)| {
-                    if latest == p {
-                        olds
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .unwrap_or_default();
-            return Ok((p.to_path_buf(), older));
+    if let Some(dir) = override_dir {
+        let dir = std::path::absolute(dir)?;
+        if dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("请使用不含 .. 的完整目标路径")
         }
-        return detect_versions(p);
+        check_path(&dir)?;
+        if dir.join("XiaomiPCManager.exe").is_file() || dir.join("dist").is_dir() {
+            return Ok((dir, Vec::new()));
+        }
+        return detect_versions(&dir);
     }
-    let root = find_install_root()
-        .ok_or_else(|| anyhow::anyhow!("未检测到小米电脑管家安装目录 ({DEFAULT_INSTALL_ROOT})"))?;
-    detect_versions(&root)
+    #[cfg(windows)]
+    if let Some(dir) = identity::registered_dir() {
+        check_path(&dir)?;
+        return Ok((dir, Vec::new()));
+    }
+    detect_versions(&find_install_root().context("未检测到小米电脑管家安装目录")?)
+}
+
+/// 只向目标程序的可见主窗口请求关闭。WinForms NotifyIcon 还会创建隐藏顶层窗口，
+/// 单独关闭它会让托盘图标消失，即使管家本身仍在运行。返回实际发出请求的窗口数。
+#[cfg(windows)]
+pub fn close_windows(dir: &Path, names: &[&str]) -> Result<usize> {
+    use sysinfo::{ProcessesToUpdate, System};
+    let base = fs::canonicalize(dir)?;
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let pids: Vec<u32> = sys
+        .processes()
+        .values()
+        .filter_map(|p| {
+            let path = fs::canonicalize(p.exe()?).ok()?;
+            let stem = path.file_stem()?.to_str()?;
+            (path.starts_with(&base) && names.iter().any(|s| s.eq_ignore_ascii_case(stem)))
+                .then_some(p.pid().as_u32())
+        })
+        .collect();
+    if pids.is_empty() {
+        return Ok(0);
+    }
+    let count = request_main_window_close(&pids)?;
+    if count > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    Ok(count)
 }
 
 #[cfg(windows)]
-pub fn kill_by_names(names: &[&str]) -> usize {
-    use sysinfo::{ProcessesToUpdate, System};
-
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    let my_pid = sysinfo::get_current_pid().ok();
-    let mut killed = 0;
-
-    for proc in sys.processes().values() {
-        if Some(proc.pid()) == my_pid {
-            continue;
-        }
-        let pname = proc.name().to_string_lossy();
-        let stem = pname.strip_suffix(".exe").unwrap_or(&pname);
-        if names.iter().any(|n| n.eq_ignore_ascii_case(stem)) && proc.kill() {
-            killed += 1;
-        }
+fn request_main_window_close(pids: &[u32]) -> Result<usize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WS_EX_TOOLWINDOW,
+    };
+    struct Targets<'a> {
+        pids: &'a [u32],
+        notified: Vec<u32>,
     }
-    if killed > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    unsafe extern "system" fn close(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        param: isize,
+    ) -> i32 {
+        // EnumWindows 同步回调。每个进程至多发送一次，不向托盘、弹窗或无标题的辅助窗口广播。
+        unsafe {
+            let targets = &mut *(param as *mut Targets<'_>);
+            let mut id = 0;
+            GetWindowThreadProcessId(hwnd, &mut id);
+            if targets.pids.contains(&id)
+                && !targets.notified.contains(&id)
+                && IsWindowVisible(hwnd) != 0
+                && GetWindow(hwnd, GW_OWNER).is_null()
+                && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
+                && GetWindowTextLengthW(hwnd) > 0
+                && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+            {
+                targets.notified.push(id);
+            }
+        }
+        1
     }
-    killed
+    let mut targets = Targets {
+        pids,
+        notified: Vec::new(),
+    };
+    if unsafe { EnumWindows(Some(close), (&mut targets as *mut Targets<'_>) as isize) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("枚举可见主窗口失败");
+    }
+    Ok(targets.notified.len())
+}
+#[cfg(not(windows))]
+pub fn close_windows(_: &Path, _: &[&str]) -> Result<usize> {
+    Ok(0)
 }
 
-#[cfg(not(windows))]
-pub fn kill_by_names(_names: &[&str]) -> usize {
-    0
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn hidden_tray_window_does_not_receive_close() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WM_CLOSE,
+        };
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "Hidden tray fixture\0".encode_utf16().collect();
+        // 仅创建本测试进程的不可见顶层窗口，不接触真实管家。
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let result = request_main_window_close(&[std::process::id()]);
+            let mut msg: MSG = std::mem::zeroed();
+            let posted = PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE);
+            DestroyWindow(hwnd);
+            assert_eq!(result.unwrap(), 0);
+            assert_eq!(posted, 0);
+        }
+    }
+    #[test]
+    fn old_version_requires_a_product() {
+        assert!(parse_version("1.0").is_none());
+        assert!(parse_version("6.0.0.39").is_some());
+        assert!(parse_version("06.0.0.39").is_none());
+        let root = std::env::temp_dir().join(format!("bm-unrelated-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fake = root.join("5.3.2.401");
+        fs::create_dir_all(fake.join("dist")).unwrap();
+        fs::write(fake.join("XiaomiPCManager.exe"), b"other").unwrap();
+        fs::write(fake.join("XiaomiPCManager.dll"), b"other").unwrap();
+        assert!(detect_versions(&root).is_err());
+        assert!(require_install(&fake, false).is_err());
+        assert!(resolve_version_dir(Some(&fake)).unwrap().1.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "只读验证本机登记的 6.0.0.39 和互联服务程序签名"]
+    fn registered_install_identity() {
+        let (dir, _) = resolve_version_dir(None).unwrap();
+        require_install(&dir, true).unwrap();
+    }
 }

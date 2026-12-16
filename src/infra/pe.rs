@@ -178,7 +178,9 @@ pub fn append_section(
     let last_va_end = info
         .sections
         .iter()
-        .map(|s| s.virtual_address + align_up(s.virtual_size.max(s.raw_size), info.section_alignment))
+        .map(|s| {
+            s.virtual_address + align_up(s.virtual_size.max(s.raw_size), info.section_alignment)
+        })
         .max()
         .unwrap_or(info.section_alignment);
     let new_va = align_up(last_va_end, info.section_alignment);

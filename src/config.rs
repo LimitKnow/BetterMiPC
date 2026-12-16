@@ -56,7 +56,7 @@ pub enum ServiceMode {
     Keep,
     /// B1：停止并禁用 Windows 服务/计划任务，IFEO 拦截冗余进程，保留磁盘文件。
     DisableB1,
-    /// B2：全组预检并校验 .reg/.xml 备份后永久删除服务与计划任务、移出对应插件/EXE/大体积残留（暂跳过不可逆驱动存储卸载以保 100% 可回滚）。
+    /// B2：全组预检并校验 .reg/.xml 备份后永久删除服务与计划任务、移出对应插件/EXE/大体积残留（跳过不可逆的驱动存储卸载）。
     RemoveB2,
 }
 
@@ -242,7 +242,7 @@ pub struct ServiceConfig {
     pub osd: ServiceMode,
     /// 防复活与去干扰（A3 禁自动更新 + 屏蔽 FixServiceTool 自检 + 禁磁盘低空间弹窗）
     pub anti_resurrect: ServiceMode,
-    /// 磁盘大体积安装包残留与旧版本目录清理（MiService2_Setup 271MB + runtime 59MB + 旧版 5.3.2.401）
+    /// 磁盘大体积安装包残留与旧版本目录清理（MiService2_Setup 271MB + runtime 59MB ，旧版本目录需另行授权）
     pub disk_cleanup: ServiceMode,
 }
 
@@ -271,7 +271,7 @@ impl ServiceConfig {
             audio_cast: ServiceMode::DisableB1,
             camera_stream: ServiceMode::DisableB1,
             dist_handoff: ServiceMode::DisableB1,
-            osd: ServiceMode::Keep,
+            osd: ServiceMode::RemoveB2,
             anti_resurrect: ServiceMode::DisableB1,
             disk_cleanup: ServiceMode::Keep,
         }
@@ -286,7 +286,7 @@ impl ServiceConfig {
             audio_cast: ServiceMode::RemoveB2,
             camera_stream: ServiceMode::RemoveB2,
             dist_handoff: ServiceMode::RemoveB2,
-            osd: ServiceMode::Keep,
+            osd: ServiceMode::RemoveB2,
             anti_resurrect: ServiceMode::RemoveB2,
             disk_cleanup: ServiceMode::RemoveB2,
         }
@@ -323,7 +323,7 @@ impl SlimmerConfig {
         }
     }
 
-    /// 保守方案：默认隐藏 12 处通用冗余界面（保留首页电池卡，台式机可按需隐藏），后台服务执行 B1 逻辑禁用，不删任何文件。
+    /// 保守方案：隐藏 12 处通用界面，后台组以 B1 为主。OSD 默认 B2，连同工具页设置一起移除。
     pub fn conservative_hide() -> Self {
         Self {
             ui: UiConfig::recommended_hide(),

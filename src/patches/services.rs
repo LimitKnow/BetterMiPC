@@ -10,9 +10,7 @@
 //! 4. **写前日志（Write-Ahead Journal）与崩溃对账**：每项变更与还原在执行前落盘原状态与 `PendingOp`；
 //!    若进程在命令成功后强退，重启后通过查询系统实态对账决定提交或重试，不重复执行已完成项、不丢弃未完成项。
 
-use crate::config::{
-    ServiceConfig, ServiceMode, is_protected_rel_path, is_protected_service,
-};
+use crate::config::{ServiceConfig, ServiceMode, is_protected_rel_path, is_protected_service};
 use crate::infra::backup;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -22,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STATE_FILE_NAME: &str = "service_prune_state.json";
-const IFEO_BASE_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+mod purge;
+pub use purge::{PurgePlan, preview_purge};
+const IFEO_BASE_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const SERVICES_REG_BASE_KEY: &str = r"SYSTEM\CurrentControlSet\Services";
 const IFEO_SILENT_STUB: &str = "systray.exe";
 
@@ -50,22 +51,56 @@ pub struct TaskRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingOp {
-    StopService { service: ServiceRecord },
-    DisableService { service: ServiceRecord },
-    DeleteService { service: ServiceRecord },
-    DisableTask { task: TaskRecord },
-    DeleteTask { task: TaskRecord },
-    SetIfeo { exe: String },
-    RenamePlugin { rel_path: String },
-    MoveToVault { rel_path: String, is_old_version: bool },
-    RevertServiceStart { service: ServiceRecord },
-    RevertServiceConfig { service: ServiceRecord },
-    RevertServiceImport { service: ServiceRecord },
-    RevertTaskEnable { task: TaskRecord },
-    RevertTaskCreate { task: TaskRecord },
-    RevertIfeo { exe: String },
-    RevertPluginRename { rel_path: String },
-    RevertVaultRestore { rel_path: String, is_old_version: bool },
+    StopService {
+        service: ServiceRecord,
+    },
+    DisableService {
+        service: ServiceRecord,
+    },
+    DeleteService {
+        service: ServiceRecord,
+    },
+    DisableTask {
+        task: TaskRecord,
+    },
+    DeleteTask {
+        task: TaskRecord,
+    },
+    SetIfeo {
+        exe: String,
+    },
+    RenamePlugin {
+        rel_path: String,
+    },
+    MoveToVault {
+        rel_path: String,
+        is_old_version: bool,
+    },
+    RevertServiceStart {
+        service: ServiceRecord,
+    },
+    RevertServiceConfig {
+        service: ServiceRecord,
+    },
+    RevertServiceImport {
+        service: ServiceRecord,
+    },
+    RevertTaskEnable {
+        task: TaskRecord,
+    },
+    RevertTaskCreate {
+        task: TaskRecord,
+    },
+    RevertIfeo {
+        exe: String,
+    },
+    RevertPluginRename {
+        rel_path: String,
+    },
+    RevertVaultRestore {
+        rel_path: String,
+        is_old_version: bool,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +112,9 @@ pub struct ServicePruneState {
     pub disabled_services: BTreeMap<String, String>,
     /// B2 删除前已导出并校验 .reg 备份的服务名列表
     pub deleted_services: Vec<String>,
+    /// 注册表已还原，SCM 尚未加载。重启并核验启动类型、运行状态后才结束恢复。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_reboot: Vec<String>,
     /// 变更前原为运行态且被本工具停止的服务（回滚时重启恢复）
     #[serde(default)]
     pub stopped_services: Vec<String>,
@@ -87,6 +125,9 @@ pub struct ServicePruneState {
     pub disabled_tasks: Vec<String>,
     /// B2 删除前已导出并校验 .xml 备份的计划任务
     pub deleted_tasks: Vec<String>,
+    /// B2 删除前的任务 XML 摘要，覆盖删除、还原及两侧的写前日志。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_xml_sha256: BTreeMap<String, String>,
     /// B1 设置的 IFEO 进程拦截名
     pub ifeo_blocked_exes: Vec<String>,
     /// B1 覆盖前原本存在的自定义 IFEO Debugger 值（还原时原样恢复）
@@ -107,12 +148,16 @@ pub struct ServicePruneState {
     /// 未提交的写前操作日志（进程异常中断后通过查询系统实态自动对账）
     #[serde(default)]
     pub pending_ops: Vec<PendingOp>,
+    /// 已确认清空，但尚未确认完全删除的单项备份。禁止恢复残缺目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_purge: Option<(bool, String)>,
 }
 
 impl ServicePruneState {
     pub fn is_empty(&self) -> bool {
         self.disabled_services.is_empty()
             && self.deleted_services.is_empty()
+            && self.awaiting_reboot.is_empty()
             && self.stopped_services.is_empty()
             && self.disabled_tasks.is_empty()
             && self.deleted_tasks.is_empty()
@@ -121,6 +166,7 @@ impl ServicePruneState {
             && self.vaulted_version_paths.is_empty()
             && self.vaulted_old_versions.is_empty()
             && self.pending_ops.is_empty()
+            && self.pending_purge.is_none()
     }
 
     pub fn has_purged_history(&self) -> bool {
@@ -134,6 +180,7 @@ impl ServicePruneState {
     pub fn total_items(&self) -> usize {
         self.disabled_services.len()
             + self.deleted_services.len()
+            + self.awaiting_reboot.len()
             + self.stopped_services.len()
             + self.disabled_tasks.len()
             + self.deleted_tasks.len()
@@ -146,20 +193,16 @@ impl ServicePruneState {
 
     fn has_version_scoped_records(&self) -> bool {
         !self.vaulted_version_paths.is_empty()
+            || !self.vaulted_old_versions.is_empty()
+            || self.pending_purge.is_some()
             || !self.renamed_disabled_files.is_empty()
             || self.pending_ops.iter().any(|op| {
                 matches!(
                     op,
                     PendingOp::RenamePlugin { .. }
-                        | PendingOp::MoveToVault {
-                            is_old_version: false,
-                            ..
-                        }
+                        | PendingOp::MoveToVault { .. }
                         | PendingOp::RevertPluginRename { .. }
-                        | PendingOp::RevertVaultRestore {
-                            is_old_version: false,
-                            ..
-                        }
+                        | PendingOp::RevertVaultRestore { .. }
                 )
             })
     }
@@ -169,15 +212,26 @@ impl ServicePruneState {
             .disabled_services
             .keys()
             .chain(self.deleted_services.iter())
+            .chain(self.awaiting_reboot.iter())
             .chain(self.stopped_services.iter())
             .map(|s| s.to_ascii_lowercase())
             .collect();
         self.service_records
             .retain(|k, _| active.contains(&k.to_ascii_lowercase()));
+        self.task_xml_sha256.retain(|name, _| {
+            self.deleted_tasks.contains(name) || self.pending_ops.iter().any(|op| {
+                matches!(op, PendingOp::DeleteTask { task } | PendingOp::RevertTaskCreate { task }
+                    if &task.name == name)
+            })
+        });
         self.orig_ifeo_debuggers.retain(|k, _| {
             self.ifeo_blocked_exes
                 .iter()
                 .any(|x| x.eq_ignore_ascii_case(k))
+                || self.pending_ops.iter().any(|op| {
+                    matches!(op, PendingOp::SetIfeo { exe } | PendingOp::RevertIfeo { exe }
+                        if exe.eq_ignore_ascii_case(k))
+                })
         });
         if !self.has_version_scoped_records() {
             self.source_version = None;
@@ -410,7 +464,11 @@ fn build_groups(cfg: &ServiceConfig) -> Vec<GroupDef> {
             win_services: &[],
             scheduled_tasks: &[],
             driver_infs: &[],
-            ifeo_exes: &["XaAppStore.exe", "PcyybAssistant.exe", "AndrowsInstaller.exe"],
+            ifeo_exes: &[
+                "XaAppStore.exe",
+                "PcyybAssistant.exe",
+                "AndrowsInstaller.exe",
+            ],
             b1_disable_files: &[
                 "AppShorePlugs.dll",
                 "AppStoreCPlugs.dll",
@@ -571,12 +629,10 @@ pub fn load_state(version_dir: &Path) -> ServicePruneState {
 
 pub fn load_state_checked(version_dir: &Path) -> Result<Option<ServicePruneState>> {
     let vault = backup::vault_root_for(version_dir);
-    if !vault.exists() && fs::symlink_metadata(&vault).is_err() {
-        return Ok(None);
-    }
     backup::ensure_no_reparse_point(&vault)?;
     let p = state_file_path(&vault);
-    if !p.exists() && fs::symlink_metadata(&p).is_err() {
+    backup::ensure_no_reparse_point(&p)?;
+    if !p.try_exists()? {
         return Ok(None);
     }
     load_state_strict(&p).map(Some)
@@ -584,6 +640,9 @@ pub fn load_state_checked(version_dir: &Path) -> Result<Option<ServicePruneState
 
 pub fn count_vault_disk_items(version_dir: &Path) -> usize {
     fn count_files_rec(dir: &Path) -> usize {
+        if backup::ensure_no_reparse_point(dir).is_err() {
+            return 0;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return 0;
         };
@@ -603,12 +662,21 @@ pub fn count_vault_disk_items(version_dir: &Path) -> usize {
     }
 
     let vault = backup::vault_root_for(version_dir);
+    if backup::ensure_no_reparse_point(&vault).is_err()
+        || backup::ensure_no_reparse_point(&vault.join("old_versions")).is_err()
+    {
+        return 0;
+    }
     let file_count = count_files_rec(&vault.join("files"));
     let old_count = fs::read_dir(vault.join("old_versions"))
         .map(|entries| {
             entries
                 .flatten()
-                .filter(|e| fs::symlink_metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false))
+                .filter(|e| {
+                    fs::symlink_metadata(e.path())
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false)
+                })
                 .count()
         })
         .unwrap_or(0);
@@ -622,74 +690,57 @@ fn version_dir_name(version_dir: &Path) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn check_cross_version_conflict(version_dir: &Path, state: &ServicePruneState) -> Result<(), String> {
+fn check_cross_version_conflict(
+    version_dir: &Path,
+    state: &ServicePruneState,
+) -> Result<(), String> {
     if !state.has_version_scoped_records() {
         return Ok(());
     }
     let cur_ver_opt = version_dir_name(version_dir);
     match (&state.source_version, cur_ver_opt.as_deref()) {
         (Some(src_ver), Some(cur_ver)) if !src_ver.eq_ignore_ascii_case(cur_ver) => Err(format!(
-            "⚠ [跨版本隔离拦截] 保险箱备份属于版本 {src_ver}，当前目标版本为 {cur_ver}，已拒绝跨版本还原以免覆盖新版文件（请在 {src_ver} 目录执行还原，或清空保险箱后重试）"
+            "⚠ [跨版本隔离拦截] 保险箱备份属于版本 {src_ver}，当前目标版本为 {cur_ver}。请保留备份，在 {src_ver} 目录核对并还原。"
         )),
         (None, cur_opt) => Err(format!(
-            "⚠ [来源版本未知拦截] 保险箱状态记录缺少来源版本标记 source_version（当前目标目录: {}），为防止旧版保险箱或未完成日志覆盖现有版本文件，已拒绝自动还原（建议先备份保险箱后核实来源版本，或清空保险箱后重新应用）",
+            "⚠ [来源版本未知拦截] 保险箱状态缺少来源版本标记 source_version（当前目标目录: {}）。请保留保险箱并核实来源版本，禁止自动还原或清空。",
             cur_opt.unwrap_or("unknown")
         )),
         _ => Ok(()),
     }
 }
 
-/// 在 Revert 停止进程或回滚 A1/A2/A3/旧版目录前预先校验状态解析与跨版本归属。
+/// 文件补丁、进程或系统变更之前，统一检查保险箱和版本归属。
 pub fn preflight_revert(version_dir: &Path) -> Result<()> {
-    let vault = backup::vault_root_for(version_dir);
-    if vault.exists() || fs::symlink_metadata(&vault).is_ok() {
-        backup::ensure_no_reparse_point(&vault)?;
-        let sp = state_file_path(&vault);
-        if sp.exists() || fs::symlink_metadata(&sp).is_ok() {
-            backup::ensure_no_reparse_point(&sp)?;
-            let state = load_state_strict(&sp)?;
-            if let Err(msg) = check_cross_version_conflict(version_dir, &state) {
-                bail!("{msg}");
-            }
-        }
-    }
-    Ok(())
+    preflight_vault_and_state(version_dir)
 }
 
-/// 在 Apply 变更任何目标文件之前执行状态、跨版本及保险箱完整性预检，避免先改 A1/A2/A3 后才因保险箱异常中止。
 pub fn preflight_vault_and_state(version_dir: &Path) -> Result<()> {
+    let state = load_state_checked(version_dir)?.unwrap_or_default();
+    check_cross_version_conflict(version_dir, &state).map_err(anyhow::Error::msg)?;
+    purge::check_recovery(version_dir, &state)?;
     let vault = backup::vault_root_for(version_dir);
-    if vault.exists() || fs::symlink_metadata(&vault).is_ok() {
-        backup::ensure_no_reparse_point(&vault)?;
-        let sp = state_file_path(&vault);
-        if sp.exists() || fs::symlink_metadata(&sp).is_ok() {
-            backup::ensure_no_reparse_point(&sp)?;
-            let state = load_state_strict(&sp)?;
-            if let Err(msg) = check_cross_version_conflict(version_dir, &state) {
-                bail!("{msg}");
+    for (old, list) in [
+        (false, &state.vaulted_version_paths),
+        (true, &state.vaulted_old_versions),
+    ] {
+        let (base, target) = if old {
+            (
+                vault.join("old_versions"),
+                version_dir.parent().context("缺少产品根目录")?,
+            )
+        } else {
+            (vault.join("files"), version_dir)
+        };
+        for rel in list {
+            let src = backup::safe_join_under(&base, rel)?;
+            let dst = backup::safe_join_under(target, rel)?;
+            if !src.try_exists()? && !dst.try_exists()? {
+                bail!("保险箱中缺少备份且目标不存在，请先核实备份：{rel}");
             }
-            let files_dir = vault.join("files");
-            for rel in &state.vaulted_version_paths {
-                let vsrc = backup::safe_join_under(&files_dir, rel)?;
-                let dst = backup::safe_join_under(version_dir, rel)?;
-                if !vsrc.exists() && !dst.exists() {
-                    bail!(
-                        "保险箱中缺少版本文件备份且目标不存在（请先还原或清空保险箱释放失效记录）: {rel}"
-                    );
-                }
-            }
-            if let Some(root) = version_dir.parent() {
-                let old_dir = vault.join("old_versions");
-                for old_name in &state.vaulted_old_versions {
-                    let safe_name = backup::ensure_safe_single_name(old_name)?;
-                    let vsrc = old_dir.join(&safe_name);
-                    let dst = root.join(&safe_name);
-                    if !vsrc.exists() && !dst.exists() {
-                        bail!(
-                            "保险箱中缺少旧版本目录备份且原目录不存在（请先清空保险箱释放失效记录）: {old_name}"
-                        );
-                    }
-                }
+            if src.try_exists()? && dst.try_exists()? && !backup::paths_equal_recursive(&src, &dst)?
+            {
+                bail!("目标与保险箱备份不一致，已保留双方文件：{rel}");
             }
         }
     }
@@ -700,8 +751,12 @@ fn load_state_strict(state_path: &Path) -> Result<ServicePruneState> {
     backup::ensure_no_reparse_point(state_path)?;
     let text = fs::read_to_string(state_path)
         .with_context(|| format!("读取状态文件失败: {}", state_path.display()))?;
-    serde_json::from_str(&text)
-        .with_context(|| format!("解析状态文件失败（已保留原文件未删除）: {}", state_path.display()))
+    serde_json::from_str(&text).with_context(|| {
+        format!(
+            "解析状态文件失败（已保留原文件未删除）: {}",
+            state_path.display()
+        )
+    })
 }
 
 fn save_state_to_disk(version_dir: &Path, state: &ServicePruneState) -> Result<()> {
@@ -710,8 +765,7 @@ fn save_state_to_disk(version_dir: &Path, state: &ServicePruneState) -> Result<(
     if !state.has_any_persisted_data() {
         if p.is_file() {
             backup::ensure_no_reparse_point(&p)?;
-            fs::remove_file(&p)
-                .with_context(|| format!("清理空状态文件失败: {}", p.display()))?;
+            fs::remove_file(&p).with_context(|| format!("清理空状态文件失败: {}", p.display()))?;
         }
         return Ok(());
     }
@@ -870,7 +924,7 @@ pub(crate) fn decode_console_bytes(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
-fn decode_utf16_bom(raw: &[u8]) -> Result<Option<String>> {
+pub(crate) fn decode_utf16_bom(raw: &[u8]) -> Result<Option<String>> {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         let (chunks, rem) = raw[2..].as_chunks::<2>();
         if !rem.is_empty() {
@@ -940,11 +994,7 @@ fn set_xml_encoding_to_utf16(text: &str) -> String {
                 let quote = bytes[q_pos] as char;
                 if let Some(close_rel) = decl[q_pos + 1..].find(quote) {
                     let close_pos = q_pos + 1 + close_rel + 1;
-                    format!(
-                        "{}encoding=\"UTF-16\"{}",
-                        &decl[..idx],
-                        &decl[close_pos..]
-                    )
+                    format!("{}encoding=\"UTF-16\"{}", &decl[..idx], &decl[close_pos..])
                 } else {
                     format!("{decl} encoding=\"UTF-16\"")
                 }
@@ -1017,7 +1067,8 @@ pub fn validate_task_xml_bytes(raw: &[u8], expected_task: Option<&str>) -> Resul
         (s, true)
     } else {
         let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
-        let s = std::str::from_utf8(slice).context("计划任务 XML 既无 UTF-16 BOM 也不是合法 UTF-8")?;
+        let s =
+            std::str::from_utf8(slice).context("计划任务 XML 既无 UTF-16 BOM 也不是合法 UTF-8")?;
         (s.to_string(), false)
     };
 
@@ -1049,9 +1100,7 @@ pub fn validate_task_xml_bytes(raw: &[u8], expected_task: Option<&str>) -> Resul
         && let Some(uri) = extract_xml_task_uri(trimmed)
         && !uri.eq_ignore_ascii_case(expected)
     {
-        bail!(
-            "安全护栏拦截：计划任务 XML 的 <URI> ({uri}) 与目标任务 ({expected}) 不一致"
-        );
+        bail!("安全护栏拦截：计划任务 XML 的 <URI> ({uri}) 与目标任务 ({expected}) 不一致");
     }
 
     Ok(())
@@ -1059,16 +1108,16 @@ pub fn validate_task_xml_bytes(raw: &[u8], expected_task: Option<&str>) -> Resul
 
 pub fn validate_task_xml_file(path: &Path, expected_task: Option<&str>) -> Result<()> {
     backup::ensure_no_reparse_point(path)?;
-    let raw = fs::read(path)
-        .with_context(|| format!("读取计划任务 XML 备份失败: {}", path.display()))?;
+    let raw =
+        fs::read(path).with_context(|| format!("读取计划任务 XML 备份失败: {}", path.display()))?;
     validate_task_xml_bytes(&raw, expected_task)
         .with_context(|| format!("校验计划任务 XML 备份失败: {}", path.display()))
 }
 
 fn ensure_valid_task_xml_for_restore(path: &Path, expected_task: &str) -> Result<bool> {
     backup::ensure_no_reparse_point(path)?;
-    let raw = fs::read(path)
-        .with_context(|| format!("读取计划任务 XML 备份失败: {}", path.display()))?;
+    let raw =
+        fs::read(path).with_context(|| format!("读取计划任务 XML 备份失败: {}", path.display()))?;
     if validate_task_xml_bytes(&raw, Some(expected_task)).is_ok() {
         return Ok(false);
     }
@@ -1087,12 +1136,20 @@ fn ensure_valid_task_xml_for_restore(path: &Path, expected_task: &str) -> Result
 ///    防范提权导入被篡改的越权注册表项！
 /// 4. 必须至少包含目标服务根键。
 pub fn validate_reg_backup_file(path: &Path, service_name: &str) -> Result<()> {
+    validated_reg_start_mode(path, service_name).map(|_| ())
+}
+
+fn validated_reg_start_mode(path: &Path, service_name: &str) -> Result<&'static str> {
     validate_safe_service_name(service_name)?;
     backup::ensure_no_reparse_point(path)?;
-    let raw = fs::read(path)
-        .with_context(|| format!("读取服务 .reg 备份失败: {}", path.display()))?;
+    let raw =
+        fs::read(path).with_context(|| format!("读取服务 .reg 备份失败: {}", path.display()))?;
     if raw.len() < 32 {
-        bail!("服务 .reg 备份体积异常偏小 ({} B): {}", raw.len(), path.display());
+        bail!(
+            "服务 .reg 备份体积异常偏小 ({} B): {}",
+            raw.len(),
+            path.display()
+        );
     }
     let text = if let Some(s) = decode_utf16_bom(&raw)? {
         s
@@ -1122,6 +1179,9 @@ pub fn validate_reg_backup_file(path: &Path, service_name: &str) -> Result<()> {
 
     let mut found_root = false;
     let mut section_count = 0usize;
+    let mut at_root = false;
+    let mut start = None;
+    let mut delayed = false;
 
     for raw_line in lines {
         let line = raw_line.trim();
@@ -1140,14 +1200,20 @@ pub fn validate_reg_backup_file(path: &Path, service_name: &str) -> Result<()> {
                 bail!("安全护栏拦截：服务 .reg 备份节头包含非法路径段 ({line})");
             }
             let inner_lower = inner.to_ascii_lowercase();
-            if inner_lower == root_key_lower {
+            at_root = inner_lower == root_key_lower;
+            if at_root {
                 found_root = true;
             } else if !inner_lower.starts_with(&subkey_prefix_lower) {
-                bail!(
-                    "安全护栏拦截：服务 .reg 备份包含目标服务范围之外的越权注册表键 ({line})"
-                );
+                bail!("安全护栏拦截：服务 .reg 备份包含目标服务范围之外的越权注册表键 ({line})");
             }
             section_count += 1;
+        } else if at_root {
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("\"start\"=dword:") {
+                start = Some(u32::from_str_radix(value.trim(), 16)?);
+            } else if let Some(value) = lower.strip_prefix("\"delayedautostart\"=dword:") {
+                delayed = u32::from_str_radix(value.trim(), 16)? != 0;
+            }
         }
     }
 
@@ -1157,14 +1223,27 @@ pub fn validate_reg_backup_file(path: &Path, service_name: &str) -> Result<()> {
             path.display()
         );
     }
-    Ok(())
+    match start {
+        Some(0) => Ok("boot"),
+        Some(1) => Ok("system"),
+        Some(2) if delayed => Ok("delayed-auto"),
+        Some(2) => Ok("auto"),
+        Some(3) => Ok("demand"),
+        Some(4) => Ok("disabled"),
+        _ => bail!("服务 {service_name} 的备份缺少有效的根键 Start 值"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ServiceQuery {
-    Exists { start_mode: String, was_running: bool },
+    Exists {
+        start_mode: String,
+        was_running: bool,
+    },
     /// SCM 返回 1060（如刚经 reg import 写回、尚未重启加载），但注册表服务键已存在
-    RegistryOnly { start_mode: String },
+    RegistryOnly {
+        start_mode: String,
+    },
     NotFound,
     PendingDelete,
     Error(String),
@@ -1253,9 +1332,7 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
                 Ok(Some(reg)) => ServiceQuery::RegistryOnly {
                     start_mode: reg.start_mode,
                 },
-                Err(err) => {
-                    ServiceQuery::Error(format!("查询服务 {svc} 注册表键失败: {err:#}"))
-                }
+                Err(err) => ServiceQuery::Error(format!("查询服务 {svc} 注册表键失败: {err:#}")),
             };
         }
         if qc.exit_code == Some(1072)
@@ -1265,10 +1342,7 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
         {
             return ServiceQuery::PendingDelete;
         }
-        return ServiceQuery::Error(format!(
-            "sc qc {svc} 失败 (code={:?}): {txt}",
-            qc.exit_code
-        ));
+        return ServiceQuery::Error(format!("sc qc {svc} 失败 (code={:?}): {txt}", qc.exit_code));
     }
 
     let qc_txt = qc.combined_text();
@@ -1286,9 +1360,7 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
                 Ok(Some(reg)) => ServiceQuery::RegistryOnly {
                     start_mode: reg.start_mode,
                 },
-                Err(err) => {
-                    ServiceQuery::Error(format!("查询服务 {svc} 注册表键失败: {err:#}"))
-                }
+                Err(err) => ServiceQuery::Error(format!("查询服务 {svc} 注册表键失败: {err:#}")),
             };
         }
         return ServiceQuery::Error(format!(
@@ -1334,6 +1406,38 @@ fn query_task_xml(exec: &dyn SystemExecutor, task: &str) -> TaskQuery {
         "schtasks /Query {task} 失败 (code={:?}): {txt}",
         res.exit_code
     ))
+}
+
+fn task_xml_digest(normalized: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(normalized))
+}
+
+/// 返回 false 仅表示任务确实不存在。名称相同但内容不同的任务绝不认领。
+fn check_task_definition(
+    state: &ServicePruneState,
+    vault: &Path,
+    name: &str,
+    exec: &dyn SystemExecutor,
+) -> Result<bool> {
+    let path = backup::safe_join_under(vault, &format!("tasks/{}", task_xml_safe_filename(name)?))?;
+    let expected = normalize_task_xml_to_utf16le(&fs::read(&path)?)?;
+    validate_task_xml_bytes(&expected, Some(name))?;
+    if let Some(digest) = state.task_xml_sha256.get(name)
+        && *digest != task_xml_digest(&expected)
+    {
+        bail!("计划任务 {name} 的 XML 备份已变化，已保留现场");
+    }
+    match query_task_xml(exec, name) {
+        TaskQuery::NotFound => Ok(false),
+        TaskQuery::Error(err) => bail!("{err}"),
+        TaskQuery::Exists { raw_xml } => {
+            if normalize_task_xml_to_utf16le(&raw_xml)? != expected {
+                bail!("同名计划任务 {name} 的定义与备份不同，未覆盖现有任务");
+            }
+            Ok(true)
+        }
+    }
 }
 
 fn task_xml_indicates_disabled(raw: &[u8]) -> Option<bool> {
@@ -1412,11 +1516,14 @@ fn set_ifeo_debugger_reg(exe: &str, debugger: Option<&str>) -> Result<bool> {
     } else {
         match hklm.open_subkey_with_flags(&subkey, KEY_READ | KEY_WRITE) {
             Ok(key) => {
-                let cur: Result<String, _> = key.get_value("Debugger");
-                if cur.ok().as_deref() == Some(IFEO_SILENT_STUB) {
+                let cur = match key.get_value::<String, _>("Debugger") {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                };
+                if cur == IFEO_SILENT_STUB {
+                    // 整键可能还包含由用户或产品配置的其他值。
                     key.delete_value("Debugger")?;
-                    drop(key);
-                    let _ = hklm.delete_subkey(&subkey);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -1449,8 +1556,15 @@ fn query_service_reg_key_os(svc: &str) -> Result<Option<ServiceRegInfo>> {
     let subkey = format!(r"{SERVICES_REG_BASE_KEY}\{svc}");
     match hklm.open_subkey_with_flags(&subkey, KEY_READ) {
         Ok(key) => {
-            let delete_flag = key.get_value::<u32, _>("DeleteFlag").unwrap_or(0) != 0;
-            let delayed = key.get_value::<u32, _>("DelayedAutostart").unwrap_or(0) != 0;
+            let flag = |name: &str| -> Result<bool> {
+                match key.get_value::<u32, _>(name) {
+                    Ok(v) => Ok(v != 0),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e).with_context(|| format!("读取服务 {svc} 的 {name} 失败")),
+                }
+            };
+            let delete_flag = flag("DeleteFlag")?;
+            let delayed = flag("DelayedAutostart")?;
             let start_mode = match key.get_value::<u32, _>("Start") {
                 Ok(0) => "boot".to_string(),
                 Ok(1) => "system".to_string(),
@@ -1470,13 +1584,14 @@ fn query_service_reg_key_os(svc: &str) -> Result<Option<ServiceRegInfo>> {
                 Ok(other) => bail!("无法解析服务 {svc} 注册表 Start 值: {other}"),
                 Err(_) if delete_flag => "demand".to_string(),
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("读取服务 {svc} 注册表 Start 值失败"));
+                    return Err(e).with_context(|| format!("读取服务 {svc} 注册表 Start 值失败"));
                 }
             };
-            let depends_on = key
-                .get_value::<Vec<String>, _>("DependOnService")
-                .unwrap_or_default();
+            let depends_on = match key.get_value::<Vec<String>, _>("DependOnService") {
+                Ok(deps) => deps,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e).with_context(|| format!("读取服务 {svc} 依赖失败")),
+            };
             Ok(Some(ServiceRegInfo {
                 start_mode,
                 delete_flag,
@@ -1524,8 +1639,7 @@ fn set_service_reg_start_mode_os(svc: &str, mode: &str) -> Result<()> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("清理服务 {svc} DelayedAutostart 失败"));
+                return Err(e).with_context(|| format!("清理服务 {svc} DelayedAutostart 失败"));
             }
         }
     }
@@ -1583,6 +1697,54 @@ fn remove_map_ci(map: &mut BTreeMap<String, String>, target: &str) {
     }
 }
 
+/// 只有已看到写前导入意图或待重启记录，才能认领现有服务。
+/// 返回 false 表示服务键确实不存在，可以重试导入。
+fn confirm_service_import(
+    state: &mut ServicePruneState,
+    record: &ServiceRecord,
+    exec: &dyn SystemExecutor,
+    logs: &mut Vec<String>,
+) -> Result<bool> {
+    let name = &record.name;
+    validate_safe_service_name(name)?;
+    let (loaded, running, mode) = match query_service_info(exec, name) {
+        ServiceQuery::NotFound => return Ok(false),
+        ServiceQuery::Exists {
+            start_mode,
+            was_running,
+        } => (true, was_running, start_mode),
+        ServiceQuery::RegistryOnly { start_mode } => (false, false, start_mode),
+        ServiceQuery::PendingDelete => bail!("{name} 仍待删除，请重启后再还原"),
+        ServiceQuery::Error(err) => bail!("无法确认 {name} 的恢复结果: {err}"),
+    };
+    let key = exec
+        .query_service_reg_key(name)?
+        .context("恢复期间服务键消失")?;
+    if key.delete_flag || key.start_mode != record.orig_start_mode || mode != key.start_mode {
+        bail!("服务 {name} 仍在删除或启动配置已变化，保留备份与重试记录");
+    }
+    remove_ci(&mut state.deleted_services, name);
+    state.service_records.insert(name.clone(), record.clone());
+    if loaded {
+        remove_ci(&mut state.awaiting_reboot, name);
+        if record.was_running && !running {
+            push_unique(&mut state.stopped_services, name.clone());
+        } else {
+            remove_ci(&mut state.stopped_services, name);
+        }
+        logs.push(format!(
+            "✓ [还原] 已确认 SCM 加载服务 {name} 且启动类型正确"
+        ));
+    } else {
+        push_unique(&mut state.awaiting_reboot, name.clone());
+        remove_ci(&mut state.stopped_services, name);
+        logs.push(format!(
+            "• [还原] 服务 {name} 已写回注册表，请重启 Windows 后再次还原以核验"
+        ));
+    }
+    Ok(true)
+}
+
 /// 进程异常中断重启后的写前日志对账：
 /// 对每条未提交的 `PendingOp` 查询系统/磁盘真实状态，确认操作到底有没有生效，
 /// 进而提交到状态集合（避免丢回滚记录）或清除已完成还原项（避免重复执行）。
@@ -1623,7 +1785,8 @@ fn reconcile_pending_ops(
                     | ServiceQuery::PendingDelete
                     | ServiceQuery::RegistryOnly { .. } => {}
                     ServiceQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
+                        let msg =
+                            format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
@@ -1671,7 +1834,8 @@ fn reconcile_pending_ops(
                     }
                     ServiceQuery::NotFound | ServiceQuery::PendingDelete => {}
                     ServiceQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
+                        let msg =
+                            format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
@@ -1681,6 +1845,7 @@ fn reconcile_pending_ops(
             PendingOp::DeleteService { ref service } if !files_only => {
                 match query_service_info(exec, &service.name) {
                     ServiceQuery::NotFound | ServiceQuery::PendingDelete => {
+                        remove_ci(&mut state.awaiting_reboot, &service.name);
                         push_unique(&mut state.deleted_services, service.name.clone());
                         if service.was_running {
                             push_unique(&mut state.stopped_services, service.name.clone());
@@ -1703,7 +1868,8 @@ fn reconcile_pending_ops(
                     }
                     ServiceQuery::RegistryOnly { .. } => {}
                     ServiceQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
+                        let msg =
+                            format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
@@ -1731,16 +1897,16 @@ fn reconcile_pending_ops(
                 }
             }
             PendingOp::DeleteTask { ref task } if !files_only => {
-                match query_task_xml(exec, &task.name) {
-                    TaskQuery::NotFound => {
+                match check_task_definition(state, &vault, &task.name, exec) {
+                    Ok(false) => {
                         push_unique(&mut state.deleted_tasks, task.name.clone());
                         logs.push(format!(
                             "• [崩溃对账] 检测到计划任务 {} 已被删除，已纳入回滚记录",
                             task.name
                         ));
                     }
-                    TaskQuery::Exists { .. } => {}
-                    TaskQuery::Error(e) => {
+                    Ok(true) => {}
+                    Err(e) => {
                         let msg = format!("⚠ [崩溃对账失败] 查询计划任务 {} 失败: {e}", task.name);
                         logs.push(msg.clone());
                         failures.push(msg);
@@ -1751,9 +1917,17 @@ fn reconcile_pending_ops(
             PendingOp::SetIfeo { ref exe } if !files_only => match exec.query_ifeo_debugger(exe) {
                 Ok(Some(val)) if val == IFEO_SILENT_STUB => {
                     push_unique(&mut state.ifeo_blocked_exes, exe.clone());
-                    logs.push(format!("• [崩溃对账] 检测到 IFEO 拦截 {exe} 已生效，已纳入回滚记录"));
+                    logs.push(format!(
+                        "• [崩溃对账] 检测到 IFEO 拦截 {exe} 已生效，已纳入回滚记录"
+                    ));
                 }
-                Ok(_) => {}
+                Ok(cur) if cur == find_map_ci(&state.orig_ifeo_debuggers, exe) => {}
+                Ok(_) => {
+                    let msg = format!("⚠ [崩溃对账冲突] IFEO {exe} 已被外部修改，保留原始记录");
+                    logs.push(msg.clone());
+                    failures.push(msg);
+                    still_pending.push(op);
+                }
                 Err(e) => {
                     let msg = format!("⚠ [崩溃对账失败] 查询 IFEO {exe} 失败: {e:#}");
                     logs.push(msg.clone());
@@ -1766,17 +1940,14 @@ fn reconcile_pending_ops(
                     let mut dis_os = orig.as_os_str().to_os_string();
                     dis_os.push(".disabled");
                     let dis = PathBuf::from(dis_os);
-                    match (orig.exists(), dis.exists()) {
+                    match (orig.try_exists()?, dis.try_exists()?) {
                         (true, true) => {
-                            if backup::paths_equal_recursive(&orig, &dis).unwrap_or(false) {
-                                push_unique(&mut state.renamed_disabled_files, rel_path.clone());
-                                logs.push(format!("• [崩溃对账] 检测到插件 {rel_path} 已重命名为 .disabled，已纳入回滚"));
-                            } else {
-                                let msg = format!("⚠ [崩溃对账冲突] 插件 {rel_path} 与既有 .disabled 备份同时存在且内容不一致，已保留双方文件");
-                                logs.push(msg.clone());
-                                failures.push(msg);
-                                still_pending.push(op);
-                            }
+                            let msg = format!(
+                                "⚠ [崩溃对账冲突] 插件 {rel_path} 与 .disabled 同时存在，已保留双方文件"
+                            );
+                            logs.push(msg.clone());
+                            failures.push(msg);
+                            still_pending.push(op);
                         }
                         (false, true) => {
                             push_unique(&mut state.renamed_disabled_files, rel_path.clone());
@@ -1789,13 +1960,15 @@ fn reconcile_pending_ops(
             PendingOp::MoveToVault {
                 ref rel_path,
                 is_old_version,
-            } if is_old_version || !cross_version_blocked => {
+            } if !cross_version_blocked && (!is_old_version || !files_only) => {
                 let pair_opt = if is_old_version {
-                    backup::ensure_safe_single_name(rel_path).ok().and_then(|n| {
-                        version_dir
-                            .parent()
-                            .map(|r| (r.join(&n), vault.join("old_versions").join(n)))
-                    })
+                    backup::ensure_safe_single_name(rel_path)
+                        .ok()
+                        .and_then(|n| {
+                            version_dir
+                                .parent()
+                                .map(|r| (r.join(&n), vault.join("old_versions").join(n)))
+                        })
                 } else {
                     match (
                         backup::safe_join_under(version_dir, rel_path),
@@ -1814,9 +1987,13 @@ fn reconcile_pending_ops(
                                 } else {
                                     push_unique(&mut state.vaulted_version_paths, rel_path.clone());
                                 }
-                                logs.push(format!("• [崩溃对账] 检测到 {rel_path} 已复制到保险箱，已纳入回滚"));
+                                logs.push(format!(
+                                    "• [崩溃对账] 检测到 {rel_path} 已复制到保险箱，已纳入回滚"
+                                ));
                             } else {
-                                let msg = format!("⚠ [崩溃对账冲突] 原路径与保险箱均存在 {rel_path} 且内容不一致（疑似移入前存在旧备份），已保留双方数据未覆盖");
+                                let msg = format!(
+                                    "⚠ [崩溃对账冲突] 原路径与保险箱均存在 {rel_path} 且内容不一致（疑似移入前存在旧备份），已保留双方数据未覆盖"
+                                );
                                 logs.push(msg.clone());
                                 failures.push(msg);
                                 still_pending.push(op);
@@ -1828,7 +2005,9 @@ fn reconcile_pending_ops(
                             } else {
                                 push_unique(&mut state.vaulted_version_paths, rel_path.clone());
                             }
-                            logs.push(format!("• [崩溃对账] 检测到 {rel_path} 已移入保险箱，已纳入回滚"));
+                            logs.push(format!(
+                                "• [崩溃对账] 检测到 {rel_path} 已移入保险箱，已纳入回滚"
+                            ));
                         }
                         _ => {}
                     }
@@ -1836,31 +2015,14 @@ fn reconcile_pending_ops(
             }
             // --- Revert 侧未提交对账：确认已恢复即移除待还原项，防止重试重复执行 ---
             PendingOp::RevertServiceImport { ref service } if !files_only => {
-                match query_service_info(exec, &service.name) {
-                    ServiceQuery::Exists { was_running, .. } => {
-                        remove_ci(&mut state.deleted_services, &service.name);
-                        if service.was_running && !was_running {
-                            push_unique(&mut state.stopped_services, service.name.clone());
-                        }
-                        logs.push(format!(
-                            "• [崩溃对账] 确认服务 {} 已成功导入恢复，跳过重复导入",
-                            service.name
-                        ));
-                    }
-                    ServiceQuery::RegistryOnly { .. } => {
-                        remove_ci(&mut state.deleted_services, &service.name);
-                        logs.push(format!(
-                            "• [崩溃对账] 确认服务 {} 注册表键已成功导入（待重启生效），跳过重复导入",
-                            service.name
-                        ));
-                    }
-                    ServiceQuery::NotFound | ServiceQuery::PendingDelete => {}
-                    ServiceQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 确认服务 {} 导入状态失败: {e}", service.name);
-                        logs.push(msg.clone());
-                        failures.push(msg);
-                        still_pending.push(op);
-                    }
+                if let Err(e) = confirm_service_import(state, service, exec, logs) {
+                    let msg = format!(
+                        "⚠ [崩溃对账失败] 确认服务 {} 导入状态失败: {e:#}",
+                        service.name
+                    );
+                    logs.push(msg.clone());
+                    failures.push(msg);
+                    still_pending.push(op);
                 }
             }
             PendingOp::RevertServiceConfig { ref service } if !files_only => {
@@ -1877,7 +2039,10 @@ fn reconcile_pending_ops(
                     }
                     ServiceQuery::NotFound | ServiceQuery::PendingDelete => {}
                     ServiceQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 确认服务 {} 配置状态失败: {e}", service.name);
+                        let msg = format!(
+                            "⚠ [崩溃对账失败] 确认服务 {} 配置状态失败: {e}",
+                            service.name
+                        );
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
@@ -1886,7 +2051,9 @@ fn reconcile_pending_ops(
             }
             PendingOp::RevertServiceStart { ref service } if !files_only => {
                 match query_service_info(exec, &service.name) {
-                    ServiceQuery::Exists { was_running: true, .. } => {
+                    ServiceQuery::Exists {
+                        was_running: true, ..
+                    } => {
                         remove_ci(&mut state.stopped_services, &service.name);
                         logs.push(format!(
                             "• [崩溃对账] 确认服务 {} 已恢复运行，跳过重复启动",
@@ -1900,7 +2067,8 @@ fn reconcile_pending_ops(
                     | ServiceQuery::NotFound
                     | ServiceQuery::PendingDelete => {}
                     ServiceQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 确认服务 {} 运行态失败: {e}", service.name);
+                        let msg =
+                            format!("⚠ [崩溃对账失败] 确认服务 {} 运行态失败: {e}", service.name);
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
@@ -1908,17 +2076,18 @@ fn reconcile_pending_ops(
                 }
             }
             PendingOp::RevertTaskCreate { ref task } if !files_only => {
-                match query_task_xml(exec, &task.name) {
-                    TaskQuery::Exists { .. } => {
+                match check_task_definition(state, &vault, &task.name, exec) {
+                    Ok(true) => {
                         remove_ci(&mut state.deleted_tasks, &task.name);
                         logs.push(format!(
                             "• [崩溃对账] 确认计划任务 {} 已成功重建，跳过重复创建",
                             task.name
                         ));
                     }
-                    TaskQuery::NotFound => {}
-                    TaskQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 确认计划任务 {} 状态失败: {e}", task.name);
+                    Ok(false) => {}
+                    Err(e) => {
+                        let msg =
+                            format!("⚠ [崩溃对账失败] 确认计划任务 {} 状态失败: {e}", task.name);
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
@@ -1938,18 +2107,24 @@ fn reconcile_pending_ops(
                     }
                     TaskQuery::NotFound => {}
                     TaskQuery::Error(e) => {
-                        let msg = format!("⚠ [崩溃对账失败] 确认计划任务 {} 启用态失败: {e}", task.name);
+                        let msg = format!(
+                            "⚠ [崩溃对账失败] 确认计划任务 {} 启用态失败: {e}",
+                            task.name
+                        );
                         logs.push(msg.clone());
                         failures.push(msg);
                         still_pending.push(op);
                     }
                 }
             }
-            PendingOp::RevertIfeo { ref exe } if !files_only => match exec.query_ifeo_debugger(exe) {
-                Ok(cur) if cur.as_deref() != Some(IFEO_SILENT_STUB) => {
+            PendingOp::RevertIfeo { ref exe } if !files_only => match exec.query_ifeo_debugger(exe)
+            {
+                Ok(cur) if cur == find_map_ci(&state.orig_ifeo_debuggers, exe) => {
                     remove_ci(&mut state.ifeo_blocked_exes, exe);
                     remove_map_ci(&mut state.orig_ifeo_debuggers, exe);
-                    logs.push(format!("• [崩溃对账] 确认 IFEO 拦截 {exe} 已移除，跳过重复操作"));
+                    logs.push(format!(
+                        "• [崩溃对账] 确认 IFEO 拦截 {exe} 已移除，跳过重复操作"
+                    ));
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -1971,13 +2146,15 @@ fn reconcile_pending_ops(
             PendingOp::RevertVaultRestore {
                 ref rel_path,
                 is_old_version,
-            } if is_old_version || !cross_version_blocked => {
+            } if !cross_version_blocked && (!is_old_version || !files_only) => {
                 let pair = if is_old_version {
-                    backup::ensure_safe_single_name(rel_path).ok().and_then(|n| {
-                        version_dir
-                            .parent()
-                            .map(|r| (vault.join("old_versions").join(&n), r.join(&n)))
-                    })
+                    backup::ensure_safe_single_name(rel_path)
+                        .ok()
+                        .and_then(|n| {
+                            version_dir
+                                .parent()
+                                .map(|r| (vault.join("old_versions").join(&n), r.join(&n)))
+                        })
                 } else {
                     match (
                         backup::safe_join_under(&vault.join("files"), rel_path),
@@ -2012,7 +2189,7 @@ fn reconcile_pending_ops(
 }
 
 /// 应用 B1/B2 服务与组件精简。每次应用前先对账并复原历史状态，再按分组门禁与写前日志逐项执行。
-pub fn apply(
+pub(crate) fn apply(
     version_dir: &Path,
     older_version_dirs: &[PathBuf],
     cfg: &ServiceConfig,
@@ -2037,7 +2214,7 @@ fn apply_with_io(
     store: &dyn StateStore,
 ) -> Result<Vec<String>> {
     let mut logs = Vec::new();
-    let prev = revert_with_io(version_dir, files_only, exec, store)?;
+    let prev = revert_impl(version_dir, files_only, exec, store, false)?;
     if !prev.failures.is_empty() {
         bail!(
             "复原历史服务/任务状态时出现 {} 处失败，已保留剩余状态文件供重试，本次未执行新修改：\n{}",
@@ -2074,7 +2251,11 @@ fn apply_with_io(
         for &exe in group.ifeo_exes {
             validate_safe_exe_name(exe)?;
         }
-        for &rel in group.b1_disable_files.iter().chain(group.b2_remove_paths.iter()) {
+        for &rel in group
+            .b1_disable_files
+            .iter()
+            .chain(group.b2_remove_paths.iter())
+        {
             if is_protected_rel_path(rel) {
                 bail!("安全护栏触发：拒绝操作受保护核心文件 {rel}");
             }
@@ -2114,6 +2295,9 @@ fn apply_with_io(
                                     logs.push(format!(
                                         "• [{tag}] 待重启服务 {svc} 注册表原本已禁用（保持原状，还原时不启用）"
                                     ));
+                                } else if let Some(previous) = state.service_records.get(svc) {
+                                    // B2 → B1 时尚未重启，保留首次删除前的运行态和备份引用。
+                                    queried_svcs.push((previous.clone(), true));
                                 } else {
                                     queried_svcs.push((
                                         ServiceRecord {
@@ -2128,7 +2312,10 @@ fn apply_with_io(
                             }
                             ServiceQuery::NotFound => {}
                             ServiceQuery::PendingDelete => {
-                                let msg = format!("⚠ [{tag}] 服务 {svc} 处于待删状态，已跳过分组「{}」", group.label);
+                                let msg = format!(
+                                    "⚠ [{tag}] 服务 {svc} 处于待删状态，已跳过分组「{}」",
+                                    group.label
+                                );
                                 logs.push(msg.clone());
                                 failures.push(msg);
                                 group_ok = false;
@@ -2183,7 +2370,7 @@ fn apply_with_io(
                     }
 
                     for (svc_rec, registry_only) in queried_svcs {
-                        if svc_rec.was_running {
+                        if svc_rec.was_running && !registry_only {
                             let op = PendingOp::StopService {
                                 service: svc_rec.clone(),
                             };
@@ -2198,30 +2385,29 @@ fn apply_with_io(
                                 || stop_txt.contains("1062")
                                 || stop_txt.contains("1060");
                             let post_stop = query_service_info(exec, &svc_rec.name);
-                            let still_running = matches!(
-                                post_stop,
-                                ServiceQuery::Exists {
-                                    was_running: true,
-                                    ..
-                                }
-                            );
-                            clear_pending_op(&mut state, &op);
-                            if !ignorable_stop || still_running {
+                            if !ignorable_stop
+                                || !matches!(
+                                    post_stop,
+                                    ServiceQuery::Exists {
+                                        was_running: false,
+                                        ..
+                                    }
+                                )
+                            {
                                 store.save(version_dir, &state)?;
                                 let reason = if !ignorable_stop {
                                     stop_txt
                                 } else {
-                                    "停止命令后服务仍处于运行状态".to_string()
+                                    format!("停止命令后无法确认服务已停止: {post_stop:?}")
                                 };
-                                let msg = format!(
-                                    "⚠ [{tag}] 停止服务 {} 失败: {}",
-                                    svc_rec.name, reason
-                                );
+                                let msg =
+                                    format!("⚠ [{tag}] 停止服务 {} 失败: {}", svc_rec.name, reason);
                                 logs.push(msg.clone());
                                 failures.push(msg);
                                 group_ok = false;
                                 continue;
                             }
+                            clear_pending_op(&mut state, &op);
                             push_unique(&mut state.stopped_services, svc_rec.name.clone());
                             state
                                 .service_records
@@ -2246,9 +2432,9 @@ fn apply_with_io(
                                 Err(res.combined_text())
                             }
                         };
-                        clear_pending_op(&mut state, &op);
                         match disable_res {
                             Ok(()) => {
+                                clear_pending_op(&mut state, &op);
                                 state
                                     .disabled_services
                                     .insert(svc_rec.name.clone(), svc_rec.orig_start_mode.clone());
@@ -2262,15 +2448,16 @@ fn apply_with_io(
                                         svc_rec.name
                                     ));
                                 } else {
-                                    logs.push(format!("✓ [{tag}] 已停用并禁用服务: {}", svc_rec.name));
+                                    logs.push(format!(
+                                        "✓ [{tag}] 已停用并禁用服务: {}",
+                                        svc_rec.name
+                                    ));
                                 }
                             }
                             Err(err_txt) => {
                                 store.save(version_dir, &state)?;
-                                let msg = format!(
-                                    "⚠ [{tag}] 禁用服务 {} 失败: {err_txt}",
-                                    svc_rec.name
-                                );
+                                let msg =
+                                    format!("⚠ [{tag}] 禁用服务 {} 失败: {err_txt}", svc_rec.name);
                                 logs.push(msg.clone());
                                 failures.push(msg);
                                 group_ok = false;
@@ -2316,9 +2503,13 @@ fn apply_with_io(
                                     continue;
                                 }
                             };
-                            if let Some(ref prev_val) = existing_dbg
-                                && prev_val != IFEO_SILENT_STUB
-                            {
+                            if existing_dbg.as_deref() == Some(IFEO_SILENT_STUB) {
+                                logs.push(format!(
+                                    "• [{tag}] {exe} 已有相同 IFEO 配置，保留其原有归属"
+                                ));
+                                continue;
+                            }
+                            if let Some(ref prev_val) = existing_dbg {
                                 state
                                     .orig_ifeo_debuggers
                                     .entry(exe.to_string())
@@ -2329,21 +2520,22 @@ fn apply_with_io(
                             };
                             begin_pending_op(version_dir, &mut state, store, op.clone())?;
                             let res = exec.set_ifeo_debugger(exe, Some(IFEO_SILENT_STUB));
-                            clear_pending_op(&mut state, &op);
                             match res {
                                 Ok(true) => {
+                                    clear_pending_op(&mut state, &op);
                                     push_unique(&mut state.ifeo_blocked_exes, exe.to_string());
                                     store.save(version_dir, &state)?;
                                     logs.push(format!("✓ [{tag}] 已配置 IFEO 阻止拉起: {exe}"));
                                 }
                                 Ok(false) => {
+                                    clear_pending_op(&mut state, &op);
                                     remove_map_ci(&mut state.orig_ifeo_debuggers, exe);
                                     store.save(version_dir, &state)?;
                                 }
                                 Err(err) => {
-                                    remove_map_ci(&mut state.orig_ifeo_debuggers, exe);
                                     store.save(version_dir, &state)?;
-                                    let msg = format!("⚠ [{tag}] 配置 IFEO 拦截 {exe} 失败: {err:#}");
+                                    let msg =
+                                        format!("⚠ [{tag}] 配置 IFEO 拦截 {exe} 失败: {err:#}");
                                     logs.push(msg.clone());
                                     failures.push(msg);
                                 }
@@ -2356,28 +2548,19 @@ fn apply_with_io(
                     let mut count = 0usize;
                     for &rel in group.b1_disable_files {
                         let src = backup::safe_join_under(version_dir, rel)?;
-                        if src.exists() {
+                        if src.try_exists()? {
                             backup::ensure_no_reparse_point(&src)?;
                             let mut dst_os = src.as_os_str().to_os_string();
                             dst_os.push(".disabled");
                             let dst = PathBuf::from(dst_os);
                             backup::ensure_no_reparse_point(&dst)?;
-                            if dst.exists() {
-                                if backup::paths_equal_recursive(&src, &dst)? {
-                                    fs::remove_file(&src)?;
-                                    if state.source_version.is_none() {
-                                        state.source_version = version_dir_name(version_dir);
-                                    }
-                                    push_unique(&mut state.renamed_disabled_files, rel.to_string());
-                                    store.save(version_dir, &state)?;
-                                    count += 1;
-                                } else {
-                                    let msg = format!(
-                                        "⚠ [{tag}] 停用插件 {rel} 失败：已存在内容不同的 .disabled 文件，已保留双方数据未覆盖"
-                                    );
-                                    logs.push(msg.clone());
-                                    failures.push(msg);
-                                }
+                            if dst.try_exists()? {
+                                // 即使内容相同也不能将现有的第三方文件当成本轮创建的备份。
+                                let msg = format!(
+                                    "⚠ [{tag}] 停用插件 {rel} 失败：已有 .disabled 文件，已保留双方数据未覆盖"
+                                );
+                                logs.push(msg.clone());
+                                failures.push(msg);
                                 continue;
                             }
                             if state.source_version.is_none() {
@@ -2406,7 +2589,10 @@ fn apply_with_io(
                         }
                     }
                     if count > 0 {
-                        logs.push(format!("✓ [{tag}] {}: 已停用 {count} 个动态插件", group.label));
+                        logs.push(format!(
+                            "✓ [{tag}] {}: 已停用 {count} 个动态插件",
+                            group.label
+                        ));
                     }
                 }
             }
@@ -2455,7 +2641,8 @@ fn apply_with_io(
                                 let reg_rel = format!("services/{svc}.reg");
                                 let reg_file = reg_dir.join(format!("{svc}.reg"));
                                 backup::ensure_no_reparse_point(&reg_file)?;
-                                let reg_key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
+                                let reg_key =
+                                    format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
                                 let reg_file_str = reg_file.to_string_lossy().to_string();
 
                                 let exp = exec.run(
@@ -2504,7 +2691,14 @@ fn apply_with_io(
                                 let reg_rel = format!("services/{svc}.reg");
                                 let reg_file = reg_dir.join(format!("{svc}.reg"));
                                 backup::ensure_no_reparse_point(&reg_file)?;
-                                let reg_key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
+                                if let Some(previous) = state.service_records.get(svc) {
+                                    // 未重启再次应用时，不能用临时导入的服务覆盖唯一的原始备份。
+                                    validate_reg_backup_file(&reg_file, svc)?;
+                                    verified_services.push((previous.clone(), true));
+                                    continue;
+                                }
+                                let reg_key =
+                                    format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
                                 let reg_file_str = reg_file.to_string_lossy().to_string();
 
                                 let exp = exec.run(
@@ -2571,7 +2765,9 @@ fn apply_with_io(
                                     let xml_rel = format!("tasks/{xml_fn}");
                                     let xml_path = task_dir.join(&xml_fn);
 
-                                    let normalized_xml = match normalize_task_xml_to_utf16le(&raw_xml) {
+                                    let normalized_xml = match normalize_task_xml_to_utf16le(
+                                        &raw_xml,
+                                    ) {
                                         Ok(bytes) => bytes,
                                         Err(err) => {
                                             let msg = format!(
@@ -2584,8 +2780,11 @@ fn apply_with_io(
                                             break;
                                         }
                                     };
-                                    if let Err(err) = backup::write_file_atomic(&xml_path, &normalized_xml)
-                                        .and_then(|_| validate_task_xml_file(&xml_path, Some(task)))
+                                    if let Err(err) =
+                                        backup::write_file_atomic(&xml_path, &normalized_xml)
+                                            .and_then(|_| {
+                                                validate_task_xml_file(&xml_path, Some(task))
+                                            })
                                     {
                                         let _ = fs::remove_file(&xml_path);
                                         let msg = format!(
@@ -2598,6 +2797,9 @@ fn apply_with_io(
                                         break;
                                     }
 
+                                    state
+                                        .task_xml_sha256
+                                        .insert(task.into(), task_xml_digest(&normalized_xml));
                                     verified_tasks.push(TaskRecord {
                                         name: task.to_string(),
                                         xml_backup_rel: Some(xml_rel),
@@ -2627,10 +2829,10 @@ fn apply_with_io(
                             begin_pending_op(version_dir, &mut state, store, del_op.clone())?;
                             let reg_del = exec.delete_service_reg_key(&svc_rec.name);
                             let post_q = query_service_info(exec, &svc_rec.name);
-                            clear_pending_op(&mut state, &del_op);
-
                             match (reg_del, post_q) {
                                 (Ok(()), ServiceQuery::NotFound) => {
+                                    clear_pending_op(&mut state, &del_op);
+                                    remove_ci(&mut state.awaiting_reboot, &svc_rec.name);
                                     push_unique(&mut state.deleted_services, svc_rec.name.clone());
                                     state
                                         .service_records
@@ -2642,6 +2844,7 @@ fn apply_with_io(
                                     ));
                                 }
                                 (Err(err), _) => {
+                                    // 删除可能已部分生效。保留意图与备份引用供下次对账。
                                     store.save(version_dir, &state)?;
                                     let msg = format!(
                                         "⚠ [{tag}] 清理待重启服务 {} 注册表键失败，已跳过同组文件移出: {err:#}",
@@ -2652,6 +2855,7 @@ fn apply_with_io(
                                     group_system_deleted_all = false;
                                 }
                                 (Ok(()), other) => {
+                                    // 查询失败、待删均不是删除失败的证据，不能提前销账。
                                     store.save(version_dir, &state)?;
                                     let msg = format!(
                                         "⚠ [{tag}] 清理待重启服务 {} 注册表键后状态仍异常 ({other:?})，已跳过同组文件移出",
@@ -2698,13 +2902,10 @@ fn apply_with_io(
                         begin_pending_op(version_dir, &mut state, store, del_op.clone())?;
                         let del = exec.run(SystemTool::Sc, &["delete", &svc_rec.name]);
                         let del_msg = del.combined_text();
-                        let mut post_q = wait_service_deleted(exec, &svc_rec.name, del.ok);
-                        if matches!(post_q, ServiceQuery::RegistryOnly { .. })
-                            && exec.delete_service_reg_key(&svc_rec.name).is_ok()
-                        {
-                            post_q = query_service_info(exec, &svc_rec.name);
+                        let post_q = wait_service_deleted(exec, &svc_rec.name, del.ok);
+                        if !matches!(post_q, ServiceQuery::Error(_)) {
+                            clear_pending_op(&mut state, &del_op);
                         }
-                        clear_pending_op(&mut state, &del_op);
 
                         match post_q {
                             ServiceQuery::NotFound => {
@@ -2733,7 +2934,8 @@ fn apply_with_io(
                                 group_system_deleted_all = false;
                             }
                             ServiceQuery::Exists { .. } | ServiceQuery::RegistryOnly { .. } => {
-                                if del.ok || del.exit_code == Some(1072) || del_msg.contains("1072") {
+                                if del.ok || del.exit_code == Some(1072) || del_msg.contains("1072")
+                                {
                                     // Windows DeleteService 返回成功但句柄仍被占用 -> 标记待删，仍视为未实际删除
                                     push_unique(&mut state.deleted_services, svc_rec.name.clone());
                                     state
@@ -2759,12 +2961,6 @@ fn apply_with_io(
                                 group_system_deleted_all = false;
                             }
                             ServiceQuery::Error(err) => {
-                                if del.ok {
-                                    push_unique(&mut state.deleted_services, svc_rec.name.clone());
-                                    state
-                                        .service_records
-                                        .insert(svc_rec.name.clone(), svc_rec.clone());
-                                }
                                 store.save(version_dir, &state)?;
                                 let msg = format!(
                                     "⚠ [{tag}] 无法确认服务 {} 删除后状态，已跳过同组文件移出: {err}",
@@ -2778,6 +2974,25 @@ fn apply_with_io(
                     }
 
                     for task_rec in verified_tasks {
+                        match check_task_definition(&state, &vault, &task_rec.name, exec) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                failures.push(format!(
+                                    "⚠ [{tag}] 计划任务 {} 在备份后消失，已跳过同组文件移出",
+                                    task_rec.name
+                                ));
+                                group_system_deleted_all = false;
+                                continue;
+                            }
+                            Err(err) => {
+                                failures.push(format!(
+                                    "⚠ [{tag}] 删除前核验计划任务 {} 失败: {err:#}",
+                                    task_rec.name
+                                ));
+                                group_system_deleted_all = false;
+                                continue;
+                            }
+                        }
                         let del_op = PendingOp::DeleteTask {
                             task: task_rec.clone(),
                         };
@@ -2787,10 +3002,9 @@ fn apply_with_io(
                             &["/Delete", "/TN", &task_rec.name, "/F"],
                         );
                         let post_q = query_task_xml(exec, &task_rec.name);
-                        clear_pending_op(&mut state, &del_op);
-
                         match post_q {
                             TaskQuery::NotFound => {
+                                clear_pending_op(&mut state, &del_op);
                                 push_unique(&mut state.deleted_tasks, task_rec.name.clone());
                                 store.save(version_dir, &state)?;
                                 logs.push(format!(
@@ -2810,9 +3024,6 @@ fn apply_with_io(
                                 group_system_deleted_all = false;
                             }
                             TaskQuery::Error(err) => {
-                                if del.ok {
-                                    push_unique(&mut state.deleted_tasks, task_rec.name.clone());
-                                }
                                 store.save(version_dir, &state)?;
                                 let msg = format!(
                                     "⚠ [{tag}] 无法确认计划任务 {} 删除后状态，已跳过同组文件移出: {err}",
@@ -2837,7 +3048,7 @@ fn apply_with_io(
                 // 跳过不可逆 pnputil 驱动包卸载（待后续纳入 oem#.inf 导出与验证重装回滚）
                 if !files_only && !group.driver_infs.is_empty() {
                     logs.push(format!(
-                        "• [{tag}] 分组「{}」为保证 100% 可回滚，已跳过不可逆驱动存储卸载（已通过服务卸载与组件隔离停用）",
+                        "• [{tag}] 分组「{}」已保留驱动存储中的安装包，跳过不可逆卸载",
                         group.label
                     ));
                 }
@@ -2891,25 +3102,15 @@ fn apply_with_io(
         }
     }
 
-    // B2 清理旧版本目录（如 5.3.2.401）：在前置 revert_with_io 之后动态重扫父目录，
-    // 防止多次连续应用时把刚从保险箱恢复出来的旧版本目录遗留在根目录。
-    if cfg.disk_cleanup == ServiceMode::RemoveB2 {
-        let mut effective_older_dirs = older_version_dirs.to_vec();
-        if let Some(parent) = version_dir.parent()
-            && let Ok((latest, detected_older)) = crate::infra::process::detect_versions(parent)
-            && latest == version_dir
-        {
-            for dir in detected_older {
-                if !effective_older_dirs.contains(&dir) {
-                    effective_older_dirs.push(dir);
-                }
-            }
-        }
-        for old_dir in &effective_older_dirs {
+    // 只处理显式授权的、同属已核实安装根的旧版本。禁止通过复扫扩大范围。
+    if !files_only && cfg.disk_cleanup == ServiceMode::RemoveB2 {
+        for old_dir in older_version_dirs {
+            crate::infra::process::verify_older_version(version_dir, old_dir)?;
             if let Some(name) = old_dir.file_name().and_then(|n| n.to_str()) {
-                let safe_name = backup::ensure_safe_single_name(name)?;
+                backup::ensure_safe_single_name(name)?;
                 backup::ensure_trusted_vault_dir(&vault)?;
-                let vdst = vault.join("old_versions").join(&safe_name);
+                let vdst = backup::safe_join_under(&vault.join("old_versions"), name)?;
+                state.source_version = version_dir_name(version_dir);
                 let op = PendingOp::MoveToVault {
                     rel_path: name.to_string(),
                     is_old_version: true,
@@ -2943,7 +3144,7 @@ fn apply_with_io(
 
     if !failures.is_empty() {
         bail!(
-            "部分服务/任务/文件操作失败（失败的 B2 分组未执行同组文件移出，所有已生效变更均已落盘支持完整回滚）：\n{}",
+            "部分服务/任务/文件操作失败（失败的 B2 分组未执行同组文件移出，请保留备份并核对状态后重试）：\n{}",
             failures.join("\n")
         );
     }
@@ -2953,7 +3154,8 @@ fn apply_with_io(
 
 /// 完整还原 B1/B2 对服务、计划任务、IFEO 和文件所做的全部操作。
 /// 若有任意恢复项失败，将保留失败项于 `service_prune_state.json` 中供用户重试并返回错误。
-pub fn revert(version_dir: &Path, files_only: bool) -> Result<Vec<String>> {
+#[cfg(test)]
+fn revert(version_dir: &Path, files_only: bool) -> Result<Vec<String>> {
     let outcome = revert_detailed(version_dir, files_only)?;
     if !outcome.failures.is_empty() {
         bail!(
@@ -2966,8 +3168,13 @@ pub fn revert(version_dir: &Path, files_only: bool) -> Result<Vec<String>> {
     Ok(outcome.logs)
 }
 
-pub fn revert_detailed(version_dir: &Path, files_only: bool) -> Result<RevertOutcome> {
-    revert_with_io(version_dir, files_only, &RealSystemExecutor, &DiskStateStore)
+pub(crate) fn revert_detailed(version_dir: &Path, files_only: bool) -> Result<RevertOutcome> {
+    revert_with_io(
+        version_dir,
+        files_only,
+        &RealSystemExecutor,
+        &DiskStateStore,
+    )
 }
 
 fn revert_with_io(
@@ -2975,6 +3182,16 @@ fn revert_with_io(
     files_only: bool,
     exec: &dyn SystemExecutor,
     store: &dyn StateStore,
+) -> Result<RevertOutcome> {
+    revert_impl(version_dir, files_only, exec, store, !files_only)
+}
+
+fn revert_impl(
+    version_dir: &Path,
+    files_only: bool,
+    exec: &dyn SystemExecutor,
+    store: &dyn StateStore,
+    restore_old: bool,
 ) -> Result<RevertOutcome> {
     let vault = backup::vault_root_for(version_dir);
     let state_path = state_file_path(&vault);
@@ -3072,8 +3289,11 @@ fn revert_with_io(
         }
     }
 
-    // 2. 恢复旧版本目录
-    if let Some(root) = version_dir.parent() {
+    // 切换配置和离线操作均保留隔离的旧版，仅显式完整还原才恢复。
+    if restore_old
+        && cross_version_err.is_none()
+        && let Some(root) = version_dir.parent()
+    {
         let old_dirs = state.vaulted_old_versions.clone();
         for old_name in old_dirs {
             let safe_name = match backup::ensure_safe_single_name(&old_name) {
@@ -3085,7 +3305,7 @@ fn revert_with_io(
                     continue;
                 }
             };
-            let vsrc = vault.join("old_versions").join(&safe_name);
+            let vsrc = backup::safe_join_under(&vault.join("old_versions"), &old_name)?;
             let dst = root.join(&safe_name);
             if !vsrc.exists() && dst.exists() {
                 remove_ci(&mut state.vaulted_old_versions, &old_name);
@@ -3143,12 +3363,12 @@ fn revert_with_io(
             let mut dis_os = orig.as_os_str().to_os_string();
             dis_os.push(".disabled");
             let dis = PathBuf::from(dis_os);
-            if orig.exists() && !dis.exists() {
+            if orig.try_exists()? && !dis.try_exists()? {
                 remove_ci(&mut state.renamed_disabled_files, &rel);
                 store.save(version_dir, &state)?;
                 continue;
             }
-            if !dis.exists() {
+            if !dis.try_exists()? {
                 let msg = format!("⚠ [还原失败] 未找到 .disabled 插件文件: {rel}");
                 logs.push(msg.clone());
                 failures.push(msg);
@@ -3156,27 +3376,10 @@ fn revert_with_io(
             }
             backup::ensure_no_reparse_point(&dis)?;
             backup::ensure_no_reparse_point(&orig)?;
-            if orig.exists() {
-                match backup::paths_equal_recursive(&dis, &orig) {
-                    Ok(true) => {
-                        fs::remove_file(&dis)?;
-                        remove_ci(&mut state.renamed_disabled_files, &rel);
-                        store.save(version_dir, &state)?;
-                        logs.push(format!("• [还原] 插件 {rel} 与 .disabled 内容一致，已清理冗余备份"));
-                    }
-                    Ok(false) => {
-                        let msg = format!(
-                            "⚠ [还原失败] 插件 {rel} 已存在且与 .disabled 内容不一致，已拒绝覆盖并保留双方文件"
-                        );
-                        logs.push(msg.clone());
-                        failures.push(msg);
-                    }
-                    Err(err) => {
-                        let msg = format!("⚠ [还原失败] 比对插件 {rel} 失败: {err:#}");
-                        logs.push(msg.clone());
-                        failures.push(msg);
-                    }
-                }
+            if orig.try_exists()? {
+                let msg = format!("⚠ [还原冲突] 插件 {rel} 与 .disabled 同时存在，已保留双方文件");
+                logs.push(msg.clone());
+                failures.push(msg);
                 continue;
             }
             let op = PendingOp::RevertPluginRename {
@@ -3222,15 +3425,21 @@ fn revert_with_io(
             begin_pending_op(version_dir, &mut state, store, op.clone())?;
             let res = (|| -> Result<bool> {
                 let cur = exec.query_ifeo_debugger(&exe)?;
-                if cur.as_deref() == Some(IFEO_SILENT_STUB) {
-                    exec.set_ifeo_debugger(&exe, orig_dbg.as_deref())
-                } else {
-                    Ok(false)
+                if cur == orig_dbg {
+                    return Ok(false);
                 }
+                if cur.as_deref() != Some(IFEO_SILENT_STUB) {
+                    bail!("IFEO 已被外部修改，保留当前设置和原值记录");
+                }
+                exec.set_ifeo_debugger(&exe, orig_dbg.as_deref())?;
+                if exec.query_ifeo_debugger(&exe)? != orig_dbg {
+                    bail!("无法确认原有 IFEO 配置已恢复");
+                }
+                Ok(true)
             })();
-            clear_pending_op(&mut state, &op);
             match res {
                 Ok(restored) => {
+                    clear_pending_op(&mut state, &op);
                     remove_ci(&mut state.ifeo_blocked_exes, &exe);
                     remove_map_ci(&mut state.orig_ifeo_debuggers, &exe);
                     store.save(version_dir, &state)?;
@@ -3266,43 +3475,65 @@ fn revert_with_io(
                 failures.push(msg);
                 continue;
             }
-            let svc_rec = state
-                .service_records
-                .get(&svc)
-                .cloned()
-                .unwrap_or_else(|| ServiceRecord {
-                    name: svc.clone(),
-                    orig_start_mode: orig_mode.clone(),
-                    was_running: false,
-                    reg_backup_rel: None,
-                });
+            let svc_rec =
+                state
+                    .service_records
+                    .get(&svc)
+                    .cloned()
+                    .unwrap_or_else(|| ServiceRecord {
+                        name: svc.clone(),
+                        orig_start_mode: orig_mode.clone(),
+                        was_running: false,
+                        reg_backup_rel: None,
+                    });
             let op = PendingOp::RevertServiceConfig {
                 service: svc_rec.clone(),
             };
-            begin_pending_op(version_dir, &mut state, store, op.clone())?;
-            let res = exec.run(SystemTool::Sc, &["config", &svc, "start=", &orig_mode]);
-            let restore_res: Result<bool, String> = if res.ok {
-                Ok(false)
-            } else {
-                let txt = res.combined_text();
-                let is_1060 = res.exit_code == Some(1060)
-                    || (!is_access_denied_text(&txt) && txt.contains("1060"));
-                if is_1060
-                    && matches!(exec.query_service_reg_key(&svc), Ok(Some(_)))
+            if svc_rec.name != svc || svc_rec.orig_start_mode != orig_mode {
+                failures.push(format!(
+                    "⚠ [还原冲突] 服务 {svc} 的原始配置记录不一致，未做修改"
+                ));
+                continue;
+            }
+            let registry_only = match query_service_info(exec, &svc) {
+                ServiceQuery::Exists { start_mode, .. }
+                | ServiceQuery::RegistryOnly { start_mode }
+                    if start_mode == orig_mode =>
                 {
-                    exec.set_service_reg_start_mode(&svc, &orig_mode)
-                        .map(|()| true)
-                        .map_err(|e| format!("{e:#}"))
-                } else {
-                    Err(txt)
-                }
-            };
-            clear_pending_op(&mut state, &op);
-            match restore_res {
-                Ok(used_reg) => {
                     remove_map_ci(&mut state.disabled_services, &svc);
                     store.save(version_dir, &state)?;
-                    if used_reg {
+                    continue;
+                }
+                ServiceQuery::Exists { start_mode, .. } if start_mode == "disabled" => false,
+                ServiceQuery::RegistryOnly { start_mode } if start_mode == "disabled" => true,
+                current => {
+                    failures.push(format!("⚠ [还原冲突] 不能确认服务 {svc} 仍处于本工具禁用的状态，已保留当前配置: {current:?}"));
+                    continue;
+                }
+            };
+            begin_pending_op(version_dir, &mut state, store, op.clone())?;
+            let restore_res = if registry_only {
+                exec.set_service_reg_start_mode(&svc, &orig_mode)
+                    .map_err(|e| format!("{e:#}"))
+            } else {
+                let res = exec.run(SystemTool::Sc, &["config", &svc, "start=", &orig_mode]);
+                res.ok.then_some(()).ok_or_else(|| res.combined_text())
+            };
+            let restore_res = restore_res.and_then(|()| match query_service_info(exec, &svc) {
+                ServiceQuery::Exists { start_mode, .. }
+                | ServiceQuery::RegistryOnly { start_mode }
+                    if start_mode == orig_mode =>
+                {
+                    Ok(())
+                }
+                current => Err(format!("未能确认启动类型已恢复: {current:?}")),
+            });
+            match restore_res {
+                Ok(()) => {
+                    clear_pending_op(&mut state, &op);
+                    remove_map_ci(&mut state.disabled_services, &svc);
+                    store.save(version_dir, &state)?;
+                    if registry_only {
                         logs.push(format!(
                             "✓ [还原] 已通过注册表恢复待重启服务启动类型: {svc} ({orig_mode})"
                         ));
@@ -3319,9 +3550,30 @@ fn revert_with_io(
             }
         }
 
-        // 6. 从 .reg 备份重建 B2 删除的服务（严格全节头校验后导入）
-        let mut freshly_imported_svcs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        // 6. 先核验此前导入、尚未重启的服务。切换 B1 时要等启动模式恢复后再核验。
+        for svc in state.awaiting_reboot.clone() {
+            if state.disabled_services.contains_key(&svc) {
+                continue;
+            }
+            let Some(record) = state
+                .service_records
+                .get(&svc)
+                .cloned()
+                .filter(|rec| rec.name == svc)
+            else {
+                failures.push(format!("⚠ [还原失败] 缺少服务 {svc} 的待重启记录"));
+                continue;
+            };
+            match confirm_service_import(&mut state, &record, exec, &mut logs) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // 重启后键不复存在，保留恢复依据并重新走严格导入流程。
+                    remove_ci(&mut state.awaiting_reboot, &svc);
+                    push_unique(&mut state.deleted_services, svc);
+                }
+                Err(err) => failures.push(format!("⚠ [还原失败] {err:#}")),
+            }
+        }
         let del_svcs = state.deleted_services.clone();
         for svc in del_svcs {
             if let Err(err) = validate_safe_service_name(&svc) {
@@ -3330,42 +3582,85 @@ fn revert_with_io(
                 failures.push(msg);
                 continue;
             }
-            let reg_file = vault.join("services").join(format!("{svc}.reg"));
+            if state.pending_ops.iter().any(|op| {
+                matches!(op,
+                PendingOp::RevertServiceImport { service } if service.name == svc)
+            }) {
+                continue;
+            }
+            match query_service_info(exec, &svc) {
+                ServiceQuery::NotFound => {}
+                ServiceQuery::PendingDelete => {
+                    failures.push(format!("⚠ [还原等待] 服务 {svc} 仍待删除，请重启后再还原"));
+                    continue;
+                }
+                ServiceQuery::Error(err) => {
+                    failures.push(format!(
+                        "⚠ [还原失败] 无法确认服务 {svc} 状态，未导入备份: {err}"
+                    ));
+                    continue;
+                }
+                _ => {
+                    failures.push(format!(
+                        "⚠ [还原冲突] 同名服务 {svc} 已存在，未覆盖现有配置"
+                    ));
+                    continue;
+                }
+            }
+            let reg_file = backup::safe_join_under(&vault, &format!("services/{svc}.reg"))?;
             if !reg_file.is_file() {
-                let msg = format!("⚠ [还原失败] 缺少服务注册表备份文件: {}", reg_file.display());
+                let msg = format!(
+                    "⚠ [还原失败] 缺少服务注册表备份文件: {}",
+                    reg_file.display()
+                );
                 logs.push(msg.clone());
                 failures.push(msg);
                 continue;
             }
-            if let Err(err) = validate_reg_backup_file(&reg_file, &svc) {
-                let msg = format!("⚠ [还原失败] 服务 {svc} 的 .reg 备份安全校验失败: {err:#}");
-                logs.push(msg.clone());
-                failures.push(msg);
-                continue;
-            }
-            let svc_rec = state
-                .service_records
-                .get(&svc)
-                .cloned()
-                .unwrap_or_else(|| ServiceRecord {
-                    name: svc.clone(),
-                    orig_start_mode: "demand".into(),
-                    was_running: false,
-                    reg_backup_rel: Some(format!("services/{svc}.reg")),
-                });
+            let backup_mode = match validated_reg_start_mode(&reg_file, &svc) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    let msg = format!("⚠ [还原失败] 服务 {svc} 的 .reg 备份安全校验失败: {err:#}");
+                    logs.push(msg.clone());
+                    failures.push(msg);
+                    continue;
+                }
+            };
+            let svc_rec =
+                state
+                    .service_records
+                    .get(&svc)
+                    .cloned()
+                    .unwrap_or_else(|| ServiceRecord {
+                        name: svc.clone(),
+                        orig_start_mode: backup_mode.into(),
+                        was_running: state
+                            .stopped_services
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&svc)),
+                        reg_backup_rel: Some(format!("services/{svc}.reg")),
+                    });
             let op = PendingOp::RevertServiceImport {
                 service: svc_rec.clone(),
             };
+            if svc_rec.name != svc || svc_rec.orig_start_mode != backup_mode {
+                failures.push(format!(
+                    "⚠ [还原冲突] 服务 {svc} 的原始记录无效，未导入备份"
+                ));
+                continue;
+            }
             begin_pending_op(version_dir, &mut state, store, op.clone())?;
             let s = reg_file.to_string_lossy().to_string();
             let res = exec.run(SystemTool::Reg, &["import", &s]);
-            clear_pending_op(&mut state, &op);
             if res.ok {
-                remove_ci(&mut state.deleted_services, &svc);
-                freshly_imported_svcs.insert(svc.to_ascii_lowercase());
+                match confirm_service_import(&mut state, &svc_rec, exec, &mut logs) {
+                    Ok(true) => clear_pending_op(&mut state, &op),
+                    Ok(false) => failures.push(format!("⚠ [还原失败] 导入后仍找不到服务 {svc}")),
+                    Err(err) => failures.push(format!("⚠ [还原失败] {err:#}")),
+                }
                 store.save(version_dir, &state)?;
-                logs.push(format!("✓ [还原] 已从 .reg 重建服务注册表（重启生效）: {svc}"));
             } else {
+                clear_pending_op(&mut state, &op);
                 store.save(version_dir, &state)?;
                 let msg = format!(
                     "⚠ [还原失败] 导入服务注册表 {svc} 失败: {}",
@@ -3411,6 +3706,12 @@ fn revert_with_io(
 
         let del_tasks = state.deleted_tasks.clone();
         for task in del_tasks {
+            if state.pending_ops.iter().any(|op| {
+                matches!(op,
+                PendingOp::RevertTaskCreate { task: rec } if rec.name == task)
+            }) {
+                continue;
+            }
             let xml_fn = match task_xml_safe_filename(&task) {
                 Ok(n) => n,
                 Err(err) => {
@@ -3420,7 +3721,7 @@ fn revert_with_io(
                     continue;
                 }
             };
-            let xml_path = vault.join("tasks").join(&xml_fn);
+            let xml_path = backup::safe_join_under(&vault, &format!("tasks/{xml_fn}"))?;
             if !xml_path.is_file() {
                 let msg = format!(
                     "⚠ [还原失败] 缺少计划任务 XML 备份文件: {}",
@@ -3442,6 +3743,19 @@ fn revert_with_io(
                     continue;
                 }
             }
+            match check_task_definition(&state, &vault, &task, exec) {
+                Ok(false) => {}
+                Ok(true) => {
+                    remove_ci(&mut state.deleted_tasks, &task);
+                    store.save(version_dir, &state)?;
+                    logs.push(format!("✓ [还原] 计划任务 {task} 已与备份一致，跳过重建"));
+                    continue;
+                }
+                Err(err) => {
+                    failures.push(format!("⚠ [还原冲突] 无法恢复计划任务 {task}: {err:#}"));
+                    continue;
+                }
+            }
             let op = PendingOp::RevertTaskCreate {
                 task: TaskRecord {
                     name: task.clone(),
@@ -3450,24 +3764,25 @@ fn revert_with_io(
             };
             begin_pending_op(version_dir, &mut state, store, op.clone())?;
             let x = xml_path.to_string_lossy().to_string();
-            let res = exec.run(
-                SystemTool::Schtasks,
-                &["/Create", "/TN", &task, "/XML", &x, "/F"],
-            );
-            clear_pending_op(&mut state, &op);
-            if res.ok && matches!(query_task_xml(exec, &task), TaskQuery::Exists { .. }) {
-                remove_ci(&mut state.deleted_tasks, &task);
-                store.save(version_dir, &state)?;
-                logs.push(format!("✓ [还原] 已重建并确认计划任务: {task}"));
-            } else {
-                store.save(version_dir, &state)?;
-                let msg = format!(
-                    "⚠ [还原失败] 重建计划任务 {task} 失败: {}",
-                    res.combined_text()
-                );
-                logs.push(msg.clone());
-                failures.push(msg);
+            let res = exec.run(SystemTool::Schtasks, &["/Create", "/TN", &task, "/XML", &x]);
+            match check_task_definition(&state, &vault, &task, exec) {
+                Ok(true) => {
+                    clear_pending_op(&mut state, &op);
+                    remove_ci(&mut state.deleted_tasks, &task);
+                    logs.push(format!("✓ [还原] 已重建并确认计划任务: {task}"));
+                }
+                Ok(false) => {
+                    clear_pending_op(&mut state, &op);
+                    failures.push(format!(
+                        "⚠ [还原失败] 未找到重建的计划任务 {task}: {}",
+                        res.combined_text()
+                    ));
+                }
+                Err(err) => failures.push(format!(
+                    "⚠ [还原失败] 核验重建的计划任务 {task} 失败: {err:#}"
+                )),
             }
+            store.save(version_dir, &state)?;
         }
 
         // 8. 恢复被本工具停止且原先处于运行态的服务
@@ -3479,45 +3794,68 @@ fn revert_with_io(
                 failures.push(msg);
                 continue;
             }
-            // 若该服务仍在 deleted_services 中（导入尚未成功），等待下次重试
+            // 配置仍未恢复或存在归属冲突时，禁止启动未知的服务。
             if state
                 .deleted_services
                 .iter()
+                .chain(state.awaiting_reboot.iter())
+                .chain(state.disabled_services.keys())
                 .any(|s| s.eq_ignore_ascii_case(&svc))
             {
                 continue;
             }
-            let svc_rec = state
-                .service_records
-                .get(&svc)
-                .cloned()
-                .unwrap_or_else(|| ServiceRecord {
-                    name: svc.clone(),
-                    orig_start_mode: "auto".into(),
-                    was_running: true,
-                    reg_backup_rel: None,
-                });
+            let svc_rec =
+                state
+                    .service_records
+                    .get(&svc)
+                    .cloned()
+                    .unwrap_or_else(|| ServiceRecord {
+                        name: svc.clone(),
+                        orig_start_mode: "auto".into(),
+                        was_running: true,
+                        reg_backup_rel: None,
+                    });
             let op = PendingOp::RevertServiceStart {
                 service: svc_rec.clone(),
             };
+            match query_service_info(exec, &svc) {
+                ServiceQuery::Exists {
+                    was_running: true, ..
+                } => {
+                    remove_ci(&mut state.stopped_services, &svc);
+                    store.save(version_dir, &state)?;
+                    continue;
+                }
+                ServiceQuery::Exists { start_mode, .. }
+                    if start_mode != "disabled"
+                        && svc_rec.name == svc
+                        && svc_rec.was_running
+                        && (!state.service_records.contains_key(&svc)
+                            || start_mode == svc_rec.orig_start_mode) => {}
+                current => {
+                    failures.push(format!(
+                        "⚠ [还原冲突] 无法确认服务 {svc} 配置，未启动: {current:?}"
+                    ));
+                    continue;
+                }
+            }
             begin_pending_op(version_dir, &mut state, store, op.clone())?;
             let res = exec.run(SystemTool::Sc, &["start", &svc]);
             let txt = res.combined_text();
             clear_pending_op(&mut state, &op);
 
-            // 1056 = 服务已在运行；对刚通过 reg import 重建的服务，SCM 需重启加载（1060）
-            if res.ok || res.exit_code == Some(1056) || txt.contains("1056") {
-                remove_ci(&mut state.stopped_services, &svc);
-                store.save(version_dir, &state)?;
-                logs.push(format!("✓ [还原] 已重新启动服务: {svc}"));
-            } else if freshly_imported_svcs.contains(&svc.to_ascii_lowercase())
-                && (res.exit_code == Some(1060) || txt.contains("1060"))
+            if (res.ok || res.exit_code == Some(1056) || txt.contains("1056"))
+                && matches!(
+                    query_service_info(exec, &svc),
+                    ServiceQuery::Exists {
+                        was_running: true,
+                        ..
+                    }
+                )
             {
                 remove_ci(&mut state.stopped_services, &svc);
                 store.save(version_dir, &state)?;
-                logs.push(format!(
-                    "• [还原] 服务 {svc} 已通过注册表重建，重启 Windows 后将恢复运行"
-                ));
+                logs.push(format!("✓ [还原] 已重新启动服务: {svc}"));
             } else {
                 store.save(version_dir, &state)?;
                 let msg = format!("⚠ [还原失败] 重新启动服务 {svc} 失败: {txt}");
@@ -3537,68 +3875,11 @@ fn revert_with_io(
     })
 }
 
-/// 彻底清空隔离保险箱以释放全部磁盘空间（不可逆，由用户显式触发）。
-///
-/// 清理 `files/` 与 `old_versions/` 的同时，将状态文件中的 `vaulted_*` 条目迁移到 `purged_*`
-/// 审计记录并清空活跃待还原列表，避免后续应用或还原因缺失已清空的备份而被阻断。
-pub fn purge_vault(version_dir: &Path) -> Result<Vec<String>> {
-    let vault = backup::vault_root_for(version_dir);
-    if !vault.exists() {
-        return Ok(vec!["• 隔离保险箱为空，无需清理".into()]);
-    }
-    backup::ensure_no_reparse_point(&vault)?;
+pub(crate) use purge::execute as execute_purge;
 
-    // 删除任何备份文件之前，先严格解析状态文件并校验重解析点；解析失败则零删除直接中止。
-    let state_path = state_file_path(&vault);
-    let mut parsed_state = if state_path.exists() || fs::symlink_metadata(&state_path).is_ok() {
-        Some(load_state_strict(&state_path)?)
-    } else {
-        None
-    };
-
-    let files_dir = vault.join("files");
-    let old_dir = vault.join("old_versions");
-    for d in [&files_dir, &old_dir] {
-        if d.exists() || fs::symlink_metadata(d).is_ok() {
-            backup::ensure_no_reparse_point(d)?;
-        }
-    }
-
-    let mut logs = Vec::new();
-    for d in [files_dir, old_dir] {
-        if d.exists() {
-            fs::remove_dir_all(&d)?;
-            logs.push(format!("✓ 已永久清空保险箱目录释放空间: {}", d.display()));
-        }
-    }
-
-    if let Some(ref mut state) = parsed_state {
-        let cleared_count = state.vaulted_version_paths.len() + state.vaulted_old_versions.len();
-        for rel in std::mem::take(&mut state.vaulted_version_paths) {
-            push_unique(&mut state.purged_version_paths, rel);
-        }
-        for old in std::mem::take(&mut state.vaulted_old_versions) {
-            push_unique(&mut state.purged_old_versions, old);
-        }
-        state.pending_ops.retain(|op| {
-            !matches!(
-                op,
-                PendingOp::MoveToVault { .. } | PendingOp::RevertVaultRestore { .. }
-            )
-        });
-        state.prune_unused_records();
-        save_state_to_disk(version_dir, state)?;
-        if cleared_count > 0 {
-            logs.push(format!(
-                "✓ 已将 {cleared_count} 项已清空的保险箱文件标记为永久清理（对应文件不再支持本地还原，但不影响后续再次应用与服务还原）"
-            ));
-        }
-    }
-
-    if logs.is_empty() {
-        logs.push("• 隔离保险箱本就为空，无需清理".into());
-    }
-    Ok(logs)
+#[cfg(test)]
+fn purge_vault(version_dir: &Path) -> Result<Vec<String>> {
+    execute_purge(&preview_purge(version_dir)?)
 }
 
 /// 核心互联服务 `micont_service`（XiaoMi Continuity Service / Lyra 引擎）健康状态。
@@ -3688,8 +3969,14 @@ impl MicontHealth {
                 "异常 · 服务未安装 (1060，官方 60s 安装超时自删已知 Bug，建议一键修复)".into()
             }
             Self::MarkedForDelete { running } => {
-                let st = if *running { "当前虽在运行" } else { "当前已停止" };
-                format!("危险 · 服务被标为待删（DeleteFlag=1，{st}，下次关机重启后将消失，建议立即修复）")
+                let st = if *running {
+                    "当前虽在运行"
+                } else {
+                    "当前已停止"
+                };
+                format!(
+                    "危险 · 服务被标为待删（DeleteFlag=1，{st}，下次关机重启后将消失，建议立即修复）"
+                )
             }
             Self::PendingReboot { start_mode } => {
                 format!("待重启 · 注册表键已存在（{start_mode}），需重启电脑使 SCM 加载")
@@ -3705,28 +3992,23 @@ pub fn detect_micont_health() -> MicontHealth {
 }
 
 fn detect_micont_health_with_io(exec: &dyn SystemExecutor) -> MicontHealth {
-    let reg_info = exec.query_service_reg_key(MICONT_SERVICE_NAME);
+    let reg_info = match exec.query_service_reg_key(MICONT_SERVICE_NAME) {
+        Ok(info) => info,
+        Err(e) => return MicontHealth::Unknown(format!("读取互联服务注册表失败: {e:#}")),
+    };
     let depends_mi_service = reg_info
         .as_ref()
-        .ok()
-        .and_then(|opt| opt.as_ref())
         .map(|info| {
             info.depends_on
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(MICONT_DEPEND_SERVICE))
         })
         .unwrap_or(false);
-    let reg_delete_flag = reg_info
-        .as_ref()
-        .ok()
-        .and_then(|opt| opt.as_ref())
-        .map(|info| info.delete_flag)
-        .unwrap_or(false);
-    let mi_service_usable = matches!(
-        query_service_info(exec, MICONT_DEPEND_SERVICE),
-        ServiceQuery::Exists { start_mode, .. } | ServiceQuery::RegistryOnly { start_mode }
-            if start_mode != "disabled"
-    );
+    let reg_delete_flag = reg_info.is_some_and(|info| info.delete_flag);
+    let mi_service_usable = match check_mi_service_dependency(exec) {
+        Ok((usable, _)) => usable,
+        Err(e) => return MicontHealth::Unknown(format!("{e:#}")),
+    };
 
     match query_service_info(exec, MICONT_SERVICE_NAME) {
         ServiceQuery::Exists {
@@ -3761,13 +4043,33 @@ fn detect_micont_health_with_io(exec: &dyn SystemExecutor) -> MicontHealth {
     }
 }
 
+/// 返回（可作为依赖、已禁用）。查询不确定或正等待重启时禁止改写现有依赖。
+fn check_mi_service_dependency(exec: &dyn SystemExecutor) -> Result<(bool, bool)> {
+    match query_service_info(exec, MICONT_DEPEND_SERVICE) {
+        ServiceQuery::Exists { start_mode, .. } => {
+            let reg = exec
+                .query_service_reg_key(MICONT_DEPEND_SERVICE)?
+                .context("MiService 已注册但无法确认注册表状态")?;
+            if reg.delete_flag || (reg.start_mode == "disabled") != (start_mode == "disabled") {
+                bail!("MiService 待删或启动状态不一致，请重启后再试");
+            }
+            Ok((start_mode != "disabled", start_mode == "disabled"))
+        }
+        ServiceQuery::NotFound => Ok((false, false)),
+        ServiceQuery::RegistryOnly { .. } | ServiceQuery::PendingDelete => {
+            bail!("MiService 当前处于待重启或待删除状态，保留已有依赖，请重启后再试")
+        }
+        ServiceQuery::Error(e) => bail!("无法确认 MiService 状态，保留已有依赖: {e}"),
+    }
+}
+
 /// 修复或优化核心互联服务 `micont_service`：
 /// - 针对官方安装超时自删导致的 `1060` 缺失或 `DeleteFlag=1` 待删隐患，使用当前版本目录中
 ///   验证通过的 `MiSmartShare\micont_service.exe` 重新注册并启动服务；
 /// - 统一配置为 `delayed-auto` 延迟自动启动 + 仅在 `MiService` 存在且未禁用时依赖 `MiService`
 ///   （若 `MiService` 已被禁用则剥离不可用的强依赖）+ 5000ms 崩溃自动重启；
 /// - 严格遵守安全边界：仅操作 `micont_service`，绝不执行 `sc delete` 或删除受保护服务注册表键。
-pub fn repair_micont_service(version_dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn repair_micont_service(version_dir: &Path) -> Result<Vec<String>> {
     repair_micont_service_with_io(version_dir, &RealSystemExecutor)
 }
 
@@ -3785,25 +4087,27 @@ fn repair_micont_service_with_io(
     backup::ensure_no_reparse_point(&exe_path)?;
     let bin_path_arg = format!("\"{}\"", exe_path.display());
 
-    let (mi_service_usable, mi_service_disabled) =
-        match query_service_info(exec, MICONT_DEPEND_SERVICE) {
-            ServiceQuery::Exists { start_mode, .. }
-            | ServiceQuery::RegistryOnly { start_mode } => {
-                let dis = start_mode == "disabled";
-                (!dis, dis)
-            }
-            _ => (false, false),
-        };
+    let (mi_service_usable, mi_service_disabled) = check_mi_service_dependency(exec)?;
     let cur_deps: Vec<String> = exec
-        .query_service_reg_key(MICONT_SERVICE_NAME)
-        .ok()
-        .flatten()
+        .query_service_reg_key(MICONT_SERVICE_NAME)?
         .map(|info| info.depends_on)
         .unwrap_or_default();
+    for dep in &cur_deps {
+        validate_service_name_syntax(dep)?;
+        if !dep.eq_ignore_ascii_case(MICONT_DEPEND_SERVICE)
+            && !matches!(query_service_info(exec, dep),
+                ServiceQuery::Exists { start_mode, .. } if start_mode != "disabled")
+        {
+            bail!("无法确认现有依赖 {dep} 可用，已中止修复并保留现有设置");
+        }
+    }
 
     let mut logs = Vec::new();
     let health = detect_micont_health_with_io(exec);
-    logs.push(format!("• [互联修复] 修复前检测: {}", health.summary_text()));
+    logs.push(format!(
+        "• [互联修复] 修复前检测: {}",
+        health.summary_text()
+    ));
 
     let mut need_create = false;
     let mut already_running = false;
@@ -3852,13 +4156,7 @@ fn repair_micont_service_with_io(
         .iter()
         .any(|d| d.eq_ignore_ascii_case(MICONT_DEPEND_SERVICE));
     let mut stripped_disabled_dep = false;
-    let dep_arg: Option<String> = if need_create {
-        if mi_service_usable {
-            Some(MICONT_DEPEND_SERVICE.to_string())
-        } else {
-            None
-        }
-    } else if mi_service_usable {
+    let dep_arg: Option<String> = if mi_service_usable {
         let mut merged = Vec::new();
         for d in &cur_deps {
             if !merged.iter().any(|x: &String| x.eq_ignore_ascii_case(d)) {
@@ -3879,11 +4177,15 @@ fn repair_micont_service_with_io(
             .filter(|d| !d.eq_ignore_ascii_case(MICONT_DEPEND_SERVICE))
             .map(String::as_str)
             .collect();
-        if kept.is_empty() {
+        if kept.is_empty() && need_create {
+            None
+        } else if kept.is_empty() {
             Some("/".to_string())
         } else {
             Some(kept.join("/"))
         }
+    } else if need_create && !cur_deps.is_empty() {
+        Some(cur_deps.join("/"))
     } else {
         None
     };
@@ -3998,12 +4300,18 @@ fn repair_micont_service_with_io(
     }
 
     let post_health = detect_micont_health_with_io(exec);
-    logs.push(format!("• [互联修复] 修复后检测: {}", post_health.summary_text()));
+    logs.push(format!(
+        "• [互联修复] 修复后检测: {}",
+        post_health.summary_text()
+    ));
     if matches!(
         post_health,
         MicontHealth::Missing | MicontHealth::MarkedForDelete { .. } | MicontHealth::Unknown(_)
     ) {
-        bail!("修复后核验 micont_service 仍处于异常状态: {}", post_health.summary_text());
+        bail!(
+            "修复后核验 micont_service 仍处于异常状态: {}",
+            post_health.summary_text()
+        );
     }
 
     logs.push(
@@ -4014,6 +4322,7 @@ fn repair_micont_service_with_io(
 
 #[cfg(test)]
 mod tests {
+    include!("services_cases.rs");
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
@@ -4071,7 +4380,8 @@ mod tests {
     impl SystemExecutor for SimExecutor {
         fn run(&self, tool: SystemTool, args: &[&str]) -> CmdResult {
             let mut env = self.env.borrow_mut();
-            env.calls.push((tool, args.iter().map(|s| s.to_string()).collect()));
+            env.calls
+                .push((tool, args.iter().map(|s| s.to_string()).collect()));
 
             match (tool, args.first().copied()) {
                 (SystemTool::Sc, Some("qc")) => {
@@ -4145,7 +4455,8 @@ mod tests {
                             CmdResult {
                                 ok: true,
                                 exit_code: Some(0),
-                                stdout: format!("        STATE              : {st}\r\n").into_bytes(),
+                                stdout: format!("        STATE              : {st}\r\n")
+                                    .into_bytes(),
                                 stderr: Vec::new(),
                             }
                         }
@@ -4211,7 +4522,8 @@ mod tests {
                         }
                         idx += 2;
                     }
-                    env.services.insert(svc.to_string(), (start_mode, false, false));
+                    env.services
+                        .insert(svc.to_string(), (start_mode, false, false));
                     if !depends.is_empty() {
                         env.reg_depends.insert(svc.to_string(), depends);
                     }
@@ -4348,7 +4660,13 @@ mod tests {
                     if env.corrupt_reg_export.contains(svc) {
                         fs::write(out_path, b"corrupt garbage").unwrap();
                     } else {
-                        fs::write(out_path, make_valid_reg_utf16le(svc)).unwrap();
+                        let mode = env
+                            .services
+                            .get(svc)
+                            .map(|v| v.0.as_str())
+                            .or_else(|| env.reg_only_services.get(svc).map(|v| v.0.as_str()))
+                            .unwrap();
+                        fs::write(out_path, make_reg_with_mode(svc, mode)).unwrap();
                     }
                     CmdResult {
                         ok: true,
@@ -4371,12 +4689,13 @@ mod tests {
                             stderr: b"ERROR: Error accessing the registry.".to_vec(),
                         };
                     }
+                    let mode = validated_reg_start_mode(Path::new(path), stem).unwrap();
                     if env.reg_import_deferred_until_reboot {
                         env.reg_only_services
-                            .insert(stem.to_string(), ("auto".into(), false));
+                            .insert(stem.to_string(), (mode.into(), false));
                     } else {
                         env.services
-                            .insert(stem.to_string(), ("demand".into(), false, false));
+                            .insert(stem.to_string(), (mode.into(), false, false));
                     }
                     CmdResult {
                         ok: true,
@@ -4567,9 +4886,7 @@ mod tests {
             tag,
             std::process::id()
         ));
-        if root.exists() {
-            let _ = fs::remove_dir_all(&root);
-        }
+        fs::create_dir(&root).unwrap();
         let ver = root.join("6.0.0.39");
         fs::create_dir_all(ver.join("Plugins/netfilter2")).unwrap();
         fs::create_dir_all(ver.join("MiSmartShare")).unwrap();
@@ -4577,8 +4894,21 @@ mod tests {
     }
 
     fn make_valid_reg_utf16le(svc: &str) -> Vec<u8> {
+        make_reg_with_mode(svc, "demand")
+    }
+
+    fn make_reg_with_mode(svc: &str, mode: &str) -> Vec<u8> {
+        let start = match mode {
+            "boot" => 0,
+            "system" => 1,
+            "auto" | "delayed-auto" => 2,
+            "demand" => 3,
+            "disabled" => 4,
+            _ => panic!("未知服务启动类型 {mode}"),
+        };
+        let delayed = u32::from(mode == "delayed-auto");
         let content = format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}]\r\n\"Start\"=dword:00000003\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}\\Parameters]\r\n\"Flag\"=dword:00000001\r\n"
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}]\r\n\"Start\"=dword:{start:08x}\r\n\"DelayedAutostart\"=dword:{delayed:08x}\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}\\Parameters]\r\n\"Flag\"=dword:00000001\r\n"
         );
         let mut out = vec![0xFF, 0xFE];
         for u in content.encode_utf16() {
@@ -4622,16 +4952,22 @@ mod tests {
         let evil = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\netfilter2]\r\n\"Start\"=dword:3\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n\"Backdoor\"=\"calc.exe\"\r\n";
         fs::write(&reg_path, evil.as_bytes()).unwrap();
         assert!(
-            format!("{:#}", validate_reg_backup_file(&reg_path, "netfilter2").unwrap_err())
-                .contains("越权注册表键")
+            format!(
+                "{:#}",
+                validate_reg_backup_file(&reg_path, "netfilter2").unwrap_err()
+            )
+            .contains("越权注册表键")
         );
 
         // 含删除键语法 `[-HKEY_...]` 必须拦截
         let del_key = "Windows Registry Editor Version 5.00\r\n\r\n[-HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\netfilter2]\r\n";
         fs::write(&reg_path, del_key.as_bytes()).unwrap();
         assert!(
-            format!("{:#}", validate_reg_backup_file(&reg_path, "netfilter2").unwrap_err())
-                .contains("删除键指令")
+            format!(
+                "{:#}",
+                validate_reg_backup_file(&reg_path, "netfilter2").unwrap_err()
+            )
+            .contains("删除键指令")
         );
 
         // 合法含子键的 .reg 通过校验
@@ -4665,13 +5001,24 @@ mod tests {
 
         // 严禁调用任何 sc stop 或 sc delete！
         let called_stop_or_del = exec.calls().iter().any(|(t, a)| {
-            *t == SystemTool::Sc
-                && matches!(a.first().map(|s| s.as_str()), Some("stop" | "delete"))
+            *t == SystemTool::Sc && matches!(a.first().map(|s| s.as_str()), Some("stop" | "delete"))
         });
-        assert!(!called_stop_or_del, "同组后项备份失败时绝不可停服务或删服务");
-        assert!(exec.env.borrow().services["MiPlayCastService"].1, "第一项服务仍应保持运行态");
-        assert!(ver.join(r"MiSmartShare\MiPCAudio.exe").is_file(), "同组文件必须留在原位");
-        assert!(ver.join(r"MiSmartShare\MAFSvr.exe").is_file(), "同组文件必须留在原位");
+        assert!(
+            !called_stop_or_del,
+            "同组后项备份失败时绝不可停服务或删服务"
+        );
+        assert!(
+            exec.env.borrow().services["MiPlayCastService"].1,
+            "第一项服务仍应保持运行态"
+        );
+        assert!(
+            ver.join(r"MiSmartShare\MiPCAudio.exe").is_file(),
+            "同组文件必须留在原位"
+        );
+        assert!(
+            ver.join(r"MiSmartShare\MAFSvr.exe").is_file(),
+            "同组文件必须留在原位"
+        );
 
         // 断点 1B：查询权限不足（Access Denied）不得当作对象不存在，必须整组中止且不移文件
         let mut env2 = SimEnv::default();
@@ -4784,7 +5131,11 @@ mod tests {
         // 从磁盘重新加载状态：已删的第一项与被停的第二项必须都有完整回滚记录！
         let state_disk = load_state(&ver);
         assert_eq!(state_disk.deleted_services, vec!["MiPlayCastService"]);
-        assert!(state_disk.stopped_services.contains(&"MiPlayCastService".to_string()));
+        assert!(
+            state_disk
+                .stopped_services
+                .contains(&"MiPlayCastService".to_string())
+        );
         assert!(state_disk.stopped_services.contains(&"MAFSvr".to_string()));
         assert!(state_disk.vaulted_version_paths.is_empty());
 
@@ -4793,14 +5144,19 @@ mod tests {
         assert!(rev.failures.is_empty());
         assert!(rev.remaining.is_empty());
         assert!(exec.env.borrow().services.contains_key("MiPlayCastService"));
-        assert!(exec.env.borrow().services["MAFSvr"].1, "MAFSvr 应恢复运行态");
+        assert!(
+            exec.env.borrow().services["MAFSvr"].1,
+            "MAFSvr 应恢复运行态"
+        );
 
         // 断点 2B：服务删除后处于标记待删（PendingDelete），同样必须跳过同组文件移出且保留回滚记录
         let mut env_pd = SimEnv::default();
         env_pd
             .services
             .insert("netfilter2".into(), ("demand".into(), false, false));
-        env_pd.pending_delete_on_sc_delete.insert("netfilter2".into());
+        env_pd
+            .pending_delete_on_sc_delete
+            .insert("netfilter2".into());
         fs::write(ver.join(r"Plugins\PluginNetProtect.dll"), b"dll").unwrap();
         let exec_pd = SimExecutor::new(env_pd);
         let mut cfg_pd = ServiceConfig::all_keep();
@@ -4832,9 +5188,10 @@ mod tests {
         let err = apply_with_io(&ver, &[], &cfg, false, &exec, &failing_store).unwrap_err();
         assert!(format!("{err:#}").contains("写前日志失败"));
 
-        let called_del = exec.calls().iter().any(|(t, a)| {
-            *t == SystemTool::Sc && a.first().map(|s| s.as_str()) == Some("delete")
-        });
+        let called_del = exec
+            .calls()
+            .iter()
+            .any(|(t, a)| *t == SystemTool::Sc && a.first().map(|s| s.as_str()) == Some("delete"));
         assert!(!called_del, "写前日志失败后绝不可执行 sc delete");
         assert!(exec.env.borrow().services.contains_key("netfilter2"));
 
@@ -5019,7 +5376,14 @@ mod tests {
         );
         assert_eq!(parse_start_mode_from_qc("SERVICE_NAME: foo\r\n"), None);
 
-        for valid in ["boot", "system", "auto", "delayed-auto", "demand", "disabled"] {
+        for valid in [
+            "boot",
+            "system",
+            "auto",
+            "delayed-auto",
+            "demand",
+            "disabled",
+        ] {
             validate_safe_start_mode(valid).unwrap();
         }
         assert!(validate_safe_start_mode("unknown").is_err());
@@ -5047,12 +5411,19 @@ mod tests {
             assert!(!exec.env.borrow().services["netfilter2"].1);
             assert!(ver.join(r"Plugins\PluginNetProtect.dll.disabled").is_file());
             assert_eq!(
-                load_state(&ver).disabled_services.get("netfilter2").map(String::as_str),
+                load_state(&ver)
+                    .disabled_services
+                    .get("netfilter2")
+                    .map(String::as_str),
                 Some(orig_mode)
             );
 
             let rev_b1 = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
-            assert!(rev_b1.failures.is_empty(), "B1 还原不应失败: {:?}", rev_b1.failures);
+            assert!(
+                rev_b1.failures.is_empty(),
+                "B1 还原不应失败: {:?}",
+                rev_b1.failures
+            );
             assert!(rev_b1.remaining.is_empty());
             assert_eq!(exec.env.borrow().services["netfilter2"].0, orig_mode);
             assert!(exec.env.borrow().services["netfilter2"].1);
@@ -5068,7 +5439,11 @@ mod tests {
             assert!(!ver.join(r"Plugins\netfilter2").exists());
 
             let rev_b2 = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
-            assert!(rev_b2.failures.is_empty(), "B2 还原不应失败: {:?}", rev_b2.failures);
+            assert!(
+                rev_b2.failures.is_empty(),
+                "B2 还原不应失败: {:?}",
+                rev_b2.failures
+            );
             assert!(rev_b2.remaining.is_empty());
             assert!(exec.env.borrow().services.contains_key("netfilter2"));
             assert!(ver.join(r"Plugins\PluginNetProtect.dll").is_file());
@@ -5135,7 +5510,7 @@ mod tests {
 
         // 第 2 次未重启连续应用 B2：
         // revert_with_io 执行 reg import 将键写回注册表（SCM 仍返回 1060），
-        // 新版 apply_with_io 必须识别 RegistryOnly 并重新导出+删除注册表键，杜绝重启后复活报 Event 7000！
+        // 识别 RegistryOnly 后应沿用首次备份和运行态，删除注册表键。
         apply_with_io(&ver, &[], &cfg_b2, false, &exec, &DiskStateStore).unwrap();
         assert!(
             exec.env.borrow().reg_only_services.is_empty(),
@@ -5144,7 +5519,17 @@ mod tests {
         );
         assert!(exec.env.borrow().services.is_empty());
         let st2 = load_state(&ver);
-        assert_eq!(st2.deleted_services.len(), 3, "仍须完整记录已删除服务供后续还原");
+        assert_eq!(
+            st2.deleted_services.len(),
+            3,
+            "仍须完整记录已删除服务供后续还原"
+        );
+        assert!(st2.awaiting_reboot.is_empty());
+        assert!(
+            st2.service_records
+                .values()
+                .all(|record| record.was_running)
+        );
         assert!(!ver.join(r"MiSmartShare\MAFSvr.exe").exists());
         assert!(!ver.join(r"Plugins\netfilter2").exists());
 
@@ -5154,23 +5539,153 @@ mod tests {
         cfg_b1.audio_cast = ServiceMode::DisableB1;
         apply_with_io(&ver, &[], &cfg_b1, false, &exec, &DiskStateStore).unwrap();
         assert_eq!(
-            exec.env.borrow().reg_only_services.get("MAFSvr").map(|v| v.0.as_str()),
+            exec.env
+                .borrow()
+                .reg_only_services
+                .get("MAFSvr")
+                .map(|v| v.0.as_str()),
             Some("disabled")
         );
         assert_eq!(
-            load_state(&ver).disabled_services.get("MAFSvr").map(String::as_str),
+            load_state(&ver)
+                .disabled_services
+                .get("MAFSvr")
+                .map(String::as_str),
             Some("auto")
         );
 
         let rev = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
-        assert!(rev.failures.is_empty(), "切换后完整还原不应失败: {:?}", rev.failures);
-        assert!(rev.remaining.is_empty());
+        assert!(
+            rev.failures.is_empty(),
+            "切换后完整还原不应失败: {:?}",
+            rev.failures
+        );
+        assert_eq!(rev.remaining.awaiting_reboot.len(), 3);
         assert_eq!(
-            exec.env.borrow().reg_only_services.get("MAFSvr").map(|v| v.0.as_str()),
+            load_state(&ver).awaiting_reboot,
+            rev.remaining.awaiting_reboot
+        );
+        assert!(
+            rev.remaining
+                .service_records
+                .values()
+                .all(|record| record.was_running)
+        );
+        assert_eq!(
+            exec.env
+                .borrow()
+                .reg_only_services
+                .get("MAFSvr")
+                .map(|v| v.0.as_str()),
             Some("auto")
         );
         assert!(ver.join(r"MiSmartShare\MAFSvr.exe").is_file());
 
+        exec.clear_calls();
+        let before_reboot = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert_eq!(before_reboot.remaining.awaiting_reboot.len(), 3);
+        assert!(before_reboot.failures.is_empty());
+        // 模拟重启后 SCM 已加载，其中一项服务已经自启。
+        {
+            let mut env = exec.env.borrow_mut();
+            for (name, (mode, _)) in std::mem::take(&mut env.reg_only_services) {
+                let running = name == "MiPlayCastService";
+                env.services.insert(name, (mode, running, false));
+            }
+        }
+        let after_reboot = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert!(
+            after_reboot.failures.is_empty(),
+            "{:?}",
+            after_reboot.failures
+        );
+        assert!(after_reboot.remaining.is_empty());
+        assert!(exec.env.borrow().services.values().all(|v| v.1));
+        assert_eq!(exec.env.borrow().services["netfilter2"].0, "system");
+        assert!(
+            !exec
+                .calls()
+                .iter()
+                .any(|(t, a)| *t == SystemTool::Reg && a[0] == "import")
+        );
+        assert_eq!(
+            exec.calls()
+                .iter()
+                .filter(|(t, a)| *t == SystemTool::Sc && a[0] == "start")
+                .count(),
+            2
+        );
+
+        let _ = fs::remove_dir_all(ver.parent().unwrap());
+    }
+
+    #[test]
+    fn service_restore_conflicts_preserve_external_config_and_rollback() {
+        for mode in [ServiceMode::DisableB1, ServiceMode::RemoveB2] {
+            let ver = make_temp_version_dir("service_restore_conflict");
+            let mut env = SimEnv::default();
+            env.services
+                .insert("netfilter2".into(), ("system".into(), true, false));
+            let exec = SimExecutor::new(env);
+            let mut cfg = ServiceConfig::all_keep();
+            cfg.net_protect = mode;
+            apply_with_io(&ver, &[], &cfg, false, &exec, &DiskStateStore).unwrap();
+            exec.env
+                .borrow_mut()
+                .services
+                .insert("netfilter2".into(), ("auto".into(), false, false));
+            exec.clear_calls();
+            let outcome = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+            assert!(!outcome.failures.is_empty());
+            assert!(!load_state(&ver).is_empty());
+            assert_eq!(
+                exec.env.borrow().services["netfilter2"],
+                ("auto".into(), false, false)
+            );
+            assert!(
+                !exec
+                    .calls()
+                    .iter()
+                    .any(|(_, a)| matches!(a[0].as_str(), "start" | "config" | "import"))
+            );
+            let _ = fs::remove_dir_all(ver.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn task_restore_crash_does_not_claim_a_replaced_definition() {
+        let ver = make_temp_version_dir("task_restore_conflict");
+        let tn = r"\XiaomiPCHostTask";
+        let old = normalize_task_xml_to_utf16le(&sample_mismatched_schtasks_xml()).unwrap();
+        let mut env = SimEnv::default();
+        env.tasks.insert(tn.into(), (old.clone(), false));
+        let exec = SimExecutor::new(env);
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.aux_plugins_task = ServiceMode::RemoveB2;
+        apply_with_io(&ver, &[], &cfg, false, &exec, &DiskStateStore).unwrap();
+        assert!(revert_with_io(&ver, false, &exec, &FaultStateStore::fail_on(2)).is_err());
+        assert!(exec.env.borrow().tasks.contains_key(tn));
+        assert!(
+            exec.calls()
+                .iter()
+                .any(|(_, a)| a[0] == "/Create" && !a.iter().any(|x| x == "/F"))
+        );
+        let newer =
+            b"<Task><Actions><Exec><Command>other</Command></Exec></Actions></Task>".to_vec();
+        exec.env
+            .borrow_mut()
+            .tasks
+            .insert(tn.into(), (newer.clone(), false));
+        exec.clear_calls();
+        let conflict = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert!(!conflict.failures.is_empty());
+        assert_eq!(conflict.remaining.deleted_tasks, vec![tn]);
+        assert_eq!(exec.env.borrow().tasks[tn].0, newer);
+        exec.env.borrow_mut().tasks.insert(tn.into(), (old, false));
+        let retry = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert!(retry.failures.is_empty());
+        assert!(retry.remaining.is_empty());
+        assert!(!exec.calls().iter().any(|(_, a)| a[0] == "/Create"));
         let _ = fs::remove_dir_all(ver.parent().unwrap());
     }
 
@@ -5179,7 +5694,11 @@ mod tests {
         let ver = make_temp_version_dir("dist_handoff_real_path");
         fs::create_dir_all(ver.join(r"MiSmartShare\handoff")).unwrap();
         fs::write(ver.join(r"MiSmartShare\handoff\handoff_svc.exe"), b"svc").unwrap();
-        fs::write(ver.join(r"MiSmartShare\handoff\dist_handoff_srv.dll"), b"srvdll").unwrap();
+        fs::write(
+            ver.join(r"MiSmartShare\handoff\dist_handoff_srv.dll"),
+            b"srvdll",
+        )
+        .unwrap();
         fs::write(ver.join(r"MiSmartShare\dist_handoff_sys_sdk.dll"), b"sdk").unwrap();
 
         let mut env = SimEnv::default();
@@ -5229,7 +5748,11 @@ mod tests {
         let exec1 = SimExecutor::new(env1);
         assert_eq!(detect_micont_health_with_io(&exec1), MicontHealth::Missing);
         let logs1 = repair_micont_service_with_io(&ver, &exec1).unwrap();
-        assert!(logs1.iter().any(|l| l.contains("已重建服务 micont_service")));
+        assert!(
+            logs1
+                .iter()
+                .any(|l| l.contains("已重建服务 micont_service"))
+        );
         assert_eq!(
             detect_micont_health_with_io(&exec1),
             MicontHealth::HealthyRunning {
@@ -5284,7 +5807,11 @@ mod tests {
         );
         assert!(repair_micont_service_with_io(&ver, &exec4).is_err());
         assert!(
-            exec4.env.borrow().reg_only_services.contains_key("micont_service"),
+            exec4
+                .env
+                .borrow()
+                .reg_only_services
+                .contains_key("micont_service"),
             "安全护栏：绝不可删除受保护服务 micont_service 注册表键"
         );
         // 双重确认安全护栏拒绝直接删除 micont_service
@@ -5345,7 +5872,7 @@ mod tests {
     }
 
     #[test]
-    fn review_second_cleanup_should_leave_old_version_in_vault() {
+    fn review_offline_reapply_never_moves_siblings() {
         let ver = make_temp_version_dir("second_cleanup");
         let root = ver.parent().unwrap();
         let old = root.join("5.3.2.401");
@@ -5355,14 +5882,9 @@ mod tests {
         let mut cfg = ServiceConfig::all_keep();
         cfg.disk_cleanup = ServiceMode::RemoveB2;
 
-        for pass in 1..=2 {
-            let (current, older) = crate::infra::process::resolve_version_dir(Some(root)).unwrap();
-            assert_eq!(current, ver);
-            apply(&ver, &older, &cfg, true).unwrap();
-            assert!(
-                !old.exists(),
-                "第 {pass} 次应用后旧版本目录 5.3.2.401 不应遗留在安装根目录"
-            );
+        for _ in 1..=2 {
+            apply(&ver, std::slice::from_ref(&old), &cfg, true).unwrap();
+            assert_eq!(fs::read(old.join("marker")).unwrap(), b"fixture");
         }
 
         let _ = fs::remove_dir_all(root);
@@ -5374,8 +5896,10 @@ mod tests {
         let disabled_task_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Task version=\"1.2\"><Settings><Enabled>false</Enabled></Settings></Task>";
 
         let mut env = SimEnv::default();
-        env.tasks
-            .insert("\\XiaomiPCHostTask".into(), (disabled_task_xml.to_vec(), true));
+        env.tasks.insert(
+            "\\XiaomiPCHostTask".into(),
+            (disabled_task_xml.to_vec(), true),
+        );
         env.services
             .insert("PcyybAssistant".into(), ("disabled".into(), false, false));
         env.ifeo
@@ -5397,11 +5921,17 @@ mod tests {
             "原本已禁用且停止的服务不应纳入还原列表"
         );
         assert_eq!(
-            exec.env.borrow().ifeo.get("XaAppStore.exe").map(String::as_str),
+            exec.env
+                .borrow()
+                .ifeo
+                .get("XaAppStore.exe")
+                .map(String::as_str),
             Some(IFEO_SILENT_STUB)
         );
         assert_eq!(
-            st.orig_ifeo_debuggers.get("XaAppStore.exe").map(String::as_str),
+            st.orig_ifeo_debuggers
+                .get("XaAppStore.exe")
+                .map(String::as_str),
             Some(r"C:\Tools\custom_dbg.exe")
         );
 
@@ -5412,7 +5942,11 @@ mod tests {
             "原本已禁用的计划任务还原后必须保持禁用"
         );
         assert_eq!(
-            exec.env.borrow().ifeo.get("XaAppStore.exe").map(String::as_str),
+            exec.env
+                .borrow()
+                .ifeo
+                .get("XaAppStore.exe")
+                .map(String::as_str),
             Some(r"C:\Tools\custom_dbg.exe"),
             "B1 还原必须精准恢复先前存在的自定义 IFEO Debugger"
         );
@@ -5490,7 +6024,10 @@ mod tests {
         cfg.app_store_bundle = ServiceMode::RemoveB2;
         fs::write(ver1.join("XaAppStore.exe"), b"v1-bin").unwrap();
         assert!(apply_with_io(&ver1, &[], &cfg, true, &exec, &FailAfterMoveWal).is_err());
-        assert_eq!(load_state(&ver1).source_version.as_deref(), Some("6.0.0.39"));
+        assert_eq!(
+            load_state(&ver1).source_version.as_deref(),
+            Some("6.0.0.39")
+        );
         let newer = ver1.parent().unwrap().join("6.0.0.40");
         fs::create_dir_all(&newer).unwrap();
         fs::write(newer.join("XaAppStore.exe"), b"v2-bin").unwrap();
@@ -5650,8 +6187,10 @@ mod tests {
         let mut env2 = SimEnv::default();
         env2.services
             .insert("MiService".into(), ("disabled".into(), false, false));
-        env2.services
-            .insert("micont_service".into(), ("delayed-auto".into(), true, false));
+        env2.services.insert(
+            "micont_service".into(),
+            ("delayed-auto".into(), true, false),
+        );
         env2.reg_depends
             .insert("micont_service".into(), vec!["MiService".into()]);
         let exec2 = SimExecutor::new(env2);
@@ -5659,7 +6198,11 @@ mod tests {
         assert!(before.is_broken());
         assert!(!before.is_optimal());
         let logs2 = repair_micont_service_with_io(&ver, &exec2).unwrap();
-        assert!(logs2.iter().any(|l| l.contains("已剥离不可用的 MiService 依赖")));
+        assert!(
+            logs2
+                .iter()
+                .any(|l| l.contains("已剥离不可用的 MiService 依赖"))
+        );
         assert!(
             exec2
                 .env

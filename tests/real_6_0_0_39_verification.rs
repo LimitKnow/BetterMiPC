@@ -1,4 +1,4 @@
-use bettermipc::config::{ServiceConfig, SlimmerConfig, UiAction, UiConfig};
+use bettermipc::config::{ServiceConfig, ServiceMode, SlimmerConfig, UiAction, UiConfig};
 use bettermipc::infra::pe::PeInfo;
 use bettermipc::ops;
 use bettermipc::patches::{web_a2, wpf_a3};
@@ -27,16 +27,138 @@ fn read_factory_file(rel: &str) -> Vec<u8> {
 }
 
 #[test]
-fn test_a2_all_combinations_on_real_main_js() {
-    if !real_v6_exists() {
-        return;
+#[ignore = "需要本机小米电脑管家 6.0.0.39 的原版 main.js 和 DLL"]
+fn osd_only_switches_remove_the_page_and_restore_original_files() {
+    let root = std::env::temp_dir().join(format!("bm_osd_{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("6.0.0.39");
+    let js = dir.join(web_a2::MAIN_JS_REL);
+    fs::create_dir_all(js.parent().unwrap()).unwrap();
+    let original = read_factory_file(web_a2::MAIN_JS_REL);
+    fs::write(&js, &original).unwrap();
+    let dll = dir.join(wpf_a3::TARGET_DLL);
+    let pristine_dll = read_factory_file(wpf_a3::TARGET_DLL);
+    fs::write(&dll, &pristine_dll).unwrap();
+    let files = ["OSDLauncher.exe", "OSDUtility.exe"];
+    for name in files {
+        fs::write(dir.join(name), name).unwrap();
     }
+    let mut cfg = SlimmerConfig::all_keep();
+    cfg.files_only = true;
+    for mode in [
+        ServiceMode::RemoveB2,
+        ServiceMode::RemoveB2,
+        ServiceMode::DisableB1,
+        ServiceMode::RemoveB2,
+        ServiceMode::Keep,
+        ServiceMode::RemoveB2,
+    ] {
+        cfg.services.osd = mode;
+        let logs = ops::apply_all(Some(&dir), &cfg, true).unwrap();
+        let after = fs::read_to_string(&js).unwrap();
+        let removed = mode == ServiceMode::RemoveB2;
+        assert_eq!(web_a2::is_patched(&dir), removed);
+        for name in files {
+            assert_eq!(dir.join(name).exists(), !removed);
+        }
+        if removed {
+            assert!(logs.iter().any(|l| l.contains("OSD 设置")));
+            assert!(logs.iter().any(|l| l.contains("TryHandleOsdRequest")));
+            assert_eq!(logs.iter().filter(|l| l.contains("IL 桩注入")).count(), 1);
+            for dropped in [
+                r#"value:"osd""#,
+                r#"e.Osd="osd""#,
+                "ob.Osd",
+                "osd_icon.png",
+                "OsdPage",
+                "get_osd_caps_lock_enabled",
+                "set_osd_caps_lock_enabled",
+                "register_osd_caps_lock_enabled",
+                "get_osd_num_lock_enabled",
+                "set_osd_num_lock_enabled",
+                "register_osd_num_lock_enabled",
+            ] {
+                assert!(!after.contains(dropped), "残留 {dropped}");
+            }
+            for keep in [
+                r#"value:"meetingAssistant""#,
+                r#"value:"anomalyRepair""#,
+                r#"value:"show""#,
+                r#"value:"cleanup""#,
+                r#"value:"speedup""#,
+                r#"value:"fileTrans""#,
+                r#"value:"shareDesktop""#,
+                "osdPageRef",
+                "register_mi_device_service_status_change",
+                "get_show_clipboard_tray_btn",
+            ] {
+                assert!(after.contains(keep), "误删 {keep}");
+            }
+        } else {
+            assert!(after.as_bytes() == original);
+            assert!(fs::read(&dll).unwrap() == pristine_dll);
+        }
+    }
+    ops::revert_all(Some(&dir), true, true).unwrap();
+    assert!(fs::read(&js).unwrap() == original);
+    assert!(fs::read(&dll).unwrap() == pristine_dll);
+    for name in files {
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), name);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "需要本机小米电脑管家 6.0.0.39 原版文件"]
+fn previous_osd_b2_without_manifest_requires_byte_exact_replay() {
+    use bettermipc::infra::backup;
+    let root = std::env::temp_dir().join(format!("bm_osd_legacy_{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("6.0.0.39");
+    let js = dir.join(web_a2::MAIN_JS_REL);
+    let dll = dir.join(wpf_a3::TARGET_DLL);
+    fs::create_dir_all(js.parent().unwrap()).unwrap();
+    let mut cfg = SlimmerConfig::all_keep();
+    cfg.files_only = true;
+    cfg.ui.home_driver = UiAction::Remove;
+    let original = read_factory_file(web_a2::MAIN_JS_REL);
+    let original_dll = read_factory_file(wpf_a3::TARGET_DLL);
+    let mut old_js = original.clone();
+    let mut old_dll = original_dll.clone();
+    web_a2::patch_main_js_bytes(&mut old_js, &cfg.ui).unwrap();
+    wpf_a3::patch_dll_bytes(&mut old_dll, &cfg.ui, &cfg.services).unwrap();
+    fs::write(backup::backup_path(&js), &original).unwrap();
+    fs::write(backup::backup_path(&dll), &original_dll).unwrap();
+    fs::write(&dll, &old_dll).unwrap();
+    cfg.services.osd = ServiceMode::RemoveB2;
+    cfg.save_to_file(&backup::vault_root_for(&dir).join("applied_config.json"))
+        .unwrap();
+    let mut external = old_js.clone();
+    external.extend_from_slice(b"/*external*/");
+    fs::write(&js, &external).unwrap();
+    assert!(ops::revert_all(Some(&dir), true, true).is_err());
+    assert!(fs::read(&js).unwrap() == external);
+    assert!(fs::read(&dll).unwrap() == old_dll);
+    fs::write(&js, &old_js).unwrap();
+    ops::revert_all(Some(&dir), true, true).unwrap();
+    assert!(fs::read(&js).unwrap() == original);
+    assert!(fs::read(&dll).unwrap() == original_dll);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "需要本机小米电脑管家 6.0.0.39 文件样本"]
+fn test_a2_all_combinations_on_real_main_js() {
+    assert!(real_v6_exists(), "需要 6.0.0.39 样本");
     let orig = read_factory_file("dist/static/js/main.js");
 
     // 1a. 通用推荐移除（11 项 Web 移除，默认保留首页电池状态卡 sB 适配笔记本）
     let mut rec = orig.clone();
     let rec_logs = web_a2::patch_main_js_bytes(&mut rec, &UiConfig::recommended_remove()).unwrap();
-    assert!(rec_logs.len() >= 11, "期望 11 项推荐移除日志, 实际: {rec_logs:?}");
+    assert!(
+        rec_logs.len() >= 11,
+        "期望 11 项推荐移除日志, 实际: {rec_logs:?}"
+    );
     let rec_str = String::from_utf8(rec).unwrap();
     assert!(rec_str.contains("Object(c.jsx)(sB,{})"));
 
@@ -55,7 +177,7 @@ fn test_a2_all_combinations_on_real_main_js() {
     assert!(!full_str.contains(r#"value:"cleanup",label:"\u7535\u8111\u6e05\u7406""#));
     assert!(!full_str.contains(r#"value:"speedup",label:"\u5f00\u673a\u52a0\u901f""#));
     assert!(!full_str.contains("Object(c.jsx)(sB,{})"));
-    // 核心必保功能永远存在！
+    // 此处仅直接测试 UI 层。OSD 设置须由独立的后台 B2 选项控制。
     assert!(full_str.contains(r#"key:"fileTrans""#));
     assert!(full_str.contains(r#"key:"shareDesktop""#));
     assert!(full_str.contains(r#"value:"osd""#));
@@ -113,10 +235,9 @@ fn test_a2_all_combinations_on_real_main_js() {
 }
 
 #[test]
+#[ignore = "需要本机小米电脑管家 6.0.0.39 文件样本"]
 fn test_a3_hide_and_remove_on_real_dll() {
-    if !real_v6_exists() {
-        return;
-    }
+    assert!(real_v6_exists(), "需要 6.0.0.39 样本");
     let orig = read_factory_file("XiaomiPCManager.dll");
 
     // 1. 仅隐藏控制中心性能模式（BAML 折叠 + 高度 568→468，不新增 .bmipc 节）
@@ -126,19 +247,23 @@ fn test_a3_hide_and_remove_on_real_dll() {
     let hide_logs =
         wpf_a3::patch_dll_bytes(&mut hide_dll, &ui_hide, &ServiceConfig::all_keep()).unwrap();
     assert!(hide_logs.iter().any(|l| l.contains("Visibility=Collapsed")));
-    assert!(hide_logs.iter().any(|l| l.contains("568px 同步收紧为 468px")));
+    assert!(
+        hide_logs
+            .iter()
+            .any(|l| l.contains("568px 同步收紧为 468px"))
+    );
     let pe_hide = PeInfo::parse(&hide_dll).unwrap();
     assert!(!pe_hide.sections.iter().any(|s| s.name == ".bmipc"));
 
-    // 2. 全面移除模式（BAML + 568→468 + 11 个 .NET 8 IL 桩重定位至 .bmipc）
+    // 2. 全面移除模式（BAML + 568→468 + 含 OSD 的 12 个 .NET 8 IL 桩）
     let mut rem_dll = orig.clone();
     let rem_cfg = SlimmerConfig::recommended_remove();
-    let rem_logs =
-        wpf_a3::patch_dll_bytes(&mut rem_dll, &rem_cfg.ui, &rem_cfg.services).unwrap();
+    let rem_logs = wpf_a3::patch_dll_bytes(&mut rem_dll, &rem_cfg.ui, &rem_cfg.services).unwrap();
     assert!(
-        rem_logs.iter().filter(|l| l.contains("IL 桩注入")).count() == 11,
-        "期望 11 个 IL 桩, 实际日志: {rem_logs:#?}"
+        rem_logs.iter().filter(|l| l.contains("IL 桩注入")).count() == 12,
+        "期望 12 个 IL 桩, 实际日志: {rem_logs:#?}"
     );
+    assert!(rem_logs.iter().any(|l| l.contains("TryHandleOsdRequest")));
     let pe_rem = PeInfo::parse(&rem_dll).unwrap();
     let bmipc = pe_rem
         .sections
@@ -152,15 +277,12 @@ fn test_a3_hide_and_remove_on_real_dll() {
 }
 
 #[test]
+#[ignore = "需要本机小米电脑管家 6.0.0.39 文件样本"]
 fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
-    if !real_v6_exists() {
-        return;
-    }
+    assert!(real_v6_exists(), "需要 6.0.0.39 样本");
 
-    let tmp_root = std::env::temp_dir().join("bettermipc_e2e_test");
-    if tmp_root.exists() {
-        fs::remove_dir_all(&tmp_root).unwrap();
-    }
+    let tmp_root = std::env::temp_dir().join(format!("bettermipc_e2e_test_{}", std::process::id()));
+    fs::create_dir(&tmp_root).unwrap();
     let ver_dir = tmp_root.join("6.0.0.39");
     let old_dir = tmp_root.join("5.3.2.401");
     fs::create_dir_all(ver_dir.join("dist/static/js")).unwrap();
@@ -228,6 +350,8 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
     assert!(patched_a1.contains(r#""home_battery":"remove""#));
     let patched_main_js = fs::read_to_string(ver_dir.join("dist/static/js/main.js")).unwrap();
     assert!(!patched_main_js.contains("Object(c.jsx)(sB,{})"));
+    assert!(!patched_main_js.contains(r#"value:"osd""#));
+    assert!(!patched_main_js.contains("get_osd_caps_lock_enabled"));
 
     // 校验所有核心必保互联文件完好无损！
     for kept in [
@@ -260,27 +384,37 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
     ] {
         assert!(!ver_dir.join(gone).exists(), "冗余文件应已被移出: {gone}");
     }
-    assert!(!old_dir.exists(), "旧版 5.3.2.401 应已被移出");
+    assert!(old_dir.is_dir(), "离线模式不能移走同级目录");
 
     // 阶段 2：无缝切换到保守隐藏模式 (Remove -> Hide, B2 -> B1)
     let mut cfg_hide = SlimmerConfig::conservative_hide();
     cfg_hide.files_only = true;
     ops::apply_all(Some(&ver_dir), &cfg_hide, true).unwrap();
 
-    assert!(ver_dir.join("XaAppStore.exe").is_file(), "切回 B1 后 EXE 应已恢复");
     assert!(
-        ver_dir.join("Plugins/PluginJunkCleaner.dll.disabled").is_file(),
+        ver_dir.join("XaAppStore.exe").is_file(),
+        "切回 B1 后 EXE 应已恢复"
+    );
+    assert!(
+        ver_dir
+            .join("Plugins/PluginJunkCleaner.dll.disabled")
+            .is_file(),
         "B1 模式下动态插件应重命名为 .disabled"
     );
-    // 切回隐藏后 main.js 应已自动还原为原版字节
-    assert_eq!(
-        fs::read(ver_dir.join("dist/static/js/main.js")).unwrap(),
-        real_js
-    );
+    // 保守预设仍移除 OSD，但其它工具菜单恢复。显式保留 OSD 后逐字节回到原件。
+    let hidden = fs::read_to_string(ver_dir.join(web_a2::MAIN_JS_REL)).unwrap();
+    assert!(!hidden.contains(r#"value:"osd""#));
+    assert!(hidden.contains(r#"value:"cleanup""#));
+    cfg_hide.services.osd = ServiceMode::Keep;
+    ops::apply_all(Some(&ver_dir), &cfg_hide, true).unwrap();
+    assert!(fs::read(ver_dir.join(web_a2::MAIN_JS_REL)).unwrap() == real_js);
 
     // 阶段 3：一键完整还原 -> 逐字节校验完全等同出厂
     ops::revert_all(Some(&ver_dir), true, true).unwrap();
-    assert_eq!(fs::read(ver_dir.join("dist/index.html")).unwrap(), real_index);
+    assert_eq!(
+        fs::read(ver_dir.join("dist/index.html")).unwrap(),
+        real_index
+    );
     assert_eq!(
         fs::read(ver_dir.join("dist/static/js/main.js")).unwrap(),
         real_js
@@ -292,7 +426,11 @@ fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
     assert!(!ver_dir.join("dist/bettermipc.css").exists());
     assert!(!ver_dir.join("dist/bettermipc.js").exists());
     assert!(ver_dir.join("Plugins/PluginJunkCleaner.dll").is_file());
-    assert!(ver_dir.join("MiSmartShare/handoff/handoff_svc.exe").is_file());
+    assert!(
+        ver_dir
+            .join("MiSmartShare/handoff/handoff_svc.exe")
+            .is_file()
+    );
     assert!(old_dir.join("legacy.txt").is_file());
 
     let _ = fs::remove_dir_all(&tmp_root);
