@@ -2,6 +2,135 @@
 // 所有系统交互均交给已有的 SimExecutor。磁盘读写限于测试夹具目录。
 struct AuditVersion(PathBuf);
 
+#[test]
+fn upgrade_rejects_stale_service_paths_tasks_and_pending_registry_flags() {
+    let mut env = SimEnv::default();
+    for name in [
+        "micont_service",
+        "XiaomiService",
+        "MiDeviceService",
+        "handoff_service",
+        "dist_service",
+    ] {
+        env.services
+            .insert(name.into(), ("auto".into(), true, false));
+    }
+    env.service_images.insert(
+        "micont_service".into(),
+        r#""D:\Mi\6.0.0.39\MiSmartShare\micont_service.exe" --service"#.into(),
+    );
+    env.service_images.insert(
+        "XiaomiService".into(),
+        r"D:\Mi\6.0.0.39\XiaomiService.exe".into(),
+    );
+    env.service_images.insert(
+        "MiDeviceService".into(),
+        r"D:\Mi\6.0.0.39\MiDeviceService.exe".into(),
+    );
+    env.service_images.insert(
+        "handoff_service".into(),
+        r"D:\Mi\6.0.0.390\handoff_svc.exe".into(),
+    );
+    env.reg_delete_flags.insert("dist_service".into());
+    let command = br"<Task><Actions><Exec><Command>D:\Mi\6.0.0.39\XiaomiPcHost.exe</Command></Exec></Actions></Task>";
+    env.tasks.insert(r"\XiaomiPCHostTask".into(), (command.to_vec(), false));
+    let exec = SimExecutor::new(env);
+    let mut before = UpgradeAudit::default();
+    upgrade::inspect_with(&ServicePruneState::default(), false, &mut before, &exec).unwrap();
+    assert_eq!(before.blockers.len(), 1);
+    assert!(before.blockers[0].contains("dist_service"));
+    let mut audit = UpgradeAudit::default();
+    upgrade::inspect_with(&ServicePruneState::default(), true, &mut audit, &exec).unwrap();
+    for name in [
+        "micont_service",
+        "XiaomiService",
+        "MiDeviceService",
+        "dist_service",
+        "XiaomiPCHostTask",
+    ] {
+        assert!(
+            audit.blockers.iter().any(|s| s.contains(name)),
+            "{:?}",
+            audit.blockers
+        );
+    }
+    assert!(!audit.blockers.iter().any(|s| s.contains("handoff_service")));
+    assert!(!audit.notes.join("\n").contains(r"D:\Mi"));
+}
+
+#[test]
+fn upgrade_probes_distinguish_recreated_and_disabled_services_without_writes() {
+    let mut env = SimEnv::default();
+    env.services
+        .insert("dist_service".into(), ("auto".into(), true, false));
+    env.services
+        .insert("handoff_service".into(), ("disabled".into(), false, false));
+    env.ifeo
+        .insert("XaAppStore.exe".into(), IFEO_SILENT_STUB.into());
+    let task = r"\XiaomiPCHostTask";
+    env.tasks.insert(
+        task.into(),
+        (
+            b"<Task><Settings><Enabled>false</Enabled></Settings></Task>".to_vec(),
+            true,
+        ),
+    );
+    let exec = SimExecutor::new(env);
+    let mut state = ServicePruneState::default();
+    state.deleted_services.push("dist_service".into());
+    state
+        .disabled_services
+        .insert("handoff_service".into(), "demand".into());
+    state.ifeo_blocked_exes.push("XaAppStore.exe".into());
+    state.disabled_tasks.push(task.into());
+
+    let mut before = UpgradeAudit::default();
+    upgrade::inspect_with(&state, false, &mut before, &exec).unwrap();
+    assert!(before.blockers.is_empty() && before.b1_residues.is_empty());
+
+    let mut after = UpgradeAudit::default();
+    upgrade::inspect_with(&state, true, &mut after, &exec).unwrap();
+    assert!(after.blockers.is_empty(), "{:?}", after.blockers);
+    assert_eq!(after.b1_residues.len(), 3);
+    assert!(
+        after
+            .notes
+            .iter()
+            .any(|s| s.contains("dist_service") && s.contains("现已存在"))
+    );
+    assert!(exec.calls().iter().all(|(tool, args)| matches!(
+        (tool, args[0].as_str()),
+        (SystemTool::Sc, "qc" | "query") | (SystemTool::Schtasks, "/Query")
+    )));
+
+    // 验证受控清理旧 B1 残留端到端生效且二次核验无残余
+    let clean_logs = upgrade::cleanup_b1_with(&after.b1_residues, &exec).unwrap();
+    assert_eq!(clean_logs.len(), 3);
+    let mut recheck = UpgradeAudit::default();
+    upgrade::inspect_with(&state, true, &mut recheck, &exec).unwrap();
+    assert!(recheck.blockers.is_empty() && recheck.b1_residues.is_empty());
+
+    // 若 IFEO 存在外部修改，则阻断而非自动覆盖
+    exec.env
+        .borrow_mut()
+        .ifeo
+        .insert("XaAppStore.exe".into(), r"C:\third_party\dbg.exe".into());
+    let mut tampered = UpgradeAudit::default();
+    upgrade::inspect_with(&state, true, &mut tampered, &exec).unwrap();
+    assert!(
+        tampered
+            .blockers
+            .iter()
+            .any(|s| s.contains("XaAppStore.exe") && s.contains("外部变更"))
+    );
+    assert!(upgrade::cleanup_b1_with(&after.b1_residues, &exec).is_err());
+
+    let mut env = exec.env.borrow_mut();
+    env.fail_query_svc_denied.insert("dist_service".into());
+    drop(env);
+    assert!(upgrade::inspect_with(&state, true, &mut UpgradeAudit::default(), &exec).is_err());
+}
+
 impl Drop for AuditVersion {
     fn drop(&mut self) {
         let root = self.0.parent().unwrap();

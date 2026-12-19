@@ -40,6 +40,33 @@ impl Layer {
         }
     }
 
+    // 只有应用补丁时要求与已验证的 6.0.2.30 样本一致。撤销仍以写前记录为准。
+    fn check_baseline(self, version: &str, original: &[u8]) -> Result<()> {
+        let new_version = version == super::process::VERSION_60230;
+        let known = match self {
+            // 两版 index.html 相同。旧版继续按原有结构特征检查，兼容历史副本。
+            Self::A1 if new_version => {
+                Stamp::of(original).sha256
+                    == "b1c7552280de31bbb48762b59c84ec203e0652f02c8baf64cf573ec76ee7fff4"
+            }
+            Self::A2 if new_version || version == "6.0.0.39" => {
+                web_a2::is_v60230(original) == new_version
+            }
+            Self::A3 if new_version || (version == "6.0.0.39" && original.len() == 28_749_912) => {
+                let new_dll = Stamp::of(original).sha256
+                    == "1df923a88164c761f3a7f3a2fe109fc9832eba8426b7afbaa34075c274e3ed62";
+                new_dll == new_version
+            }
+            _ => true,
+        };
+        ensure!(
+            known,
+            "{} 与已验证的 {version} 原件不符，已停止。请核对版本和备份，不要混用不同安装包的文件",
+            self.path()
+        );
+        Ok(())
+    }
+
     fn render(self, original: &[u8], cfg: &SlimmerConfig) -> Result<(Vec<u8>, Vec<String>)> {
         let mut out = original.to_vec();
         let logs = match self {
@@ -47,14 +74,11 @@ impl Layer {
                 out = web_a1::inject_index_html(std::str::from_utf8(original)?)?.into_bytes();
                 vec!["✓ [A1] 已更新网页入口与布局脚本".into()]
             }
-            Self::A2 => {
-                let mut logs = web_a2::patch_main_js_bytes(&mut out, &cfg.ui)?;
-                if cfg.services.osd == ServiceMode::RemoveB2 {
-                    web_a2::remove_osd_settings(&mut out)?;
-                    logs.push("✓ [A2] 已移除工具页「OSD 设置」、页面组件及 CapsLock / NumLock 通知读写和订阅".into());
-                }
-                logs
-            }
+            Self::A2 => web_a2::patch_with_osd(
+                &mut out,
+                &cfg.ui,
+                cfg.services.osd == ServiceMode::RemoveB2,
+            )?,
             Self::A3 => wpf_a3::patch_dll_bytes(&mut out, &cfg.ui, &cfg.services)?,
         };
         ensure!(out != original, "{self:?} 没有生成有效的补丁输出");
@@ -285,6 +309,7 @@ impl FilePlan {
         };
         ensure!(!original.is_empty(), "{name} 原件为空");
         let after = if enabled {
+            layer.check_baseline(&self.journal.source_version, original)?;
             let (out, logs) = layer.render(original, cfg)?;
             self.logs.extend(logs);
             out
@@ -336,7 +361,7 @@ impl FilePlan {
                     CSS => data == web_a1::ASSET_CSS.as_bytes(),
                     _ => candidates(&self.dir, cfg)
                         .iter()
-                        .any(|c| data == web_a1::build_js_with_config(&c.ui).as_bytes()),
+                        .any(|c| web_a1::matches_legacy_script(data, &c.ui)),
                 };
                 ensure!(legacy && matches, "{name} 归属不明或已有外部修改，拒绝覆盖");
             }
@@ -478,6 +503,67 @@ fn candidates(dir: &Path, requested: &SlimmerConfig) -> Vec<SlimmerConfig> {
         ..SlimmerConfig::conservative_hide()
     });
     configs
+}
+
+pub(crate) fn has_verified_current_journal(dir: &Path) -> Result<bool> {
+    if !backup::safe_join_under(dir, JOURNAL)?.try_exists()? {
+        return Ok(false);
+    }
+    let plan = FilePlan::open(dir)?;
+    Ok(!plan.journal.files.is_empty())
+}
+
+/// 只返回可带入归档的文件，永不跨版本重放它们。新版接管前逐层核对干净原件。
+pub(crate) fn upgrade_files(
+    dir: &Path,
+    require_clean: bool,
+    allow_partial_old: bool,
+) -> Result<(Vec<String>, Option<String>)> {
+    let plan = FilePlan::open(dir)?;
+    ensure!(
+        allow_partial_old
+            || !plan
+                .journal
+                .files
+                .values()
+                .any(|entry| entry.pending.is_some()),
+        "文件补丁仍有待提交记录，请先在原版本完成还原"
+    );
+    let mut files = vec![JOURNAL.to_owned(), CSS.to_owned(), JS.to_owned()];
+    for layer in [Layer::A1, Layer::A2, Layer::A3] {
+        files.push(format!("{}{}", layer.path(), backup::BACKUP_SUFFIX));
+        if require_clean {
+            let path = backup::safe_join_under(dir, layer.path())?;
+            let bytes = read(&path)?.with_context(|| format!("缺少新版原件 {}", layer.path()))?;
+            layer.check_baseline(&plan.journal.source_version, &bytes)?;
+        }
+    }
+    let mut present = Vec::new();
+    for rel in files {
+        let path = backup::safe_join_under(dir, &rel)?;
+        if path.try_exists()? {
+            ensure!(path.is_file(), "备份类型异常：{rel}");
+            present.push(rel);
+        }
+    }
+    let mut note = None;
+    if require_clean {
+        ensure!(
+            present.is_empty(),
+            "新版目录已有补丁或备份，拒绝接管：{}",
+            present.join("、")
+        );
+    } else if !present.is_empty() {
+        // 复用还原的全量校验，绝不提交计划。已覆盖安装时允许将残余旧备份作为只读证据纳入快照。
+        if let Err(err) = prepare(dir, None) {
+            if allow_partial_old {
+                note = Some("旧版目录文件已不完整，现存备份已按只读证据纳入快照。".into());
+            } else {
+                return Err(err).context("旧版补丁或原件备份未通过还原预检");
+            }
+        }
+    }
+    Ok((present, note))
 }
 
 pub(crate) fn prepare(dir: &Path, cfg: Option<&SlimmerConfig>) -> Result<FilePlan> {

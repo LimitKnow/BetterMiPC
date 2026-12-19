@@ -187,6 +187,54 @@ fn pending_restore_is_not_reported_as_active_pruning() {
 }
 
 #[test]
+fn supported_versions_cannot_share_a_nonempty_vault() {
+    let f = Fixture::new("supported_cross_version");
+    let vault = prepare_vault(&f.version());
+    let new = f.0.join("6.0.2.30");
+    fs::create_dir_all(new.join("dist")).unwrap();
+    let mut cfg = SlimmerConfig::all_keep();
+    cfg.files_only = true;
+    let err = ops::apply_all(Some(&new), &cfg, true).unwrap_err();
+    assert!(format!("{err:#}").contains("跨版本"));
+    assert!(ops::revert_all(Some(&new), true, true).is_err());
+    assert!(ops::preview_purge(Some(&new)).is_err());
+    assert_eq!(
+        fs::read(vault.join("files/XaAppStore.exe")).unwrap(),
+        b"fixture"
+    );
+    assert!(!new.join("XaAppStore.exe").exists());
+}
+
+#[test]
+fn relabeling_an_old_bundle_does_not_enable_the_new_patch_set() {
+    let f = Fixture::new("mixed_60230");
+    let new = f.0.join("6.0.2.30");
+    fs::create_dir_all(new.join("dist/static/js")).unwrap();
+    let mut ui = UiConfig::all_keep();
+    ui.home_banner = UiAction::Remove;
+    ui.cc_perf_mode = UiAction::Hide;
+    let files = ["dist/index.html", web_a2::MAIN_JS_REL, wpf_a3::TARGET_DLL];
+    for file in files {
+        fs::copy(f.version().join(file), new.join(file)).unwrap();
+    }
+    for result in [
+        web_a1::apply(&new, &ui),
+        web_a2::apply(&new, &ui),
+        wpf_a3::apply(&new, &ui, &bettermipc::config::ServiceConfig::all_keep()),
+    ] {
+        assert!(format!("{:#}", result.unwrap_err()).contains("6.0.2.30 原件"));
+    }
+    for file in files {
+        assert_eq!(
+            fs::read(f.version().join(file)).unwrap(),
+            fs::read(new.join(file)).unwrap()
+        );
+        assert!(!backup::backup_path(&new.join(file)).exists());
+    }
+    assert!(!new.join(".bettermipc-patches.json").exists());
+}
+
+#[test]
 fn audit_control_wrong_version_restore_rejected() {
     let f = Fixture::new("cross_control");
     let vault = prepare_vault(&f.version());

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 slint::include_modules!();
+#[path = "upgrade.rs"]
+mod wizard;
 
 fn read_config_from_ui(win: &AppWindow) -> SlimmerConfig {
     SlimmerConfig {
@@ -44,6 +46,8 @@ fn read_config_from_ui(win: &AppWindow) -> SlimmerConfig {
 }
 
 fn write_config_to_ui(win: &AppWindow, cfg: &SlimmerConfig) {
+    win.set_choices_loaded(false);
+    win.set_choices_guard_warning(false);
     win.set_ui_top_app_store(cfg.ui.top_app_store.to_index());
     win.set_ui_top_migrate(cfg.ui.top_migrate.to_index());
     win.set_ui_nav_feedback(cfg.ui.nav_feedback.to_index());
@@ -98,6 +102,7 @@ fn load_target_options(
 }
 
 fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Option<PathBuf> {
+    wizard::reset(win);
     match ops::detect_status(custom_dir.as_deref()) {
         Ok(st) => {
             let reason = if !win.get_target_ready() || custom_dir.as_ref() != Some(&st.version_dir)
@@ -107,10 +112,26 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
                 reason
             };
             load_target_options(win, st.files_only, st.applied_config.as_ref(), reason);
+            win.set_upgrade_required(st.upgrade_required);
             win.set_target_ready(true);
             win.set_target_dir(st.version_dir.to_string_lossy().to_string().into());
             win.set_vault_warning(st.vault_warning.unwrap_or_default().into());
-            if reason == Refresh::Select {
+            if st.upgrade_required {
+                write_config_to_ui(win, &SlimmerConfig::all_keep());
+                win.set_active_tab(3);
+                win.set_log_text("已暂停应用、还原与清空，请先使用升级助手。".into());
+            } else if st.isolated_vault
+                && st.applied_config.is_none()
+                && reason == Refresh::Select
+                && !ops::upgrade::has_applied_once(&st.version_dir)
+                && ops::upgrade::has_available_profiles(&st.version_dir, st.files_only)
+            {
+                write_config_to_ui(win, &SlimmerConfig::all_keep());
+                win.set_active_tab(3);
+                win.set_log_text(
+                    "新版保险箱尚无已应用配置。请检查升级快照或手动选择精简项。".into(),
+                );
+            } else if reason == Refresh::Select {
                 let source = if st.applied_config.is_some() {
                     "已载入此目录的配置"
                 } else if !win.get_files_only()
@@ -143,7 +164,9 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
             if st.continuity_active {
                 tags.push("互联修复");
             }
-            let badge = if tags.is_empty() {
+            let badge = if st.upgrade_required {
+                format!("v{} · 等待升级检查", st.version_name)
+            } else if tags.is_empty() {
                 format!("v{} · 未检测到补丁", st.version_name)
             } else {
                 format!("v{} · 已启用 {}", st.version_name, tags.join("+"))
@@ -158,6 +181,7 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
             Some(st.version_dir)
         }
         Err(e) => {
+            win.set_upgrade_required(false);
             win.set_target_ready(false);
             win.set_files_only(true);
             write_config_to_ui(win, &SlimmerConfig::all_keep());
@@ -185,7 +209,10 @@ fn clear_pending_purge(win: &AppWindow, purge_ref: &std::sync::Mutex<Option<Purg
 }
 
 fn can_modify(win: &AppWindow) -> bool {
-    win.get_target_ready() && !win.get_busy() && !win.get_confirm_purge_open()
+    win.get_target_ready()
+        && !win.get_busy()
+        && !win.get_confirm_purge_open()
+        && !win.get_upgrade_required()
 }
 
 fn main() -> anyhow::Result<()> {
@@ -195,6 +222,7 @@ fn main() -> anyhow::Result<()> {
 
     let win = AppWindow::new()?;
     let custom_dir = Rc::new(RefCell::new(refresh(&win, &None, Refresh::Select)));
+    wizard::bind(&win, &custom_dir);
     let pending_purge = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     {
@@ -207,7 +235,7 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
             if let Some(folder) = rfd::FileDialog::new()
-                .set_title("选择小米电脑管家安装目录或 6.0.0.39 版本目录")
+                .set_title("选择小米电脑管家安装目录或版本目录（6.0.0.39 / 6.0.2.30）")
                 .pick_folder()
             {
                 clear_pending_purge(&win, purge_ref.as_ref());
@@ -565,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_scope_survives_presets_and_refresh_until_new_selection() {
+    fn offline_scope_and_upgrade_controls_survive_refresh_without_live_changes() {
         platform::set_platform(Box::new(Headless)).unwrap();
         let win = AppWindow::new().unwrap();
         let mut saved = SlimmerConfig::all_keep();
@@ -593,5 +621,96 @@ mod tests {
         load_target_options(&win, true, Some(&SlimmerConfig::default()), Refresh::Select);
         assert!(read_config_from_ui(&win).files_only);
         assert!(!read_config_from_ui(&win).lan_continuity_fix);
+
+        check_wizard(&win);
+    }
+
+    fn check_wizard(win: &AppWindow) {
+        win.set_target_ready(true);
+        win.set_active_tab(3);
+        win.set_target_dir(r"D:\小米电脑管家副本\6.0.2.30".into());
+        win.set_status_badge("v6.0.2.30 · 等待升级检查".into());
+        win.window().set_size(slint::PhysicalSize::new(740, 620));
+        win.show().unwrap();
+        win.set_upgrade_required(true);
+        assert!(!can_modify(win));
+        let review = ops::upgrade::Review {
+            dir: "version".into(),
+            files_only: true,
+            notes: vec![
+                r"当前保险箱 · D:\小米电脑管家副本\_bettermipc_vault".into(),
+                "未查询系统服务、计划任务或进程拦截设置。".into(),
+                "检测到覆盖升级 6.0.0.39 → 6.0.2.30，新版三份原件已核验。".into(),
+                "原版本目录已消失，仅能保存现存保险箱，无法补回旧原件。".into(),
+                "保留共享保险箱，启用新版独立目录。不导入旧服务、任务 XML 或文件。".into(),
+                "后台记录 2 项，旧目录备份及辅助文件 0 项，有已保存的选择。".into(),
+                format!(
+                    r"快照数据 2.36 MiB · D:\小米电脑管家副本\_bettermipc_upgrades\6.0.0.39\{}",
+                    "abc123ef".repeat(8)
+                ),
+            ],
+            blockers: Vec::new(),
+            action: Some(ops::upgrade::Action::Isolate),
+            confirmation: "a".repeat(64),
+            profiles: Vec::new(),
+            has_guard_receipt: false,
+        };
+        wizard::show_review(win, review.clone(), "");
+        assert_eq!(win.get_upgrade_action(), 3);
+        assert!(!win.get_upgrade_token().is_empty());
+        let confirmation = win.window().take_snapshot().unwrap();
+        assert_eq!((confirmation.width(), confirmation.height()), (740, 620));
+
+        // 覆盖 4 种 upgrade-action 状态及 Tab 1 跨版本锁提示渲染
+        for (act, expected_code) in [
+            (ops::upgrade::Action::Prepare, 1),
+            (ops::upgrade::Action::SwitchVault, 2),
+            (ops::upgrade::Action::CleanB1AndIsolate, 4),
+        ] {
+            let mut r = review.clone();
+            r.action = Some(act);
+            wizard::show_review(win, r, "");
+            assert_eq!(win.get_upgrade_action(), expected_code);
+            assert!(win.window().take_snapshot().is_ok());
+        }
+        win.set_active_tab(1);
+        win.set_files_only(false);
+        assert!(win.window().take_snapshot().is_ok());
+        win.set_active_tab(3);
+        win.set_files_only(true);
+
+        let mut next = review;
+        next.notes = vec!["新版三份原件已核验，可按新版文件重新生成补丁。".into()];
+        next.action = None;
+        next.confirmation.clear();
+        next.profiles = vec![
+            ops::upgrade::Profile {
+                id: "b".repeat(64),
+                before_install: true,
+                created_at: "2026-12-19 22:00".into(),
+                summary: "界面12项 · 后台10组".into(),
+            },
+            ops::upgrade::Profile {
+                id: "c".repeat(64),
+                before_install: false,
+                created_at: String::new(),
+                summary: String::new(),
+            },
+        ];
+        win.set_upgrade_required(false);
+        win.set_status_badge("v6.0.2.30 · 未检测到补丁".into());
+        wizard::show_review(win, next, "");
+        let selection = win.window().take_snapshot().unwrap();
+        assert_ne!(confirmation.as_bytes(), selection.as_bytes());
+        wizard::reset(win);
+        assert!(win.get_upgrade_token().is_empty() && win.get_upgrade_action() == 0);
+        assert!(can_modify(win));
+        win.set_active_tab(0);
+        win.set_files_only(false);
+        win.set_choices_loaded(true);
+        win.set_choices_guard_warning(true);
+        win.set_opt_lan_continuity_fix(false);
+        assert!(win.window().take_snapshot().is_ok());
+        win.hide().unwrap();
     }
 }

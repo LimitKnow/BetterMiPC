@@ -131,7 +131,7 @@ pub(super) fn check_recovery(dir: &Path, st: &ServicePruneState) -> Result<()> {
 }
 
 // 比较确认前后的内容和目录结构。禁止递归经过重解析点。
-fn digest(path: &Path, hash: &mut Sha256) -> Result<()> {
+fn digest(path: &Path, hash: &mut Sha256) -> Result<u64> {
     backup::ensure_no_reparse_point(path)?;
     let name = path
         .file_name()
@@ -143,24 +143,33 @@ fn digest(path: &Path, hash: &mut Sha256) -> Result<()> {
     if meta.is_file() {
         hash.update([0]);
         hash.update(meta.len().to_le_bytes());
-        std::io::copy(&mut fs::File::open(path)?, hash)?;
+        let len = std::io::copy(&mut fs::File::open(path)?, hash)?;
+        if len != meta.len() {
+            bail!("读取期间备份大小发生变化：{}", path.display());
+        }
+        Ok(len)
     } else if meta.is_dir() {
         hash.update([1]);
         let children = entries(path)?;
         hash.update((children.len() as u64).to_le_bytes());
-        for child in children {
-            digest(&child, hash)?;
-        }
+        children.iter().try_fold(0u64, |total, child| {
+            total
+                .checked_add(digest(child, hash)?)
+                .context("归档大小超出范围")
+        })
     } else {
         bail!("未知文件类型：{}", path.display())
     }
-    Ok(())
 }
 
-fn fingerprint(path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn measure(path: &Path) -> Result<([u8; 32], u64)> {
     let mut hash = Sha256::new();
-    digest(path, &mut hash)?;
-    Ok(hash.finalize().into())
+    let size = digest(path, &mut hash)?;
+    Ok((hash.finalize().into(), size))
+}
+
+pub(crate) fn fingerprint(path: &Path) -> Result<[u8; 32]> {
+    Ok(measure(path)?.0)
 }
 
 pub fn preview_purge(dir: &Path) -> Result<PurgePlan> {

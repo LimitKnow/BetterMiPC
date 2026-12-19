@@ -11,7 +11,12 @@ use anyhow::bail;
 #[cfg(windows)]
 mod identity;
 
-pub const SUPPORTED_VERSION: &str = "6.0.0.39";
+pub const VERSION_60230: &str = "6.0.2.30";
+pub const SUPPORTED_VERSIONS: [&str; 2] = ["6.0.0.39", VERSION_60230];
+
+pub fn is_supported_version(version: &str) -> bool {
+    SUPPORTED_VERSIONS.contains(&version)
+}
 
 pub fn find_install_root() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -97,10 +102,16 @@ pub fn require_install(dir: &Path, check_core: bool) -> Result<()> {
     {
         let registered = identity::registered_dir()
             .context("未找到当前小米电脑管家安装登记，副本请使用 --files-only")?;
-        if dir.file_name() != Some(std::ffi::OsStr::new(SUPPORTED_VERSION))
+        if !dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_supported_version)
             || fs::canonicalize(&registered)? != fs::canonicalize(dir)?
         {
-            bail!("仅允许对登记的 {SUPPORTED_VERSION} 安装目录修改系统。副本请使用 --files-only")
+            bail!(
+                "仅允许对已登记的 {} 安装目录修改系统。副本请使用 --files-only",
+                SUPPORTED_VERSIONS.join(" 或 ")
+            )
         }
         verify_product(dir)?;
         if check_core {
@@ -141,6 +152,7 @@ pub fn detect_versions(root: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
 pub fn resolve_version_dir(override_dir: Option<&Path>) -> Result<(PathBuf, Vec<PathBuf>)> {
     if let Some(dir) = override_dir {
         let dir = std::path::absolute(dir)?;
+        backup::ensure_live_target(&dir)?;
         if dir
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -272,6 +284,26 @@ mod tests {
         }
     }
     #[test]
+    fn support_is_exact_and_independent_of_directory_syntax() {
+        for version in ["6.0.0.39", "6.0.2.30"] {
+            assert!(is_supported_version(version));
+        }
+        for version in [
+            "6.0.2.29",
+            "6.0.2.31",
+            "06.0.2.30",
+            "6.0.2.030",
+            "6.0.2.30 ",
+            "6.0.0.40",
+            "6.0",
+            "",
+        ] {
+            assert!(!is_supported_version(version), "{version}");
+        }
+        assert!(parse_version("6.0.2.31").is_some());
+    }
+
+    #[test]
     fn old_version_requires_a_product() {
         assert!(parse_version("1.0").is_none());
         assert!(parse_version("6.0.0.39").is_some());
@@ -288,7 +320,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    #[ignore = "只读验证本机登记的 6.0.0.39 和互联服务程序签名"]
+    #[ignore = "只读验证本机登记的受支持版本和互联服务程序签名"]
     fn registered_install_identity() {
         let (dir, _) = resolve_version_dir(None).unwrap();
         require_install(&dir, true).unwrap();

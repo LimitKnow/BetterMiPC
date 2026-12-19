@@ -11,7 +11,8 @@ use std::sync::{Mutex, OnceLock};
 
 pub const BACKUP_SUFFIX: &str = ".orig.bak";
 pub const VAULT_DIR_NAME: &str = "_bettermipc_vault";
-const LEGACY_VAULT_DIR_NAME: &str = "_mipcm_slimmer_vault";
+pub(crate) const UPGRADE_HISTORY: &str = "_bettermipc_upgrades";
+pub(crate) const LEGACY_VAULT_DIR_NAME: &str = "_mipcm_slimmer_vault";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -30,7 +31,8 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn normalize_vault_lock_path(version_dir: &Path) -> PathBuf {
-    let vault = vault_root_for(version_dir);
+    // 切换到新版独立保险箱前后，所有版本仍共用同一把锁。
+    let vault = shared_vault_for(version_dir);
     if vault.exists() {
         return fs::canonicalize(&vault).unwrap_or(vault);
     }
@@ -58,6 +60,7 @@ pub struct OperationLock {
 
 impl OperationLock {
     pub fn acquire(version_dir: &Path) -> Result<Self> {
+        ensure_live_target(version_dir)?;
         Self::acquire_key(lock_key_for(version_dir), false)
     }
 
@@ -178,6 +181,23 @@ fn acquire_windows_mutex(key: &str, system: bool) -> Result<*mut core::ffi::c_vo
     }
 }
 
+/// 快照和保险箱中也可能有形似安装目录的文件夹，不允许把它们作为工作副本。
+pub(crate) fn ensure_live_target(dir: &Path) -> Result<()> {
+    let reserved = |path: &Path| {
+        path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            name.eq_ignore_ascii_case(UPGRADE_HISTORY)
+                || name.eq_ignore_ascii_case(VAULT_DIR_NAME)
+                || name.eq_ignore_ascii_case(LEGACY_VAULT_DIR_NAME)
+                || name.to_ascii_lowercase().starts_with("_bettermipc_vault_")
+        })
+    };
+    if reserved(dir) || fs::canonicalize(dir).is_ok_and(|path| reserved(&path)) {
+        bail!("归档与保险箱只用于保存备份，不能选作操作目录");
+    }
+    Ok(())
+}
+
 /// 拒绝符号链接与 NTFS 重解析点（目录联接 / 挂载点），防止提权路径劫持。
 pub fn ensure_no_reparse_point(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -185,29 +205,22 @@ pub fn ensure_no_reparse_point(path: &Path) -> Result<()> {
             if meta.file_type().is_symlink() {
                 bail!("安全护栏拦截：拒绝操作符号链接 {}", path.display());
             }
+            #[cfg(windows)]
+            {
+                // 直接复用不跟随链接的元数据，长归档路径也不依赖第二次 Win32 查询成功。
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    bail!(
+                        "安全护栏拦截：检测到 NTFS 重解析点/目录联接 {}",
+                        path.display()
+                    );
+                }
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             return Err(e).with_context(|| format!("读取路径元数据失败: {}", path.display()));
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
-        }
-        const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-
-        let wide = to_wide_null(path.as_os_str());
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!(
-                "安全护栏拦截：检测到 NTFS 重解析点/目录联接 {}",
-                path.display()
-            );
         }
     }
 
@@ -384,7 +397,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// 首次备份先在同目录写完、刷盘并逐字节校验，再以不允许覆盖的方式发布。
-pub(crate) fn create_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub fn create_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write_staged(path, data, true)
 }
 
@@ -539,7 +552,7 @@ fn replace_file_same_volume(tmp_path: &Path, dst_path: &Path) -> Result<()> {
 
 /// 隔离保险箱根目录：放在产品安装根目录同级的 `_bettermipc_vault`（若存在历史旧版 `_mipcm_slimmer_vault` 则自动兼容沿用），
 /// 即使在 B2 物理永久移除模式下，也保留可还原副本（直到用户主动清空保险箱）。
-pub fn vault_root_for(version_dir: &Path) -> PathBuf {
+pub(crate) fn shared_vault_for(version_dir: &Path) -> PathBuf {
     let base = version_dir.parent().unwrap_or(version_dir);
     let current = base.join(VAULT_DIR_NAME);
     if !current.exists() {
@@ -549,6 +562,33 @@ pub fn vault_root_for(version_dir: &Path) -> PathBuf {
         }
     }
     current
+}
+
+pub(crate) fn isolated_vault_for(version_dir: &Path) -> PathBuf {
+    let ver = version_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| super::process::is_supported_version(s))
+        .unwrap_or(super::process::VERSION_60230);
+    version_dir
+        .parent()
+        .unwrap_or(version_dir)
+        .join(format!("{VAULT_DIR_NAME}_{ver}"))
+}
+
+/// 仅升级助手在复核后原子发布独立目录。目录存在但不可读时禁止回落至旧保险箱。
+pub fn vault_root_for(version_dir: &Path) -> PathBuf {
+    if let Some(ver) = version_dir.file_name().and_then(|s| s.to_str())
+        && super::process::is_supported_version(ver)
+        && ver != "6.0.0.39"
+    {
+        let isolated = isolated_vault_for(version_dir);
+        if !matches!(fs::symlink_metadata(&isolated), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return isolated;
+        }
+    }
+    shared_vault_for(version_dir)
 }
 
 /// 递归复制文件或目录（拒绝符号链接与重解析点）。

@@ -17,7 +17,7 @@ const INJECT_START: &str = "<!-- bettermipc:start -->";
 const INJECT_END: &str = "<!-- bettermipc:end -->";
 const LEGACY_INJECT_START: &str = "<!-- mipcm-slimmer:start -->";
 
-pub(crate) fn build_js_with_config(ui: &UiConfig) -> String {
+fn config_line(ui: &UiConfig) -> String {
     let cfg_json = serde_json::json!({
         "top_app_store": ui.top_app_store.as_str(),
         "top_migrate": ui.top_migrate.as_str(),
@@ -32,7 +32,26 @@ pub(crate) fn build_js_with_config(ui: &UiConfig) -> String {
         "tool_cleaner": ui.tool_cleaner.as_str(),
         "tool_boot_boost": ui.tool_boot_boost.as_str(),
     });
-    format!("window.__BETTERMIPC_CONFIG__ = {};\n{}", cfg_json, ASSET_JS)
+    format!("window.__BETTERMIPC_CONFIG__ = {cfg_json};\n")
+}
+
+pub(crate) fn build_js_with_config(ui: &UiConfig) -> String {
+    config_line(ui) + ASSET_JS
+}
+
+/// 旧版没有清单时，配置行须能从已知配置重现，正文只接受当前脚本或旧版固定摘要。
+pub(crate) fn matches_legacy_script(data: &[u8], ui: &UiConfig) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(body) = data.strip_prefix(config_line(ui).as_bytes()) else {
+        return false;
+    };
+    body == ASSET_JS.as_bytes()
+        || matches!(
+            format!("{:x}", Sha256::digest(body)).as_str(),
+            // v1.0.4 前端脚本，分别为 LF 和 CRLF 检出。
+            "2969a599a34e46e9a56133fd21bc0d032f0a576714e3467e8932fae6ba277366"
+                | "db241781552ca6458a042637f97618a05b763c710758c75994dd1c67579b927c"
+        )
 }
 
 pub(crate) fn has_injection(html: &str) -> bool {

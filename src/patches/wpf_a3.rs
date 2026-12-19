@@ -134,7 +134,7 @@ pub fn patch_dll_bytes(
             "控制中心窗口常量高度 568.0→468.0",
         )?;
 
-        // 替换 IL 中所有 `ldc.r8 568.0`（6.0.0.39 中精确有 5 处，全部属于 ControlCenter 窗口尺寸控制）
+        // 替换 IL 中所有 `ldc.r8 568.0`（6.0.0.39 和 6.0.2.30 中精确有 5 处，全部属于 ControlCenter 窗口尺寸控制）
         let mut il_hits = 0usize;
         let mut pos = 0usize;
         // 仅扫描 CLR 元数据前方的 IL 代码区，不误触资源区

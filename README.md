@@ -1,13 +1,13 @@
 # BetterMiPC
 
-面向 **小米电脑管家 `6.0.0.39`**（Windows x64）的独立开源界面精简美化与后台服务清理工具，主体使用 Rust 编写，提供原生图形界面（Slint）与命令行（CLI）双端入口。
+面向 **小米电脑管家 `6.0.0.39` 和 `6.0.2.30`**（Windows x64）的独立开源界面精简美化与后台服务清理工具，主体使用 Rust 编写，提供原生图形界面（Slint）与命令行（CLI）双端入口。
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?style=flat-square)
-![Target](https://img.shields.io/badge/Target-XiaomiPCManager%206.0.0.39-FF6900?style=flat-square)
+![Target](https://img.shields.io/badge/Target-XiaomiPCManager%206.0.0.39%20%2F%206.0.2.30-FF6900?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-2EA043?style=flat-square)
 
-> **本文适用于 BetterMiPC v1.0.4，本机模式仅支持小米电脑管家 `6.0.0.39`（其它 `6.0.x` 与 `5.x` 暂不支持，详见[版本兼容与下载指引](#版本兼容与下载指引)）。** 下方截图来自 v1.0.3，按钮文案、IL 桩数量（v1.0.4 含 OSD 为 12 个）、离线模式和清空确认界面以当前版本为准。请前往 [GitHub Releases](https://github.com/LimitKnow/BetterMiPC/releases) 下载，下载后先用同批次的 `SHA256SUMS.txt` 核对文件，也可[从源码构建](#从源码构建与验证)。
+> **BetterMiPC v1.0.5 支持小米电脑管家 `6.0.0.39` 和 `6.0.2.30`。** 仅这两个精确版本可在核验通过后使用本机模式。新版的验证范围与升级顺序见[版本兼容与下载指引](#版本兼容与下载指引)。下方截图来自 v1.0.3，实际界面以当前版本为准。`v1.0.5` 新增「4. 升级助手」标签页，详见[升级与恢复指南](docs/upgrade-recovery.md)。请从 [GitHub Releases](https://github.com/LimitKnow/BetterMiPC/releases) 下载已发布版本，并使用同批次的 `SHA256SUMS.txt` 核对文件，也可[从源码构建](#从源码构建与验证)。
 >
 > 推荐预设会删除部分 Windows 服务和计划任务，并默认启用登录守护。工具会跳过受保护的核心服务和文件，但不能保证妙享桌面、小米互传或跨端剪贴板在所有环境下都正常。执行前请备份重要数据，阅读[操作与恢复](#操作与恢复)和[风险说明](DISCLAIMER.md)。
 
@@ -19,20 +19,22 @@
 
 | BetterMiPC 版本 | 支持的小米电脑管家版本 | 说明 |
 |---|---|---|
-| `v1.0.0` ～ `v1.0.4` | **`6.0.0.39`**（Windows x64） | 本机系统模式仅放行此精确版本；其它 `6.0.x` 与 `5.x` 暂不支持 |
+| `v1.0.5` | **`6.0.0.39`、`6.0.2.30`** | Windows x64。新增版本已用小米签名安装包解出的原件做离线验证，并内置 `6.0.0.39 → 6.0.2.30` 升级助手 |
+| `v1.0.0` ～ `v1.0.4` | **`6.0.0.39`** | 使用 `6.0.2.30` 时请升级 BetterMiPC |
 
-> 预览截图标题中的“6.0”仅指大版本系列，不代表所有 `6.0.x` 均可使用。
+> **验证范围**　`6.0.2.30` 已在隔离副本验证界面补丁、OSD、预设切换和文件还原。未在该版本的真实安装上验证 Windows 服务、计划任务、重启、托盘和手机互联。应用补丁会校验对应原件的 SHA-256，同版本不同构建可能被拒绝。详见[适配记录](docs/compatibility-6.0.2.30.md)。
 
 ### 2. 如何查看本机管家版本号
 
 任选其一即可：
 - 在小米电脑管家内打开「设置 → 关于」查看版本号；
-- 打开安装目录 `C:\Program Files\MI\XiaomiPCManager\`，查看其中的版本子目录名（应为 `6.0.0.39`）；
-- 右键主程序 `XiaomiPCManager.exe` → **属性** → **详细信息**，查看 **文件版本** 是否为 `6.0.0.39`。
+- 打开安装目录 `C:\Program Files\MI\XiaomiPCManager\`，查看其中的版本子目录名（应为 `6.0.0.39` 或 `6.0.2.30`）；
+- 右键主程序 `XiaomiPCManager.exe` → **属性** → **详细信息**，查看 **文件版本** 是否和版本目录一致。
 
 ### 3. 下载方式
 
 - **BetterMiPC 本体**：请从 [GitHub Releases](https://github.com/LimitKnow/BetterMiPC/releases) 下载对应版本，并使用同页面同批次的 `SHA256SUMS.txt` 核对摘要（或参考下文[从源码构建](#从源码构建与验证)）。
+- **小米电脑管家**　优先从[小米官网](https://pc.mi.com/pc-manager-help)获取适用于设备的版本。官网可能提供其他版本。请核对文件和签名，第三方合集里的每个程序都需要分别确认来源。
 - **小米电脑管家 `6.0.0.39`（第三方/社区历史版本分流）**：[夸克网盘分享链接](https://pan.quark.cn/s/ae8ce1b1bcf5)（外部第三方网盘链接，不由本项目托管、维护或分发；如链接失效请自行通过官方渠道获取或关注后续适配）。
 
 > **安全与验签提醒（运行前必看）**：本仓库不包含任何小米官方二进制文件，亦不对外部第三方网盘文件的可用性与完整性作担保。下载完成后、**运行或安装前**，请务必右键安装包 → **属性** → **数字签名**，确认签名有效且签名者为 **「北京小米智能科技有限公司」**，并在 **详细信息** 中核对版本；也可在 PowerShell 中执行（替换尖括号占位符为实际文件名）：
@@ -42,12 +44,12 @@
 > (Get-Item .\<下载的安装包文件名>.exe).VersionInfo | Select-Object FileVersion, ProductVersion
 > ```
 >
-> 部分封装安装程序的版本字段可能与解包后主程序略有差异，安装完成后请再按上方第 2 步核对 `XiaomiPCManager.exe` 文件版本为 `6.0.0.39`。
+> 部分封装安装程序的版本字段可能与解包后主程序略有差异，安装完成后请再按上方第 2 步核对 `XiaomiPCManager.exe` 文件版本与目录名一致，且在支持列表中。
 
 ### 4. 版本不匹配或升级时怎么办
 
-- **非 `6.0.0.39` 版本**：GUI 会自动降级为离线模式（禁用服务、任务、注册表与互联修复），CLI 系统模式会直接拒绝执行。**请勿通过手动修改文件夹名绕过**（程序会同时校验 Windows 安装登记、PE 文件版本资源与小米离线数字签名）。如需支持新版本，可在 GitHub Issues 反馈目标版本号。
-- **计划升级管家前**：请先在 `6.0.0.39` 状态下执行 **「还原修改」** / `BetterMiPC_CLI.exe revert`。升级后目录版本变化会触发跨版本保护，工具将拒绝用旧版备份自动还原或直接清空旧保险箱。
+- **版本不在支持列表或安装核验失败**：GUI 会自动降级为离线模式（禁用服务、任务、注册表与互联修复），CLI 系统模式会直接拒绝执行。**请勿通过手动修改文件夹名绕过**（程序会同时校验 Windows 安装登记、PE 文件版本资源与小米离线数字签名）。如需支持新版本，可在 GitHub Issues 反馈目标版本号。
+- **从 `6.0.0.39` 升级到 `6.0.2.30` 前**，请在「4. 升级助手」（或 `BetterMiPC_CLI.exe upgrade check` / `prepare`）保存升级前快照，再执行「还原修改」或 `BetterMiPC_CLI.exe revert`。如提示待重启，重启后复核，确认无待恢复项再升级。已经直接覆盖安装且遇到跨版本提示时，请使用「4. 升级助手」核对、归档旧保险箱并启用新版独立保险箱，切勿自行改名、混用或清空。详见[升级与恢复指南](docs/upgrade-recovery.md)。
 
 ---
 
@@ -81,12 +83,13 @@
 - **核心互联服务 `micont_service` 体检与修复**
   - `repair-micont` 可单独检查和修复缺失、禁用或停止的服务。该命令可能重建服务或更改其启动、依赖和故障恢复设置。请单独保留原配置，`revert` 不负责撤销这次独立修复。
   - `continuity apply` 调整服务启动顺序与依赖，并创建以 SYSTEM 身份运行的登录守护任务 `\BetterMiPC_ContinuityLogonGuard`。该任务可检查本地互联日志并重启相关服务，详见[隐私说明](SECURITY.md)。可用 `continuity revert` 单独撤销。
+- **跨版本升级助手（`6.0.0.39 → 6.0.2.30` 单向迁移与保险箱隔离）**：提供 GUI「4. 升级助手」与 CLI `upgrade check / prepare / archive / config`，支持升级前只读核对与快照保存、完整还原后直接启用新版独立保险箱（`_bettermipc_vault_<版本>`）、覆盖升级后隔离归档旧保险箱（`_bettermipc_upgrades`）、显式二次确认解除已核实的旧 B1 残留、来源未知旧保险箱安全归档脱困；配置导出写无 BOM UTF-8 JSON 且不自动应用，互联自愈默认关闭并在可能覆盖现有登录守护时高亮提示。详见[升级与恢复指南](docs/upgrade-recovery.md)。
 
 ---
 
 ## 进程、内存与磁盘瘦身实测
 
-> 下表保留早期版本在 Windows x64、管家 `6.0.0.39` 上的进程内存快照和保险箱大小。合计按进程占用相加，共享页可能重复计入。各行描述预期效果，不代表 1.0.4 的实测收益。移入同盘保险箱通常不会立即释放磁盘空间。
+> 下表保留早期版本在 Windows x64、管家 `6.0.0.39` 上的进程内存快照和保险箱大小。合计按进程占用相加，共享页可能重复计入。各行描述预期效果，未在 6.0.2.30 上重新测量。移入同盘保险箱通常不会立即释放磁盘空间。
 
 ### 瘦身总览
 
@@ -155,12 +158,12 @@ flowchart LR
 ### 前置条件
 
 - Windows 10 / Windows 11 (x64)
-- 系统操作只支持在 Windows 登记的 **小米电脑管家 `6.0.0.39`**，并校验管家主程序的版本和小米发布者签名。重建互联服务前还会校验服务程序。安装登记或验签失败时请先核对安装来源。
+- 系统操作只支持在 Windows 登记的 **小米电脑管家 `6.0.0.39` 和 `6.0.2.30`**，并校验管家主程序的版本和小米发布者签名。重建互联服务前还会校验服务程序。安装登记或验签失败时请先核对安装来源。
 - Release 构建包含管理员权限清单。请只在可信目录内使用可信的安装文件、配置、备份和状态记录。
 
 ### 图形界面
 
-1. 解压 Windows 完整包后启动 `BetterMiPC_GUI.exe`，或直接运行单独下载的 `BetterMiPC_GUI_v1.0.4.exe`，核对目标版本和操作模式。未通过安装核验的目录按离线模式处理，禁用系统修复入口。
+1. 解压 Windows 完整包后启动 `BetterMiPC_GUI.exe`，或直接运行单独下载的 `BetterMiPC_GUI_v1.0.5.exe`，核对目标版本和操作模式。未通过安装核验的目录按离线模式处理，禁用系统修复入口。
 2. 先查看已加载的配置。推荐预设移除 12 处通用界面项，保留首页电池卡，后台分组使用 B2，并启用双层局域网互联修复。**推荐移除和保守隐藏均默认 B2 移除 OSD**。如需键盘状态提示，请在后台服务页将 OSD 改为「保留」。已有配置按保存的选择加载。
 3. 应用后查看执行日志。关闭主窗口时管家可能仍在运行。请从托盘完整退出后再启动管家，或重启 Windows 以加载新文件。出现待删、待重启或冲突提示时，按下方说明核实。
 
@@ -187,6 +190,11 @@ flowchart LR
 
 # 按本机现有记录恢复
 .\BetterMiPC_CLI.exe revert
+
+# 6.0.0.39 → 6.0.2.30 升级助手（只读检查、保存快照、覆盖后归档与导出选择，详见 docs/upgrade-recovery.md）
+.\BetterMiPC_CLI.exe upgrade check
+.\BetterMiPC_CLI.exe upgrade prepare --confirm <检查输出确认码>
+.\BetterMiPC_CLI.exe upgrade archive --confirm <检查输出确认码>
 ```
 
 **离线副本**请放在单独的父目录中。程序会拒绝对与已登记安装共享产品根目录的副本执行离线修改。显式传入 `--dir` 指向副本的版本目录，并加 `--files-only`。它跳过 Windows 服务、任务及注册表修改，但仍会按预设修改副本中的插件和文件，并在父目录保存保险箱。
@@ -210,7 +218,7 @@ $root = 'C:\Program Files\MI\XiaomiPCManager'
 - **重装后发现旧登录守护。** 启用双层自愈时，工具会核对 v1.0.3 的原始任务定义，匹配后先备份再升级。请勿手动删除同名任务。若上次界面和后台精简已完成、仅互联自愈失败，保留保险箱，在「2. 后台服务与互联」点击「启用双层自愈」，或运行 `BetterMiPC_CLI.exe continuity apply`。该操作不会重做精简。若已选择还原且提示服务待重启，请先重启 Windows 并再次还原核对。
 - **先保存工作。** 系统模式默认只向目标安装内相关程序的窗口发送正常关闭请求。`--no-kill` 可跳过窗口关闭请求，B1/B2 仍可能停用或删除服务。
 - **保留备份和清单。** A1、A2、A3 会先在内存中计算补丁，再分步提交。版本目录内的 `.bettermipc-patches.json` 记录原件和输出的长度、SHA-256。对于只有 `.orig.bak` 的旧版备份，若现用文件与备份不同，需要根据配置重放补丁并逐字节核对。不能确认归属时请保留两份文件和旧配置，不要删除状态文件绕过拦截。
-- **确认保险箱的来源。** 默认使用版本目录旁的 `_bettermipc_vault`，该目录不存在时会沿用已有的 `_mipcm_slimmer_vault`。如果缺少索引、来源版本不明或发现跨版本冲突，请先备份目录并核对原始版本。请勿用清空操作处理冲突。
+- **确认保险箱的来源。** 默认使用版本目录旁的 `_bettermipc_vault`，该目录不存在时会沿用已有的 `_mipcm_slimmer_vault`。经升级助手确认切换后，新版使用版本独立目录 `_bettermipc_vault_<版本>`（如 `_bettermipc_vault_6.0.2.30`），旧保险箱原地保留、快照存入 `_bettermipc_upgrades`。请使用 `v1.0.5` 及以上版本操作独立保险箱，切勿用清空操作处理跨版本冲突。详见[升级与恢复指南](docs/upgrade-recovery.md)。
 - **区分部分成功与完成。** 文件、系统服务、计划任务和互联修复分别记录进度，整次操作不会自动一起回滚。遇到文件占用请解除占用后重试。服务待删或导入后待重启时，请保留记录，重启 Windows 后重新查看状态。如正在还原，请再次运行 `revert` 核实并继续处理。若外部程序已更改配置或任务定义，应先核实冲突，避免覆盖新设置。
 - **永久清理无法撤销。** `purge-vault` 默认只列出来源版本、保险箱路径和待清理项。确认已另存必要文件后，才考虑运行 `purge-vault --confirm`，复核列表并按提示输入 `PURGE`。程序在锁内复核并逐项记录结果。中断时已删除的项目无法用 `revert` 找回，保留状态并重新预览剩余项目。
 
@@ -272,8 +280,10 @@ cargo clippy --locked --all-targets -- -D warnings
 # 运行常规测试
 cargo test --locked --all-targets
 
-# 另行验证本机安装身份和真实文件副本
+# 单独验证真实副本前，按贡献指南准备两个版本的基线与 Node.js
+$env:BETTERMIPC_SAMPLE_60230 = 'D:\MiPC-test\6.0.2.30'
 cargo test --locked --all-targets -- --include-ignored
+node --test tests/header_actions.cjs
 
 # 编译 Release 优化产物（自动嵌入 UAC 清单；rustc 逆序匹配 --remap-path-prefix，宽前缀须放前面、精确路径放后面）
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$PWD=/src --remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=/cargo/registry -C link-arg=/PDBALTPATH:%_PDB%"
@@ -290,3 +300,4 @@ cargo build --release --locked
 - **免责声明**：使用或分发前请务必完整阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 - **安全与隐私**：详见 [SECURITY.md](SECURITY.md)。
 - **版本记录与贡献**：详见 [CHANGELOG.md](CHANGELOG.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **新版适配与升级指南**：详见 [6.0.2.30 适配记录](docs/compatibility-6.0.2.30.md) 与 [升级与恢复指南](docs/upgrade-recovery.md)。

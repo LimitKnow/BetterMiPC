@@ -1,5 +1,6 @@
 use anyhow::Result;
 use bettermipc::config::{ServiceMode, SlimmerConfig, UiAction};
+use bettermipc::ops::upgrade::{self, Action};
 use bettermipc::{elevate, ops};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 #[command(
     name = "BetterMiPC_CLI",
     version,
-    about = "BetterMiPC - 小米电脑管家 6.0.0.39 界面精简美化与后台服务永久移除工具 (A1+A2+A3+B1+B2)"
+    about = env!("CARGO_PKG_DESCRIPTION")
 )]
 struct Cli {
     #[command(subcommand)]
@@ -61,6 +62,11 @@ impl From<ServiceModeArg> for ServiceMode {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 6.0.0.39 → 6.0.2.30 升级助手。先用 check 核对，不运行安装程序
+    Upgrade {
+        #[command(subcommand)]
+        step: UpgradeStep,
+    },
     /// 查看当前安装路径与各层补丁状态
     Status {
         #[arg(long)]
@@ -184,6 +190,121 @@ enum ContinuityAction {
     },
 }
 
+#[derive(clap::Args)]
+struct UpgradeTarget {
+    /// 本机默认使用已登记的安装，副本请直接选择版本目录
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// 仅处理独立副本，不查询或修改系统服务
+    #[arg(long, requires = "dir")]
+    files_only: bool,
+}
+
+#[derive(Subcommand)]
+enum UpgradeStep {
+    /// 只读检查版本、保险箱、服务与登录守护，并列出可选快照
+    Check(UpgradeTarget),
+    /// 在旧版本上保存快照，不还原、不安装
+    Prepare {
+        #[command(flatten)]
+        target: UpgradeTarget,
+        /// 上一次 check 显示的完整确认码
+        #[arg(long)]
+        confirm: String,
+    },
+    /// 覆盖安装后归档旧保险箱并启用新版独立保险箱
+    Archive {
+        #[command(flatten)]
+        target: UpgradeTarget,
+        /// 上一次 check 显示的完整确认码
+        #[arg(long)]
+        confirm: String,
+        /// 当检测到已核实的旧 B1 残留时，显式允许先解除旧 B1 再归档切换
+        #[arg(long, conflicts_with = "files_only")]
+        clean_b1: bool,
+    },
+    /// 只输出旧版所选的界面和后台配置 JSON，互联自愈关闭，不直接应用
+    Config {
+        #[command(flatten)]
+        target: UpgradeTarget,
+        /// check 列出的完整快照编号
+        #[arg(long)]
+        snapshot: String,
+        /// 直接写入无 BOM UTF-8 JSON 文件（目标已存在时拒绝覆盖）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+fn powershell_path(path: &std::path::Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
+impl UpgradeStep {
+    fn target(&self) -> &UpgradeTarget {
+        match self {
+            Self::Check(target)
+            | Self::Prepare { target, .. }
+            | Self::Archive { target, .. }
+            | Self::Config { target, .. } => target,
+        }
+    }
+
+    fn run(&self) -> Result<()> {
+        let target = self.target();
+        let dir = target.dir.as_deref();
+        let offline = target.files_only;
+        match self {
+            Self::Check(_) => {
+                let review = upgrade::inspect(dir, offline)?;
+                println!("{}", review.summary());
+                for profile in &review.profiles {
+                    println!("{}  --snapshot {}", profile.title(), profile.id);
+                }
+                if let Some(action) = review.action {
+                    let verb = match action {
+                        Action::Prepare => "prepare",
+                        Action::SwitchVault | Action::Isolate => "archive",
+                        Action::CleanB1AndIsolate => "archive --clean-b1",
+                    };
+                    let mode = if offline { " --files-only" } else { "" };
+                    println!(
+                        "确认后在 PowerShell 运行\n& {} upgrade {verb} --dir {}{mode} --confirm {}",
+                        powershell_path(&std::env::current_exe()?),
+                        powershell_path(&review.dir),
+                        review.confirmation
+                    );
+                }
+                anyhow::ensure!(review.blockers.is_empty(), "升级检查未通过，未写入任何更改");
+            }
+            Self::Prepare { confirm, .. } => {
+                for line in upgrade::execute(dir, offline, Action::Prepare, confirm)? {
+                    println!("{line}");
+                }
+            }
+            Self::Archive {
+                confirm, clean_b1, ..
+            } => {
+                for line in upgrade::execute_archive(dir, offline, *clean_b1, confirm)? {
+                    println!("{line}");
+                }
+            }
+            Self::Config { snapshot, out, .. } => {
+                let cfg = upgrade::load_choices(dir, offline, snapshot)?;
+                let json = serde_json::to_string_pretty(&cfg)?;
+                if let Some(path) = out {
+                    let abs = std::path::absolute(path)?;
+                    bettermipc::infra::backup::create_file_atomic(&abs, json.as_bytes())?;
+                    println!("✓ 已写入配置（无 BOM UTF-8）: {}", abs.display());
+                } else {
+                    println!("{json}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn preset_to_config(preset: PresetArg) -> SlimmerConfig {
     match preset {
         PresetArg::Recommended => SlimmerConfig::recommended_remove(),
@@ -207,11 +328,14 @@ fn main() -> Result<()> {
             | Commands::RepairMicont { .. }
             | Commands::PurgeVault { confirm: true, .. }
     );
+    let needs_admin =
+        needs_admin || matches!(&cli.command, Commands::Upgrade{step} if !step.target().files_only);
     if needs_admin && elevate::try_relaunch_elevated()? {
         return Ok(());
     }
 
     match cli.command {
+        Commands::Upgrade { step } => step.run()?,
         Commands::Status { dir } => {
             let st = ops::detect_status(dir.as_deref())?;
             println!(
@@ -440,6 +564,66 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_cli_requires_confirmation_id_and_explicit_offline_target() {
+        assert_eq!(
+            powershell_path(std::path::Path::new(r"D:\副本 O'Brien\6.0.2.30")),
+            r"'D:\副本 O''Brien\6.0.2.30'"
+        );
+        for action in ["archive", "prepare", "config"] {
+            assert!(Cli::try_parse_from(["cli", "upgrade", action]).is_err());
+        }
+        assert!(Cli::try_parse_from(["cli", "upgrade", "check", "--files-only"]).is_err());
+        assert!(Cli::try_parse_from(["cli", "upgrade", "check", "--confirm", "yes"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "cli",
+                "upgrade",
+                "archive",
+                "--confirm",
+                "abc",
+                "--clean-b1",
+                "--dir",
+                "example",
+                "--files-only"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cli",
+                "upgrade",
+                "archive",
+                "--confirm",
+                "abc",
+                "--clean-b1"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cli",
+                "upgrade",
+                "config",
+                "--snapshot",
+                "abc",
+                "--out",
+                "out.json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cli",
+                "upgrade",
+                "check",
+                "--dir",
+                "example",
+                "--files-only"
+            ])
+            .is_ok()
+        );
+    }
     #[test]
     fn osd_removal_defaults_and_explicit_keep() {
         assert_eq!(SlimmerConfig::default().services.osd, ServiceMode::RemoveB2);

@@ -7,11 +7,15 @@ use crate::patches::{continuity, services, web_a1, web_a2, wpf_a3};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+pub mod upgrade;
+
 const APPLIED_CONFIG_NAME: &str = "applied_config.json";
 
 #[derive(Debug, Clone)]
 pub struct InstallStatus {
     pub files_only: bool,
+    pub upgrade_required: bool,
+    pub isolated_vault: bool,
     pub vault_warning: Option<String>,
     pub version_dir: PathBuf,
     pub version_name: String,
@@ -75,8 +79,15 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         .collect();
 
     let service_state = services::load_state_checked(&version_dir);
+    let foreign = upgrade::foreign_source(
+        &version_dir,
+        service_state.as_ref().ok().and_then(Option::as_ref),
+    )?;
+    let upgrade_required = foreign.is_some();
     let mut warnings = Vec::new();
-    if let Ok(Some(state)) = &service_state {
+    if let Some(old) = foreign {
+        warnings.push(format!("检测到跨版本保险箱 {old} → {version_name}。已暂停写入，先到「升级助手」检查，或运行 upgrade check。"));
+    } else if let Ok(Some(state)) = &service_state {
         if !state.awaiting_reboot.is_empty() {
             warnings.push(format!(
                 "待重启后再次还原核验的服务：{}",
@@ -91,6 +102,7 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         }
     }
     let (b1_b2_active, vaulted_items) = match service_state {
+        _ if upgrade_required => (false, 0),
         Ok(Some(svc_state)) => (
             // 仅剩还原后的重启复核记录时，保留恢复提示，避免把它显示为已启用精简。
             svc_state.total_items() > svc_state.awaiting_reboot.len(),
@@ -103,15 +115,26 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         }
     };
 
-    if let Err(err) = services::preflight_revert(&version_dir) {
+    if !upgrade_required && let Err(err) = services::preflight_revert(&version_dir) {
         warnings.push(format!("{err:#}"));
     }
     let vault_warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
-    let applied_config = read_saved_config(&version_dir)?;
+    let applied_config = if upgrade_required {
+        None
+    } else {
+        read_saved_config(&version_dir)?
+    };
     let files_only = applied_config.as_ref().is_some_and(|cfg| cfg.files_only)
         || process::require_install(&version_dir, false).is_err();
     let (continuity_active, continuity_summary, continuity_race_detected, micont_health) =
-        if files_only {
+        if upgrade_required {
+            (
+                false,
+                "跨版本，等待复核".into(),
+                false,
+                MicontHealth::Unknown("等待升级检查".into()),
+            )
+        } else if files_only {
             (
                 false,
                 "离线模式，未查询系统".into(),
@@ -130,6 +153,9 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
 
     Ok(InstallStatus {
         files_only,
+        upgrade_required,
+        isolated_vault: backup::vault_root_for(&version_dir)
+            == backup::isolated_vault_for(&version_dir),
         vault_warning,
         a1_active: web_a1::is_applied(&version_dir),
         a2_active: web_a2::is_patched(&version_dir),
@@ -148,6 +174,12 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
 }
 
 fn lock_target(dir: &Path, files_only: bool, core: bool) -> Result<Option<backup::OperationLock>> {
+    let lock = lock_scope(dir, files_only, core)?;
+    upgrade::check_current(dir, Some(files_only))?;
+    Ok(lock)
+}
+
+fn lock_scope(dir: &Path, files_only: bool, core: bool) -> Result<Option<backup::OperationLock>> {
     if files_only {
         process::require_copy(dir)?;
         return Ok(None);
@@ -259,6 +291,7 @@ pub fn apply_all_with_cleanup(
         close_affected(&version_dir, Some(cfg), &mut logs)?;
     }
     logs.extend(file_plan.commit()?);
+    upgrade::record_current(&version_dir, cfg.files_only)?;
     if let Err(err) = apply_services(&version_dir, &older_dirs, cfg, no_kill, blocked, &mut logs) {
         bail!(
             "文件补丁阶段已执行，后续操作未完成。请保留备份和保险箱，核对状态后重试或还原。\n{err:#}\n\n执行记录\n{}",
@@ -317,6 +350,7 @@ fn apply_services(
     // 持久化当前生效配置，下次启动 GUI 自动回显
     backup::ensure_trusted_vault_dir(&backup::vault_root_for(version_dir))?;
     persisted_cfg.save_to_file(&applied_config_path(version_dir))?;
+    upgrade::mark_applied_once(version_dir)?;
 
     if !cfg.files_only {
         let micont = services::detect_micont_health();
@@ -355,6 +389,14 @@ pub fn revert_all(
             .context("登录守护任务还原预检失败，尚未关闭程序或还原文件、后台服务")?;
     }
     let file_plan = crate::infra::file_plan::prepare(&version_dir, None)?;
+    // 旧工具仅在部分后台状态中写入版本。还原会清除该状态，先为现有非空保险箱保留归属。
+    if backup::vault_root_for(&version_dir).is_dir()
+        && (services::load_state_checked(&version_dir)?.is_some()
+            || !continuity::load_state_checked(&version_dir)?.is_empty()
+            || read_saved_config(&version_dir)?.is_some())
+    {
+        upgrade::record_current(&version_dir, files_only)?;
+    }
     let mut logs = vec![format!("▶ 开始还原: {}", version_dir.display())];
     if !no_kill && !files_only {
         close_affected(&version_dir, None, &mut logs)?;
@@ -450,6 +492,7 @@ pub fn apply_continuity_only(override_dir: Option<&Path>, no_restart: bool) -> R
 
     continuity::preflight_guard(&version_dir, true)
         .context("登录守护任务预检失败，本次尚未修改互联服务")?;
+    upgrade::record_current(&version_dir, false)?;
     let mut logs = vec![format!("▶ 目标版本目录: {}", version_dir.display())];
     logs.extend(continuity::apply(&version_dir, true, false, !no_restart)?);
     sync_applied_continuity_flag(&version_dir, true)?;
@@ -486,6 +529,7 @@ fn sync_applied_continuity_flag(version_dir: &Path, enabled: bool) -> Result<()>
 pub fn preview_purge(override_dir: Option<&Path>) -> Result<services::PurgePlan> {
     let (dir, _) = process::resolve_version_dir(override_dir)?;
     let _op_lock = backup::OperationLock::acquire(&dir)?;
+    upgrade::check_current(&dir, None)?;
     services::preview_purge(&dir)
 }
 
@@ -495,6 +539,10 @@ pub fn confirm_purge(plan: &services::PurgePlan) -> Result<Vec<String>> {
         bail!("目标版本目录已发生变化")
     }
     let _op_lock = backup::OperationLock::acquire(&dir)?;
+    upgrade::check_current(&dir, None)?;
+    let offline = read_saved_config(&dir)?.is_some_and(|c| c.files_only)
+        || process::require_install(&dir, false).is_err();
+    upgrade::record_current(&dir, offline)?;
     services::execute_purge(plan)
 }
 

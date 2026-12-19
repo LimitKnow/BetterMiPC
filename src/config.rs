@@ -346,7 +346,8 @@ impl SlimmerConfig {
     pub fn load_from_file(path: &Path) -> anyhow::Result<Self> {
         crate::infra::backup::ensure_no_reparse_point(path)?;
         let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        Ok(serde_json::from_str(clean)?)
     }
 
     pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()> {

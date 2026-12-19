@@ -1,10 +1,10 @@
 [package]
 name = "bettermipc"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 license = "GPL-3.0-or-later"
 readme = "README.md"
-description = "BetterMiPC - 小米电脑管家 6.0.0.39 界面精简美化与后台服务永久移除工具 (A1+A2+A3+B1+B2)"
+description = "BetterMiPC - 小米电脑管家 6.0.0.39 / 6.0.2.30 界面精简美化与后台服务永久移除工具 (A1+A2+A3+B1+B2)"
 keywords = ["xiaomi", "windows", "patcher", "debloat", "slint"]
 categories = ["os::windows-apis", "command-line-utilities"]
 

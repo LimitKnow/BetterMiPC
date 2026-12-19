@@ -46,6 +46,10 @@
     var items = Array.prototype.slice.call(
       container.querySelectorAll('[class*="action-item--"]')
     );
+    // 6.0.2.30 下载或安装时两个按钮都可能只显示进度。A2 已移除的项不参与排序。
+    var actions = ["top_app_store", "top_migrate"].filter(function (key) {
+      return cfg[key] !== "remove";
+    });
     var visibleCount = 0;
     var firstMarked = false;
 
@@ -58,6 +62,8 @@
         hide = isOff("top_app_store");
       } else if (text.indexOf("换机助手") !== -1) {
         hide = isOff("top_migrate");
+      } else if (items.length === actions.length && /^(下载中|安装中)/.test(text)) {
+        hide = isOff(actions[i]);
       }
 
       setHidden(item, hide);

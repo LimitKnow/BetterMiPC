@@ -13,9 +13,17 @@ cargo test --locked --all-targets
 
 常规测试使用临时文件和模拟器，个别 Windows 测试会只读查询本机状态。需要真实安装或样本的测试标为 `ignored`。请分别报告通过、失败和跳过的数量。
 
-在受控 Windows 环境中验证真实样本时，请确认已安装 `6.0.0.39`，并准备测试要求的 `dist/index.html`、`dist/static/js/main.js` 和 `XiaomiPCManager.dll` 的原始基线。`tests/file_cases.rs` 的真实副本用例会优先读取 `C:\Program Files\MI\XiaomiPCManager\6.0.0.39` 下各原件旁的 `.orig.bak`；若目录未打过补丁且不存在 `.bettermipc-patches.json`，也可直接读取原版文件。不要为凑齐样本覆盖现有备份或把修改后的文件当成原件。
+验证旧版真实样本时，请确认受控 Windows 环境已安装 `6.0.0.39`，并准备测试要求的 `dist/index.html`、`dist/static/js/main.js` 和 `XiaomiPCManager.dll` 的原始基线。`tests/file_cases.rs` 的真实副本用例会优先读取 `C:\Program Files\MI\XiaomiPCManager\6.0.0.39` 下各原件旁的 `.orig.bak`；若目录未打过补丁且不存在 `.bettermipc-patches.json`，也可直接读取原版文件。不要为凑齐样本覆盖现有备份或把修改后的文件当成原件。
+
+新版测试使用 `BETTERMIPC_SAMPLE_60230` 指向已验签安装包解出的原始版本目录。保留原目录结构，目录名须为 `6.0.2.30`，与本机实际安装分开。请在独立父目录下只放这一份样本。除了三份补丁原件，还需主程序、剪贴板、OSD 两个程序及 `MiSmartShare` 核心文件。Node.js 用于语法检查和模拟顶栏测试，不运行厂商脚本。
 
 ```powershell
+$env:BETTERMIPC_SAMPLE_60230 = 'D:\MiPC-test\6.0.2.30'
+node --test tests/header_actions.cjs
+cargo test --locked --test real_6_0_2_30_verification -- --ignored
+cargo test --locked --test upgrade_cases -- --ignored
+
+# 仅当两个版本样本与已登记安装均就绪时执行
 cargo test --locked --all-targets -- --include-ignored
 ```
 
@@ -31,5 +39,5 @@ cargo test --locked --all-targets -- --include-ignored
 
 ## 适配 6.0.x 新版本提示
 
-- **前端 (`web_a2.rs`)**：若新版本重新混淆了 `main.js` 局部变量名，请更新特征常量并确保 `node --check` 语法校验通过；A1 外挂（`bettermipc.css` / `bettermipc.js`）优先使用 `data-value`、稳定类名前缀与中文文案匹配，通常无需改动。
+- **前端 (`web_a2.rs`)**：`6.0.2.30` 的规则位于 `src/patches/web_a2/v60230.rs`，原件校验还涉及 `src/infra/file_plan.rs`。若新版本重新混淆了 `main.js` 局部变量名，请更新特征常量并确保 `node --check` 语法校验通过；A1 外挂（`bettermipc.css` / `bettermipc.js`）优先使用 `data-value`、稳定类名前缀与中文文案匹配，通常无需改动。
 - **控制中心与托管壳 (`wpf_a3.rs`)**：若新版本变更了 `mainviewpage.baml` 或 `controlcenterwindow.baml` 中的卡片高度/绑定字节，请确保等长替换或校验 BAML 完整记录平衡后再提交。

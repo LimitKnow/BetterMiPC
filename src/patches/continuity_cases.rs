@@ -1,5 +1,46 @@
 // 互联配置和重启中断的回归用例。所有服务和计划任务均在内存中模拟。
 #[test]
+fn upgrade_guard_receipt_requires_complete_definition_and_same_root() {
+    let old = temp_version_dir("upgrade_guard");
+    let elsewhere = temp_version_dir("upgrade_guard_other");
+    let new = old.parent().unwrap().join("6.0.2.30");
+    let exec = SimContinuityExecutor::with_full_default();
+    apply_with_executor(&old, true, false, false, &exec).unwrap();
+    let saved = load_state_checked(&old).unwrap();
+    let current = exec.task_definition(LOGON_TASK_NAME).unwrap().unwrap();
+    let check = |dir: &Path| {
+        inspect_guard_and_services(dir, &saved, &mut services::UpgradeAudit::default(), &exec)
+    };
+    let digest = check(&new).unwrap().unwrap();
+    assert_eq!(saved.guard_sha256.as_ref(), Some(&digest));
+    assert!(check(&elsewhere).is_err());
+    let receipt = old.parent().unwrap().join("isolated");
+    fs::create_dir(&receipt).unwrap();
+    save_guard_receipt(&receipt, digest).unwrap();
+    let clean: ContinuityFixState =
+        serde_json::from_slice(&fs::read(receipt.join(STATE_FILE_NAME)).unwrap()).unwrap();
+    assert!(
+        clean.logon_task_installed
+            && clean.modified_services.is_empty()
+            && clean.pending_guard.is_none()
+            && clean.legacy_guard_xml.is_none()
+    );
+    assert_eq!(
+        exec.task_definition(LOGON_TASK_NAME).unwrap().unwrap(),
+        current
+    );
+    set_sim_guard(
+        &exec,
+        &current.replace("BetterMiPC LAN Continuity Guard", "External task"),
+    );
+    assert!(check(&new).is_err());
+    exec.env.borrow_mut().tasks.clear();
+    assert!(check(&new).unwrap().is_none());
+    let _ = fs::remove_dir_all(old.parent().unwrap());
+    let _ = fs::remove_dir_all(elsewhere.parent().unwrap());
+}
+
+#[test]
 fn audit_revert_directly_after_partial_apply() {
     let ver = temp_version_dir("audit_partial_apply");
     let exec = SimContinuityExecutor::with_full_default();

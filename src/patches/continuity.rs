@@ -901,6 +901,77 @@ fn push_unique_ci(list: &mut Vec<String>, item: &str) {
 }
 
 /// 在应用预设可能关闭窗口或提交补丁之前，只读核对守护任务。关闭时不接管无记录的任务。
+/// 仅在完整比对安装根、任务定义及原有摘要后保留管理凭据。
+/// 不迁移服务配置、原任务 XML、待办操作或冲突记录。
+pub(crate) fn inspect_upgrade(
+    dir: &Path,
+    offline: bool,
+    audit: &mut services::UpgradeAudit,
+) -> Result<Option<String>> {
+    let state = load_state_checked(dir)?;
+    if state.pending_guard.is_some()
+        || state.legacy_guard_xml.is_some()
+        || !state.pending_writes.is_empty()
+        || !state.pending_restart_services.is_empty()
+        || !state.conflicts.is_empty()
+    {
+        bail!("互联修复存在未完成写入、重启或冲突记录，请先在原版本核实");
+    }
+    if offline {
+        if !state.is_empty() || state.guard_sha256.is_some() {
+            bail!("离线保险箱含互联服务或登录守护记录，拒绝混用");
+        }
+        return Ok(None);
+    }
+    inspect_guard_and_services(dir, &state, audit, &RealContinuityExecutor)
+}
+
+fn inspect_guard_and_services(
+    dir: &Path,
+    state: &ContinuityFixState,
+    audit: &mut services::UpgradeAudit,
+    exec: &dyn ContinuityExecutor,
+) -> Result<Option<String>> {
+    for saved in &state.modified_services {
+        let status = match exec.query_service_config(&saved.name)? {
+            None => "已不存在",
+            Some(current) if saved.same_effective_config(&current) => "符合原配置",
+            Some(current) if saved.matches_applied(&current) => "仍符合旧自愈设置",
+            Some(_) => "配置已变化，不重放旧设置",
+        };
+        audit
+            .notes
+            .push(format!("互联依赖 {} · {status}", saved.name));
+    }
+    let current = GuardSpec::new(dir, exec)?.check(state, exec)?;
+    let (note, receipt) = match current {
+        Some((GuardKind::Managed, xml)) => (
+            "已核实安装根与定义，切换仅保留管理摘要。若要保留守护，应用前请勾选互联自愈",
+            Some(format!("{:x}", Sha256::digest(xml.trim().as_bytes()))),
+        ),
+        Some((GuardKind::Recoverable, _)) => {
+            ("定义匹配但缺少归属记录，如需接管请单独启用自愈", None)
+        }
+        Some((GuardKind::Legacy, _)) => ("已识别旧模板，如需迁移请单独启用自愈", None),
+        None if state.logon_task_installed => ("旧记录存在，当前任务已缺失，不自动重建", None),
+        None => ("未安装", None),
+    };
+    audit.notes.push(format!("登录守护 · {note}"));
+    Ok(receipt)
+}
+
+pub(crate) fn save_guard_receipt(vault: &Path, digest: String) -> Result<()> {
+    let state = ContinuityFixState {
+        logon_task_installed: true,
+        guard_sha256: Some(digest),
+        ..Default::default()
+    };
+    backup::create_file_atomic(
+        &vault.join(STATE_FILE_NAME),
+        &serde_json::to_vec_pretty(&state)?,
+    )
+}
+
 pub(crate) fn preflight_guard(version_dir: &Path, enable: bool) -> Result<()> {
     preflight_guard_with_executor(version_dir, enable, &RealContinuityExecutor)
 }

@@ -191,7 +191,7 @@ impl ServicePruneState {
             + self.pending_ops.len()
     }
 
-    fn has_version_scoped_records(&self) -> bool {
+    pub(crate) fn has_version_scoped_records(&self) -> bool {
         !self.vaulted_version_paths.is_empty()
             || !self.vaulted_old_versions.is_empty()
             || self.pending_purge.is_some()
@@ -233,7 +233,7 @@ impl ServicePruneState {
                         if exe.eq_ignore_ascii_case(k))
                 })
         });
-        if !self.has_version_scoped_records() {
+        if !self.has_version_scoped_records() && !self.has_purged_history() {
             self.source_version = None;
         }
     }
@@ -291,6 +291,9 @@ trait SystemExecutor {
     fn query_ifeo_debugger(&self, exe: &str) -> Result<Option<String>>;
     fn set_ifeo_debugger(&self, exe: &str, debugger: Option<&str>) -> Result<bool>;
     fn query_service_reg_key(&self, svc: &str) -> Result<Option<ServiceRegInfo>>;
+    fn query_service_image(&self, _svc: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn set_service_reg_start_mode(&self, svc: &str, mode: &str) -> Result<()>;
     fn delete_service_reg_key(&self, svc: &str) -> Result<()>;
     fn sleep_ms(&self, ms: u64);
@@ -393,6 +396,27 @@ impl SystemExecutor for RealSystemExecutor {
 
     fn query_service_reg_key(&self, svc: &str) -> Result<Option<ServiceRegInfo>> {
         query_service_reg_key_os(svc)
+    }
+
+    #[cfg(windows)]
+    fn query_service_image(&self, svc: &str) -> Result<Option<String>> {
+        use winreg::{
+            RegKey,
+            enums::{HKEY_LOCAL_MACHINE, KEY_READ},
+        };
+        validate_service_name_syntax(svc)?;
+        let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(format!(r"{SERVICES_REG_BASE_KEY}\{svc}"), KEY_READ)
+        {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("读取服务 {svc} 注册表键失败")),
+        };
+        match key.get_value::<String, _>("ImagePath") {
+            Ok(image) => Ok(Some(image)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("无法核对 {svc} 的启动路径")),
+        }
     }
 
     fn set_service_reg_start_mode(&self, svc: &str, mode: &str) -> Result<()> {
@@ -564,7 +588,7 @@ fn build_groups(cfg: &ServiceConfig) -> Vec<GroupDef> {
             ],
             b1_disable_files: &[],
             // 注意：绝不移除 dist_*_sdk.dll / lyra_dist_srv_sdk.dll（被 MiSmartShareDLL.dll 静态导入）
-            // 6.0.0.39 中 handoff_service 真实程序位于 MiSmartShare\handoff\handoff_svc.exe，
+            // 6.0.0.39 和 6.0.2.30 中 handoff_service 程序位于 MiSmartShare\handoff\handoff_svc.exe，
             // 且 handoff 子目录内全部 DLL 均不属 MiSmartShareDLL.dll 静态导入，移出可彻底杜绝自检复活。
             b2_remove_paths: &[
                 r"MiSmartShare\MiSmartShareHandoff.exe",
@@ -3875,7 +3899,14 @@ fn revert_impl(
     })
 }
 
-pub(crate) use purge::execute as execute_purge;
+pub(crate) use purge::{
+    execute as execute_purge, fingerprint as backup_fingerprint, measure as measure_backup,
+};
+mod upgrade;
+pub(crate) use upgrade::{
+    B1Residue, UpgradeAudit, check_upgrade_records, cleanup_upgrade_b1_residues,
+    inspect_upgrade_system,
+};
 
 #[cfg(test)]
 fn purge_vault(version_dir: &Path) -> Result<Vec<String>> {
@@ -4336,6 +4367,7 @@ mod tests {
         reg_only_services: BTreeMap<String, (String, bool)>,
         /// 服务注册表额外元数据: DependOnService 列表与显式 DeleteFlag（用于模拟运行中带 DeleteFlag=1）
         reg_depends: BTreeMap<String, Vec<String>>,
+        service_images: BTreeMap<String, String>,
         reg_delete_flags: BTreeSet<String>,
         /// 若为 true，模拟真实 Windows 行为：reg import 仅写入 reg_only_services（SCM 仍返回 1060 直到重启）
         reg_import_deferred_until_reboot: bool,
@@ -4762,8 +4794,35 @@ mod tests {
                 (SystemTool::Schtasks, Some("/Change")) => {
                     let tn = args[2];
                     let enable = args.contains(&"/ENABLE");
-                    if let Some((_, dis)) = env.tasks.get_mut(tn) {
+                    if let Some((xml, dis)) = env.tasks.get_mut(tn) {
                         *dis = !enable;
+                        if let Ok(mut text) = String::from_utf8(xml.clone()) {
+                            let (from, to) = if enable {
+                                ("<Enabled>false</Enabled>", "<Enabled>true</Enabled>")
+                            } else {
+                                ("<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
+                            };
+                            if let Some(settings_idx) = text.find("<Settings") {
+                                let head = text[..settings_idx].to_string();
+                                let tail = text[settings_idx..].to_string();
+                                let new_tail = if tail.contains(from) {
+                                    tail.replacen(from, to, 1)
+                                } else if !enable
+                                    && tail.contains("<Settings>")
+                                    && !tail.contains("<Enabled>")
+                                {
+                                    tail.replacen(
+                                        "<Settings>",
+                                        "<Settings><Enabled>false</Enabled>",
+                                        1,
+                                    )
+                                } else {
+                                    tail
+                                };
+                                text = format!("{head}{new_tail}");
+                            }
+                            *xml = text.into_bytes();
+                        }
                         CmdResult {
                             ok: true,
                             exit_code: Some(0),
@@ -4806,6 +4865,10 @@ mod tests {
             } else {
                 Ok(env.ifeo.remove(exe).is_some())
             }
+        }
+
+        fn query_service_image(&self, svc: &str) -> Result<Option<String>> {
+            Ok(self.env.borrow().service_images.get(svc).cloned())
         }
 
         fn query_service_reg_key(&self, svc: &str) -> Result<Option<ServiceRegInfo>> {

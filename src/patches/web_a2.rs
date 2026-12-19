@@ -11,6 +11,8 @@ use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+mod v60230;
+
 pub const MAIN_JS_REL: &str = "dist/static/js/main.js";
 
 // 1. 左侧栏「反馈」导航（含「互联」的 divider:!0 → divider:!1，保持索引 0/1/2 不变）
@@ -114,6 +116,10 @@ const A2_REMOVAL_SIGNATURES: &[&[u8]] = &[
 ];
 
 pub(crate) fn lost_signature(current: &[u8], baseline: &[u8]) -> bool {
+    // 新版只在原版脚本上执行删除和缩短，识别候选后仍须完整重放并逐字节核对。
+    if is_v60230(baseline) {
+        return current.len() < baseline.len();
+    }
     A2_REMOVAL_SIGNATURES.iter().any(|sig| {
         bytes::find_bytes(baseline, sig).is_some() && bytes::find_bytes(current, sig).is_none()
     })
@@ -125,6 +131,32 @@ pub fn is_patched(version_dir: &Path) -> bool {
 
 /// 纯内存补丁函数（便于离线单元测试与真实文件校验）。
 pub fn patch_main_js_bytes(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<String>> {
+    patch_with_osd(data, ui, false)
+}
+
+pub(crate) fn is_v60230(data: &[u8]) -> bool {
+    data.len() == 3_217_727 && format!("{:x}", Sha256::digest(data)) == v60230::SHA256
+}
+
+pub(crate) fn patch_with_osd(data: &mut Vec<u8>, ui: &UiConfig, osd: bool) -> Result<Vec<String>> {
+    let mut logs = if is_v60230(data) {
+        v60230::render(data, ui, osd)?
+    } else {
+        let logs = patch_v60039(data, ui)?;
+        if osd {
+            remove_osd_settings(data)?;
+        }
+        logs
+    };
+    if osd {
+        logs.push(
+            "✓ [A2] 已移除工具页「OSD 设置」、页面组件及 CapsLock / NumLock 通知读写和订阅".into(),
+        );
+    }
+    Ok(logs)
+}
+
+fn patch_v60039(data: &mut Vec<u8>, ui: &UiConfig) -> Result<Vec<String>> {
     let mut logs = Vec::new();
 
     // 1. 左侧栏「反馈」移除
