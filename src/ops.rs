@@ -1,6 +1,6 @@
 //! 高层操作编排：状态探测、应用全部补丁 (A1+A2+A3+B1/B2+局域网互联修复)、一键完整还原与配置持久化。
 
-use crate::config::{ServiceMode, SlimmerConfig, UiConfig};
+use crate::config::{ServiceConfig, ServiceMode, SlimmerConfig, UiConfig};
 use crate::infra::{backup, process};
 use crate::patches::services::MicontHealth;
 use crate::patches::{continuity, services, web_a1, web_a2, wpf_a3};
@@ -10,6 +10,44 @@ use std::path::{Path, PathBuf};
 pub mod upgrade;
 
 const APPLIED_CONFIG_NAME: &str = "applied_config.json";
+
+const ALL_SERVICE_RESIDENT_PROCESSES: &[&str] = &[
+    "XiaomiPCManager.exe",
+    "MiSmartShareHost.exe",
+    "MiSmartShareDevice.exe",
+    "MiSmartShareHandoff.exe",
+    "handoff_svc.exe",
+    "dist_service.exe",
+    "DistributedService.exe",
+    "MiPCAudio.exe",
+    "MiPlayCastService.exe",
+    "MAFSvr.exe",
+];
+
+fn resident_process_names_for(cfg: &ServiceConfig) -> Vec<&'static str> {
+    if !cfg.has_b2_win_services() {
+        return Vec::new();
+    }
+    let mut names = vec![
+        "XiaomiPCManager.exe",
+        "MiSmartShareHost.exe",
+        "MiSmartShareDevice.exe",
+    ];
+    if cfg.dist_handoff == ServiceMode::RemoveB2 {
+        names.extend([
+            "MiSmartShareHandoff.exe",
+            "handoff_svc.exe",
+            "dist_service.exe",
+            "DistributedService.exe",
+            "distfile.exe",
+            "SambaServer.exe",
+        ]);
+    }
+    if cfg.audio_cast == ServiceMode::RemoveB2 {
+        names.extend(["MiPCAudio.exe", "MiPlayCastService.exe", "MAFSvr.exe"]);
+    }
+    names
+}
 
 #[derive(Debug, Clone)]
 pub struct InstallStatus {
@@ -29,6 +67,7 @@ pub struct InstallStatus {
     pub continuity_race_detected: bool,
     pub vaulted_items: usize,
     pub micont_health: MicontHealth,
+    pub resident_processes: Vec<String>,
     pub applied_config: Option<SlimmerConfig>,
 }
 
@@ -118,7 +157,6 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
     if !upgrade_required && let Err(err) = services::preflight_revert(&version_dir) {
         warnings.push(format!("{err:#}"));
     }
-    let vault_warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
     let applied_config = if upgrade_required {
         None
     } else {
@@ -126,6 +164,20 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
     };
     let files_only = applied_config.as_ref().is_some_and(|cfg| cfg.files_only)
         || process::require_install(&version_dir, false).is_err();
+    if !upgrade_required
+        && !files_only
+        && crate::elevate::is_elevated()
+        && let Err(err) = services::preflight_revert_system(&version_dir, false)
+    {
+        warnings.push(format!("{err:#}"));
+    }
+    let vault_warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+    let resident_processes = if !upgrade_required && !files_only {
+        process::list_running_in_dir(&version_dir, ALL_SERVICE_RESIDENT_PROCESSES)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let (continuity_active, continuity_summary, continuity_race_detected, micont_health) =
         if upgrade_required {
             (
@@ -166,6 +218,7 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         continuity_race_detected,
         vaulted_items,
         micont_health,
+        resident_processes,
         version_dir,
         version_name,
         older_versions,
@@ -230,14 +283,6 @@ fn close_affected(dir: &Path, cfg: Option<&SlimmerConfig>, logs: &mut Vec<String
     Ok(())
 }
 
-pub fn apply_all(
-    override_dir: Option<&Path>,
-    cfg: &SlimmerConfig,
-    no_kill: bool,
-) -> Result<Vec<String>> {
-    apply_all_with_cleanup(override_dir, cfg, no_kill, false)
-}
-
 fn continuity_blocker(health: MicontHealth) -> Option<MicontHealth> {
     match health {
         MicontHealth::Missing
@@ -248,12 +293,63 @@ fn continuity_blocker(health: MicontHealth) -> Option<MicontHealth> {
     }
 }
 
+pub fn detect_resident_processes(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+) -> Result<Vec<String>> {
+    if cfg.files_only || !cfg.services.has_b2_win_services() {
+        return Ok(Vec::new());
+    }
+    let (version_dir, _) = resolve_operation_dir(override_dir, false)?;
+    let names = resident_process_names_for(&cfg.services);
+    process::list_running_in_dir(&version_dir, &names)
+}
+
+pub fn apply_all(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+    no_kill: bool,
+) -> Result<Vec<String>> {
+    apply_all_with_options(override_dir, cfg, no_kill, false, false)
+}
+
 pub fn apply_all_with_cleanup(
     override_dir: Option<&Path>,
     cfg: &SlimmerConfig,
     no_kill: bool,
     cleanup_old_versions: bool,
 ) -> Result<Vec<String>> {
+    apply_all_with_options(override_dir, cfg, no_kill, false, cleanup_old_versions)
+}
+
+pub fn apply_all_with_options(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+    no_kill: bool,
+    kill_resident: bool,
+    cleanup_old_versions: bool,
+) -> Result<Vec<String>> {
+    apply_all_with_system_preflight(
+        override_dir,
+        cfg,
+        no_kill,
+        kill_resident,
+        cleanup_old_versions,
+        services::preflight_apply_system,
+    )
+}
+
+fn apply_all_with_system_preflight<F>(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+    no_kill: bool,
+    kill_resident: bool,
+    cleanup_old_versions: bool,
+    system_preflight: F,
+) -> Result<Vec<String>>
+where
+    F: FnOnce(&Path, &ServiceConfig, bool) -> Result<()>,
+{
     let (version_dir, mut older_dirs) = resolve_operation_dir(override_dir, cfg.files_only)?;
     let _op_lock = backup::OperationLock::acquire(&version_dir)?;
     let _system = lock_target(&version_dir, cfg.files_only, cfg.lan_continuity_fix)?;
@@ -272,6 +368,7 @@ pub fn apply_all_with_cleanup(
         older_dirs.clear();
     }
     services::preflight_vault_and_state(&version_dir)?;
+    system_preflight(&version_dir, &cfg.services, cfg.files_only)?;
     read_saved_config(&version_dir)?;
     // 本轮不会操作守护任务时，只检查已有状态。否则在关闭窗口和提交文件前确认归属。
     let blocked = if !cfg.files_only && cfg.lan_continuity_fix {
@@ -289,6 +386,27 @@ pub fn apply_all_with_cleanup(
     let mut logs = vec![format!("▶ 目标版本目录: {}", version_dir.display())];
     if !no_kill && !cfg.files_only {
         close_affected(&version_dir, Some(cfg), &mut logs)?;
+        if cfg.services.has_b2_win_services() {
+            let resident_names = resident_process_names_for(&cfg.services);
+            let resident = process::list_running_in_dir(&version_dir, &resident_names)?;
+            if !resident.is_empty() {
+                if kill_resident {
+                    let killed = process::terminate_in_dir(&version_dir, &resident_names)?;
+                    if !killed.is_empty() {
+                        logs.push(format!(
+                            "• 已按确认结束目标目录驻留进程以释放句柄/文件占用: {}",
+                            killed.join(", ")
+                        ));
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                } else {
+                    logs.push(format!(
+                        "⚠ 检测到目标目录仍有后台/托盘进程运行（{}），直接执行 B2 移除服务易触发待删锁定（DeleteFlag=1）。若服务未完全移除，请先从系统托盘彻底退出小米电脑管家或使用 --kill-resident 重试。",
+                        resident.join(", ")
+                    ));
+                }
+            }
+        }
     }
     logs.extend(file_plan.commit()?);
     upgrade::record_current(&version_dir, cfg.files_only)?;
@@ -382,6 +500,7 @@ pub fn revert_all(
     let _op_lock = backup::OperationLock::acquire(&version_dir)?;
     let _system = lock_target(&version_dir, files_only, false)?;
     services::preflight_revert(&version_dir)?;
+    services::preflight_revert_system(&version_dir, files_only)?;
     if files_only {
         continuity::load_state_checked(&version_dir)?;
     } else {
@@ -583,6 +702,21 @@ pub fn repair_micont_service(override_dir: Option<&Path>, no_kill: bool) -> Resu
     Ok(logs)
 }
 
+pub fn recover_poisoned_service_backups(
+    override_dir: Option<&Path>,
+    mode: services::PoisonedBackupRecoveryMode,
+) -> Result<Vec<String>> {
+    let (version_dir, _) = resolve_operation_dir(override_dir, false)?;
+    let _op_lock = backup::OperationLock::acquire(&version_dir)?;
+    let _system = lock_target(&version_dir, false, false)?;
+    let mut logs = vec![format!("▶ 异常服务备份脱困: {}", version_dir.display())];
+    logs.extend(services::recover_poisoned_service_backups(
+        &version_dir,
+        mode,
+    )?);
+    Ok(logs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,5 +739,93 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(backup::vault_root_for(&dir)).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn preflight_failure_leaves_web_and_dll_files_byte_for_byte_untouched() {
+        let root = std::env::temp_dir().join(format!(
+            "bettermipc_preflight_zero_side_effect_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ver = root.join("6.0.0.39");
+        std::fs::create_dir_all(ver.join("dist/static/js")).unwrap();
+        std::fs::create_dir_all(ver.join("Plugins")).unwrap();
+
+        let orig_html = b"<html><head></head><body>demo</body></html>".to_vec();
+        let orig_js = br#"Object(c.jsxs)("div",{className:IT.a["home-content__top"],children:[Object(c.jsx)(QD,{}),Object(c.jsx)(JD,{}),Object(c.jsx)(sB,{})]})"#.to_vec();
+        let orig_dll = b"fixture: original XiaomiPCManager.dll".to_vec();
+        std::fs::write(ver.join("dist/index.html"), &orig_html).unwrap();
+        std::fs::write(ver.join("dist/static/js/main.js"), &orig_js).unwrap();
+        std::fs::write(ver.join("XiaomiPCManager.dll"), &orig_dll).unwrap();
+
+        let mut cfg = SlimmerConfig::all_keep();
+        cfg.files_only = true;
+        cfg.ui.home_banner = crate::config::UiAction::Hide;
+
+        // 1. 系统级预检失败时，必须在 file_plan.commit() 之前中止，零文件写入
+        let err_sys =
+            apply_all_with_system_preflight(Some(&ver), &cfg, true, false, false, |_, _, _| {
+                bail!("后台服务/状态预检未通过：模拟 PendingDeleteInScm")
+            })
+            .unwrap_err();
+        assert!(format!("{err_sys:#}").contains("PendingDeleteInScm"));
+        assert_eq!(
+            std::fs::read(ver.join("dist/index.html")).unwrap(),
+            orig_html
+        );
+        assert_eq!(
+            std::fs::read(ver.join("dist/static/js/main.js")).unwrap(),
+            orig_js
+        );
+        assert_eq!(
+            std::fs::read(ver.join("XiaomiPCManager.dll")).unwrap(),
+            orig_dll
+        );
+        assert!(!ver.join("dist/index.html.orig.bak").exists());
+        assert!(!ver.join("dist/bettermipc.js").exists());
+        assert!(!ver.join(".bettermipc-patches.json").exists());
+
+        // 2. 离线真实 apply_all_with_cleanup 遇到未收敛 PendingOp 文件冲突时同样零副作用中止
+        std::fs::write(ver.join("Plugins/PluginNetProtect.dll"), b"live").unwrap();
+        std::fs::write(
+            ver.join("Plugins/PluginNetProtect.dll.disabled"),
+            b"disabled",
+        )
+        .unwrap();
+        let vault = backup::vault_root_for(&ver);
+        std::fs::create_dir_all(&vault).unwrap();
+        let st = services::ServicePruneState {
+            source_version: Some("6.0.0.39".into()),
+            pending_ops: vec![services::PendingOp::RenamePlugin {
+                rel_path: r"Plugins\PluginNetProtect.dll".into(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            vault.join("service_prune_state.json"),
+            serde_json::to_vec_pretty(&st).unwrap(),
+        )
+        .unwrap();
+
+        let err_disk = apply_all_with_cleanup(Some(&ver), &cfg, true, false).unwrap_err();
+        assert!(format!("{err_disk:#}").contains(".disabled"));
+        assert_eq!(
+            std::fs::read(ver.join("dist/index.html")).unwrap(),
+            orig_html
+        );
+        assert_eq!(
+            std::fs::read(ver.join("dist/static/js/main.js")).unwrap(),
+            orig_js
+        );
+        assert_eq!(
+            std::fs::read(ver.join("XiaomiPCManager.dll")).unwrap(),
+            orig_dll
+        );
+        assert!(!ver.join("dist/index.html.orig.bak").exists());
+        assert!(!ver.join("dist/bettermipc.js").exists());
+        assert!(!ver.join(".bettermipc-patches.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

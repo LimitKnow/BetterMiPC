@@ -390,6 +390,94 @@ fn harden_dir_acl_admin_only(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 清除从隔离保险箱同卷移回的受保护 DACL（`D:P`），恢复目标父目录的标准继承权限。
+#[cfg(windows)]
+pub(crate) fn reset_dacl_to_inherit_recursive(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn SetNamedSecurityInfoW(
+            p_object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut core::ffi::c_void,
+            psid_group: *mut core::ffi::c_void,
+            p_dacl: *mut core::ffi::c_void,
+            p_sacl: *mut core::ffi::c_void,
+        ) -> u32;
+    }
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    let mut empty_acl: ACL = unsafe { std::mem::zeroed() };
+    let init_ok = unsafe {
+        InitializeAcl(
+            &mut empty_acl,
+            std::mem::size_of::<ACL>() as u32,
+            ACL_REVISION,
+        )
+    };
+    if init_ok == 0 {
+        bail!("初始化空 ACL 结构失败");
+    }
+
+    fn walk_reset(node: &Path, empty_acl: &mut ACL) -> Result<()> {
+        ensure_no_reparse_point(node)?;
+        let meta = match fs::symlink_metadata(node) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("读取路径元数据失败: {}", node.display()));
+            }
+        };
+
+        let path_w = to_wide_null(node.as_os_str());
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (empty_acl as *mut ACL).cast(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_ACCESS_DENIED && !crate::elevate::is_elevated() {
+            return Ok(());
+        }
+        if status != 0 {
+            bail!(
+                "恢复目标继承权限失败 (Win32 error {status}): {}。请以管理员运行: icacls \"{}\" /reset /T",
+                node.display(),
+                node.display()
+            );
+        }
+
+        if meta.is_dir() {
+            for entry in fs::read_dir(node)
+                .with_context(|| format!("枚举恢复目录失败: {}", node.display()))?
+            {
+                let entry = entry?;
+                walk_reset(&entry.path(), empty_acl)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk_reset(path, &mut empty_acl)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn reset_dacl_to_inherit_recursive(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 pub fn backup_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(BACKUP_SUFFIX);
@@ -831,6 +919,7 @@ pub fn restore_from_vault(vault_src: &Path, dst: &Path) -> Result<bool> {
             );
         }
         if fs::rename(vault_src, dst).is_ok() {
+            reset_dacl_to_inherit_recursive(dst)?;
             return Ok(true);
         }
         copy_file_via_staging(vault_src, dst)?;
@@ -851,6 +940,7 @@ pub fn restore_from_vault(vault_src: &Path, dst: &Path) -> Result<bool> {
         );
     }
     if fs::rename(vault_src, dst).is_ok() {
+        reset_dacl_to_inherit_recursive(dst)?;
         return Ok(true);
     }
     copy_dir_via_staging(vault_src, dst)?;
@@ -1034,6 +1124,242 @@ mod tests {
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"from-new");
         assert_eq!(fs::read(dst.join("extra.txt")).unwrap(), b"keep-me");
         assert_eq!(fs::read(vault_src.join("a.txt")).unwrap(), b"from-old");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_restore_from_vault_resets_protected_dacl_and_restores_inheritance() {
+        use std::ffi::OsStr;
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_security_descriptor: *const u16,
+                string_sd_revision: u32,
+                security_descriptor: *mut *mut core::ffi::c_void,
+                security_descriptor_size: *mut u32,
+            ) -> i32;
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                security_descriptor: *mut core::ffi::c_void,
+                requested_string_sd_revision: u32,
+                security_information: u32,
+                string_security_descriptor: *mut *mut u16,
+                string_security_descriptor_len: *mut u32,
+            ) -> i32;
+            fn GetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                ppsid_owner: *mut *mut core::ffi::c_void,
+                ppsid_group: *mut *mut core::ffi::c_void,
+                pp_dacl: *mut *mut core::ffi::c_void,
+                pp_sacl: *mut *mut core::ffi::c_void,
+                pp_security_descriptor: *mut *mut core::ffi::c_void,
+            ) -> u32;
+            fn SetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                psid_owner: *mut core::ffi::c_void,
+                psid_group: *mut core::ffi::c_void,
+                p_dacl: *mut core::ffi::c_void,
+                p_sacl: *mut core::ffi::c_void,
+            ) -> u32;
+            fn GetSecurityDescriptorControl(
+                p_security_descriptor: *mut core::ffi::c_void,
+                p_control: *mut u16,
+                lpdw_revision: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                p_security_descriptor: *mut core::ffi::c_void,
+                lpb_dacl_present: *mut i32,
+                p_dacl: *mut *mut core::ffi::c_void,
+                lpb_dacl_defaulted: *mut i32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+
+        const SDDL_REVISION_1: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+        const SE_DACL_PROTECTED: u16 = 0x1000;
+
+        fn apply_protected_sddl(path: &Path, sddl_str: &str) {
+            let sddl = to_wide_null(OsStr::new(sddl_str));
+            let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl = std::ptr::null_mut();
+            assert_ne!(
+                unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) },
+                0
+            );
+            assert_ne!(present, 0);
+            assert!(!dacl.is_null());
+            let path_w = to_wide_null(path.as_os_str());
+            let status = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe {
+                let _ = LocalFree(sd);
+            }
+            assert_eq!(status, 0, "SetNamedSecurityInfoW failed: {status}");
+        }
+
+        fn inspect_dacl(path: &Path) -> (u16, bool, bool, String) {
+            let path_w = to_wide_null(path.as_os_str());
+            let mut dacl = std::ptr::null_mut();
+            let mut sd = std::ptr::null_mut();
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut dacl,
+                    std::ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            assert_eq!(status, 0, "GetNamedSecurityInfoW failed: {status}");
+            let mut control = 0u16;
+            let mut rev = 0u32;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) },
+                0
+            );
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl_ptr = std::ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    GetSecurityDescriptorDacl(sd, &mut present, &mut dacl_ptr, &mut defaulted)
+                },
+                0
+            );
+            let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+            let mut sddl_len = 0u32;
+            assert_ne!(
+                unsafe {
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        sd,
+                        SDDL_REVISION_1,
+                        DACL_SECURITY_INFORMATION,
+                        &mut sddl_ptr,
+                        &mut sddl_len,
+                    )
+                },
+                0
+            );
+            let mut len = 0usize;
+            unsafe {
+                while *sddl_ptr.add(len) != 0 {
+                    len += 1;
+                }
+            }
+            let sddl =
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sddl_ptr, len) });
+            unsafe {
+                let _ = LocalFree(sddl_ptr.cast());
+                let _ = LocalFree(sd);
+            }
+            (control, present != 0, !dacl_ptr.is_null(), sddl)
+        }
+
+        let dir = temp_dir("restore_acl_inherit");
+        let parent = dir.join("install").join("6.0.2.30").join("MiSmartShare");
+        let src_dir = parent.join("handoff");
+        let nested_file = src_dir.join("handoff_svc.exe");
+        let sibling_dir = parent.join("fresh_sibling");
+        let sibling_file = sibling_dir.join("fresh.txt");
+        let vault = dir.join("vault");
+        let vault_files = vault.join("files");
+
+        fs::create_dir_all(&parent).unwrap();
+        // 模拟 C:\Program Files\MI\XiaomiPCManager\6.0.2.30\MiSmartShare：父目录带有可继承的 BUILTIN\Users (Read+Execute)
+        apply_protected_sddl(
+            &parent,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;FRFX;;;BU)",
+        );
+
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(&nested_file, b"svc").unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(&sibling_file, b"fresh").unwrap();
+        fs::create_dir_all(&vault_files).unwrap();
+
+        // 在独立测试保险箱目录上施加受保护 DACL（包含 OW 以兼容非提权运行 cargo test）
+        let protected_sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+        apply_protected_sddl(&vault, protected_sddl);
+
+        let vault_handoff = vault_files.join("handoff");
+        assert!(move_to_vault(&src_dir, &vault_handoff).unwrap());
+        // 模拟后续 ensure_trusted_vault_dir 重新加固保险箱并向下传播受保护继承 ACE
+        apply_protected_sddl(&vault, protected_sddl);
+        let (_, _, _, vault_sddl) = inspect_dacl(&vault_handoff);
+        assert!(
+            !vault_sddl.contains(";;;BU)"),
+            "保险箱内部目录不应保留普通用户访问权: {vault_sddl}"
+        );
+
+        // 也测试单文件还原路径
+        let single_src = parent.join("single.dll");
+        fs::write(&single_src, b"single").unwrap();
+        let vault_single = vault_files.join("single.dll");
+        assert!(move_to_vault(&single_src, &vault_single).unwrap());
+        apply_protected_sddl(&vault, protected_sddl);
+
+        assert!(restore_from_vault(&vault_handoff, &src_dir).unwrap());
+        assert!(restore_from_vault(&vault_single, &single_src).unwrap());
+
+        let (expected_dir_ctrl, _, _, expected_dir_sddl) = inspect_dacl(&sibling_dir);
+        let (expected_file_ctrl, _, _, expected_file_sddl) = inspect_dacl(&sibling_file);
+
+        for (target, exp_ctrl, exp_sddl) in [
+            (&src_dir, expected_dir_ctrl, &expected_dir_sddl),
+            (&nested_file, expected_file_ctrl, &expected_file_sddl),
+            (&single_src, expected_file_ctrl, &expected_file_sddl),
+        ] {
+            let (ctrl, present, non_null_dacl, sddl) = inspect_dacl(target);
+            assert!(present && non_null_dacl, "绝不可写入 NULL DACL: {sddl}");
+            assert_eq!(
+                ctrl & SE_DACL_PROTECTED,
+                0,
+                "还原后绝不可保留 PROTECTED_DACL: {} -> {sddl}",
+                target.display()
+            );
+            assert!(
+                !sddl.starts_with("D:P") && sddl.contains("ID;") && sddl.contains(";;;BU)"),
+                "还原后应重新包含父目录继承 ACE（含 BU）: {} -> {sddl}",
+                target.display()
+            );
+            assert_eq!(ctrl & SE_DACL_PROTECTED, exp_ctrl & SE_DACL_PROTECTED);
+            assert_eq!(sddl, *exp_sddl, "还原后 ACL 应与同级新创建对象一致");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

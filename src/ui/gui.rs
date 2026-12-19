@@ -178,6 +178,17 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
             win.set_continuity_status(st.continuity_summary.into());
             win.set_continuity_warning(st.continuity_race_detected);
             win.set_vaulted_items_count(st.vaulted_items as i32);
+            if !st.files_only && !st.upgrade_required && !st.resident_processes.is_empty() {
+                win.set_resident_warning(
+                    format!(
+                        "⚠ 检测到目标目录仍有后台/托盘进程运行（{}）：直接执行 B2 移除服务易触发待删锁定（DeleteFlag=1），建议先从系统托盘彻底退出小米电脑管家。",
+                        st.resident_processes.join("、")
+                    )
+                    .into(),
+                );
+            } else {
+                win.set_resident_warning("".into());
+            }
             Some(st.version_dir)
         }
         Err(e) => {
@@ -186,6 +197,7 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
             win.set_files_only(true);
             write_config_to_ui(win, &SlimmerConfig::all_keep());
             win.set_vault_warning("".into());
+            win.set_resident_warning("".into());
             if reason == Refresh::Select {
                 win.set_log_text(format!("✖ 无法选择此目录：\n{e:#}").into());
             }
@@ -202,17 +214,61 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
     }
 }
 
+type PendingApply = std::sync::Mutex<Option<(Option<PathBuf>, SlimmerConfig)>>;
+
 fn clear_pending_purge(win: &AppWindow, purge_ref: &std::sync::Mutex<Option<PurgePlan>>) {
     *purge_ref.lock().unwrap() = None;
     win.set_confirm_purge_open(false);
     win.set_purge_preview("".into());
 }
 
+fn clear_pending_resident(win: &AppWindow, pending_ref: &PendingApply) {
+    *pending_ref.lock().unwrap() = None;
+    win.set_confirm_resident_open(false);
+    win.set_resident_prompt("".into());
+}
+
 fn can_modify(win: &AppWindow) -> bool {
     win.get_target_ready()
         && !win.get_busy()
         && !win.get_confirm_purge_open()
+        && !win.get_confirm_resident_open()
         && !win.get_upgrade_required()
+}
+
+fn spawn_apply(win: &AppWindow, dir: Option<PathBuf>, cfg: SlimmerConfig, kill_resident: bool) {
+    win.set_busy(true);
+    win.set_active_tab(2);
+    win.set_log_text(
+        if cfg.files_only {
+            "正在应用离线文件修改..."
+        } else if kill_resident {
+            "正在结束目标目录驻留进程并应用所选配置..."
+        } else {
+            "正在应用所选配置..."
+        }
+        .into(),
+    );
+
+    let w_done = win.as_weak();
+    std::thread::spawn(move || {
+        let res = ops::apply_all_with_options(dir.as_deref(), &cfg, false, kill_resident, false);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = w_done.upgrade() {
+                let reason = if res.is_ok() {
+                    Refresh::Applied
+                } else {
+                    Refresh::Status
+                };
+                match res {
+                    Ok(lines) => win.set_log_text(lines.join("\n").into()),
+                    Err(e) => win.set_log_text(format!("✖ 执行失败：\n{e:#}").into()),
+                }
+                win.set_busy(false);
+                let _ = refresh(&win, &dir, reason);
+            }
+        });
+    });
 }
 
 fn main() -> anyhow::Result<()> {
@@ -224,14 +280,17 @@ fn main() -> anyhow::Result<()> {
     let custom_dir = Rc::new(RefCell::new(refresh(&win, &None, Refresh::Select)));
     wizard::bind(&win, &custom_dir);
     let pending_purge = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let pending_apply: std::sync::Arc<PendingApply> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
 
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
         let purge_ref = pending_purge.clone();
+        let apply_ref = pending_apply.clone();
         win.on_pick_dir(move || {
             let Some(win) = w.upgrade() else { return };
-            if win.get_busy() || win.get_confirm_purge_open() {
+            if win.get_busy() || win.get_confirm_purge_open() || win.get_confirm_resident_open() {
                 return;
             }
             if let Some(folder) = rfd::FileDialog::new()
@@ -239,6 +298,7 @@ fn main() -> anyhow::Result<()> {
                 .pick_folder()
             {
                 clear_pending_purge(&win, purge_ref.as_ref());
+                clear_pending_resident(&win, apply_ref.as_ref());
                 *dir_ref.borrow_mut() = refresh(&win, &Some(folder), Refresh::Select);
             }
         });
@@ -251,6 +311,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(win) = w.upgrade()
                 && !win.get_busy()
                 && !win.get_confirm_purge_open()
+                && !win.get_confirm_resident_open()
             {
                 let target = refresh(&win, &dir_ref.borrow(), Refresh::Status);
                 *dir_ref.borrow_mut() = target;
@@ -301,6 +362,7 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let dir_ref = custom_dir.clone();
+        let apply_ref = pending_apply.clone();
         win.on_apply_clicked(move || {
             let Some(win) = w.upgrade() else { return };
             if !can_modify(&win) {
@@ -308,37 +370,63 @@ fn main() -> anyhow::Result<()> {
             }
             let cfg = read_config_from_ui(&win);
             let dir = dir_ref.borrow().clone();
-            win.set_busy(true);
-            win.set_active_tab(2);
-            win.set_log_text(
-                if cfg.files_only {
-                    "正在应用离线文件修改..."
-                } else {
-                    "正在应用所选配置..."
-                }
-                .into(),
-            );
-
-            let w_done = win.as_weak();
-            std::thread::spawn(move || {
-                let res = ops::apply_all(dir.as_deref(), &cfg, false);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(win) = w_done.upgrade() {
-                        let reason = if res.is_ok() {
-                            Refresh::Applied
-                        } else {
-                            Refresh::Status
-                        };
-                        match res {
-                            Ok(lines) => win.set_log_text(lines.join("\n").into()),
-                            Err(e) => win.set_log_text(format!("✖ 执行失败：\n{e:#}").into()),
-                        }
-                        win.set_busy(false);
-                        let _ = refresh(&win, &dir, reason);
-                    }
-                });
-            });
+            if !cfg.files_only
+                && cfg.services.has_b2_win_services()
+                && let Ok(resident) = ops::detect_resident_processes(dir.as_deref(), &cfg)
+                && !resident.is_empty()
+            {
+                *apply_ref.lock().unwrap() = Some((dir, cfg));
+                win.set_resident_prompt(
+                    format!(
+                        "检测到目标目录当前仍有驻留进程在运行：\n{}\n\n本轮配置包含 Windows 服务 B2 永久移除（netfilter2 / 音频妙播 / 分布式接力）。若托盘或互联宿主仍持有服务句柄，执行 sc delete 极易触发待删锁定（DeleteFlag=1）。\n\n建议操作：\n1. 点击「取消（先从托盘退出）」并从任务栏右下角托盘彻底退出小米电脑管家后重试；\n2. 或点击「结束后台进程并继续」由 BetterMiPC 结束上述目标目录进程后继续应用。",
+                        resident.join("\n")
+                    )
+                    .into(),
+                );
+                win.set_confirm_resident_open(true);
+                win.set_active_tab(2);
+                return;
+            }
+            spawn_apply(&win, dir, cfg, false);
         });
+    }
+
+    {
+        let w = win.as_weak();
+        let apply_ref = pending_apply.clone();
+        win.on_cancel_resident_apply(move || {
+            if let Some(win) = w.upgrade() {
+                clear_pending_resident(&win, apply_ref.as_ref());
+                win.set_log_text(
+                    "已取消应用，未修改任何文件或系统服务。请从系统托盘彻底退出小米电脑管家后再点击「应用到本机」。"
+                        .into(),
+                );
+            } else {
+                *apply_ref.lock().unwrap() = None;
+            }
+        });
+    }
+
+    {
+        let w = win.as_weak();
+        let apply_ref = pending_apply.clone();
+        let confirm_exec = move |kill_resident: bool| {
+            let Some(win) = w.upgrade() else { return };
+            if win.get_busy() || !win.get_confirm_resident_open() || !win.get_target_ready() {
+                return;
+            }
+            let pending = apply_ref.lock().unwrap().take();
+            win.set_confirm_resident_open(false);
+            win.set_resident_prompt("".into());
+            let Some((dir, cfg)) = pending else {
+                win.set_log_text("✖ 待确认应用上下文已失效，请重新点击「应用到本机」。".into());
+                return;
+            };
+            spawn_apply(&win, dir, cfg, kill_resident);
+        };
+        let keep_exec = confirm_exec.clone();
+        win.on_apply_keep_resident(move || keep_exec(false));
+        win.on_apply_kill_resident(move || confirm_exec(true));
     }
 
     {
@@ -711,6 +799,21 @@ mod tests {
         win.set_choices_guard_warning(true);
         win.set_opt_lan_continuity_fix(false);
         assert!(win.window().take_snapshot().is_ok());
+
+        // 覆盖驻留进程确认横幅状态与锁定门禁
+        win.set_resident_warning("⚠ 检测到驻留进程 XiaomiPCManager.exe".into());
+        win.set_active_tab(1);
+        assert!(win.window().take_snapshot().is_ok());
+        win.set_confirm_resident_open(true);
+        win.set_resident_prompt("检测到目标目录当前仍有驻留进程：XiaomiPCManager.exe".into());
+        win.set_active_tab(2);
+        assert!(!can_modify(win));
+        assert!(win.window().take_snapshot().is_ok());
+        win.set_confirm_resident_open(false);
+        win.set_resident_prompt("".into());
+        win.set_resident_warning("".into());
+        assert!(can_modify(win));
+
         win.hide().unwrap();
     }
 }

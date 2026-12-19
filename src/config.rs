@@ -291,6 +291,12 @@ impl ServiceConfig {
             disk_cleanup: ServiceMode::RemoveB2,
         }
     }
+
+    pub fn has_b2_win_services(&self) -> bool {
+        self.net_protect == ServiceMode::RemoveB2
+            || self.audio_cast == ServiceMode::RemoveB2
+            || self.dist_handoff == ServiceMode::RemoveB2
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

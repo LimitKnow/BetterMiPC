@@ -14,7 +14,7 @@ use crate::config::{ServiceConfig, ServiceMode, is_protected_rel_path, is_protec
 use crate::infra::backup;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -768,6 +768,410 @@ pub fn preflight_vault_and_state(version_dir: &Path) -> Result<()> {
             }
         }
     }
+    for op in &state.pending_ops {
+        match op {
+            PendingOp::RenamePlugin { rel_path } => {
+                let orig = backup::safe_join_under(version_dir, rel_path)?;
+                let mut dis_os = orig.as_os_str().to_os_string();
+                dis_os.push(".disabled");
+                let dis = PathBuf::from(dis_os);
+                if orig.try_exists()? && dis.try_exists()? {
+                    bail!("插件 {rel_path} 与 .disabled 同时存在，已保留双方文件");
+                }
+            }
+            PendingOp::MoveToVault {
+                rel_path,
+                is_old_version,
+            } => {
+                let (src, vsrc) = if *is_old_version {
+                    let name = backup::ensure_safe_single_name(rel_path)?;
+                    let root = version_dir.parent().context("缺少产品根目录")?;
+                    (root.join(&name), vault.join("old_versions").join(name))
+                } else {
+                    (
+                        backup::safe_join_under(version_dir, rel_path)?,
+                        backup::safe_join_under(&vault.join("files"), rel_path)?,
+                    )
+                };
+                if src.try_exists()?
+                    && vsrc.try_exists()?
+                    && !backup::paths_equal_recursive(&src, &vsrc)?
+                {
+                    bail!(
+                        "原路径与保险箱均存在 {rel_path} 且内容不一致（疑似移入前存在旧备份），已保留双方数据"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 在文件补丁、关闭进程或修改系统配置前执行的只读全链路预检。
+pub(crate) fn preflight_apply_system(
+    version_dir: &Path,
+    cfg: &ServiceConfig,
+    files_only: bool,
+) -> Result<()> {
+    preflight_system_with_io(version_dir, Some(cfg), files_only, &RealSystemExecutor)
+}
+
+/// 在还原文件或回滚后台状态前执行的只读全链路预检。
+pub(crate) fn preflight_revert_system(version_dir: &Path, files_only: bool) -> Result<()> {
+    preflight_system_with_io(version_dir, None, files_only, &RealSystemExecutor)
+}
+
+fn check_pending_reg_backup_read_only(vault: &Path, svc: &str, expected_mode: &str) -> Result<()> {
+    let reg_file = backup::safe_join_under(vault, &format!("services/{svc}.reg"))?;
+    if !reg_file.is_file() {
+        bail!("缺少服务 {svc} 的注册表备份文件: {}", reg_file.display());
+    }
+    let backup_mode = validated_reg_start_mode(&reg_file, svc)?;
+    if backup_mode != expected_mode {
+        bail!("服务 {svc} 的 .reg 备份启动类型 ({backup_mode}) 与记录 ({expected_mode}) 不一致");
+    }
+    Ok(())
+}
+
+fn preflight_system_with_io(
+    version_dir: &Path,
+    target_cfg: Option<&ServiceConfig>,
+    files_only: bool,
+    exec: &dyn SystemExecutor,
+) -> Result<()> {
+    if files_only {
+        return Ok(());
+    }
+    let state = load_state_checked(version_dir)?.unwrap_or_default();
+    let vault = backup::vault_root_for(version_dir);
+    let mut blockers: Vec<String> = Vec::new();
+    let mut checked_import_svcs: BTreeSet<String> = BTreeSet::new();
+    let mut managed_revertible: BTreeSet<String> = BTreeSet::new();
+
+    // 1. 校验写前日志中尚未收敛的系统操作与待导入状态
+    for op in &state.pending_ops {
+        match op {
+            PendingOp::RevertServiceImport { service } => {
+                if let Err(err) = validate_safe_service_name(&service.name) {
+                    blockers.push(format!("{err:#}"));
+                    continue;
+                }
+                checked_import_svcs.insert(service.name.to_ascii_lowercase());
+                match query_service_info(exec, &service.name) {
+                    ServiceQuery::PendingDeleteInScm { .. } => {
+                        blockers.push(format!(
+                            "服务 {} 处于 SCM 待删锁定中（可能有进程仍持有服务句柄），请彻底退出小米电脑管家或重启 Windows 后重试",
+                            service.name
+                        ));
+                    }
+                    ServiceQuery::Error(e) => {
+                        blockers.push(format!("查询待还原服务 {} 状态失败: {e}", service.name));
+                    }
+                    ServiceQuery::Exists { start_mode, .. }
+                    | ServiceQuery::RegistryOnly { start_mode } => {
+                        match exec.query_service_reg_key(&service.name) {
+                            Ok(Some(key))
+                                if !key.delete_flag
+                                    && key.start_mode == service.orig_start_mode
+                                    && start_mode == key.start_mode =>
+                            {
+                                managed_revertible.insert(service.name.to_ascii_lowercase());
+                            }
+                            Ok(_) => blockers.push(format!(
+                                "待还原服务 {} 当前配置与原记录不一致或仍含待删标记",
+                                service.name
+                            )),
+                            Err(e) => blockers
+                                .push(format!("查询服务 {} 注册表失败: {e:#}", service.name)),
+                        }
+                    }
+                    ServiceQuery::NotFound | ServiceQuery::OrphanPendingDelete => {
+                        if let Err(err) = check_pending_reg_backup_read_only(
+                            &vault,
+                            &service.name,
+                            &service.orig_start_mode,
+                        ) {
+                            blockers.push(format!("待导入服务 {} 预检失败: {err:#}", service.name));
+                        } else {
+                            managed_revertible.insert(service.name.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            PendingOp::StopService { service }
+            | PendingOp::DisableService { service }
+            | PendingOp::DeleteService { service }
+            | PendingOp::RevertServiceConfig { service }
+            | PendingOp::RevertServiceStart { service } => {
+                if let ServiceQuery::Error(e) = query_service_info(exec, &service.name) {
+                    blockers.push(format!("查询待对账服务 {} 失败: {e}", service.name));
+                }
+            }
+            PendingOp::SetIfeo { exe } => match exec.query_ifeo_debugger(exe) {
+                Ok(Some(val)) if val == IFEO_SILENT_STUB => {}
+                Ok(cur) if cur == find_map_ci(&state.orig_ifeo_debuggers, exe) => {}
+                Ok(_) => blockers.push(format!("IFEO {exe} 已被外部修改，存在对账冲突")),
+                Err(e) => blockers.push(format!("查询 IFEO {exe} 失败: {e:#}")),
+            },
+            PendingOp::RevertIfeo { exe } => {
+                if let Err(e) = exec.query_ifeo_debugger(exe) {
+                    blockers.push(format!("查询 IFEO {exe} 失败: {e:#}"));
+                }
+            }
+            PendingOp::DisableTask { task } | PendingOp::RevertTaskEnable { task } => {
+                if let TaskQuery::Error(e) = query_task_xml(exec, &task.name) {
+                    blockers.push(format!("查询计划任务 {} 失败: {e}", task.name));
+                }
+            }
+            PendingOp::DeleteTask { task } | PendingOp::RevertTaskCreate { task } => {
+                if let Err(e) = check_task_definition(&state, &vault, &task.name, exec) {
+                    blockers.push(format!("核验计划任务 {} 失败: {e:#}", task.name));
+                }
+            }
+            PendingOp::RenamePlugin { .. }
+            | PendingOp::MoveToVault { .. }
+            | PendingOp::RevertPluginRename { .. }
+            | PendingOp::RevertVaultRestore { .. } => {}
+        }
+    }
+
+    // 2. 校验等待重启核验的服务
+    for svc in &state.awaiting_reboot {
+        if state.disabled_services.contains_key(svc) {
+            continue;
+        }
+        let Some(rec) = state
+            .service_records
+            .get(svc)
+            .filter(|rec| rec.name == *svc)
+        else {
+            blockers.push(format!("缺少待重启服务 {svc} 的原始记录"));
+            continue;
+        };
+        match query_service_info(exec, svc) {
+            ServiceQuery::Exists { start_mode, .. } | ServiceQuery::RegistryOnly { start_mode } => {
+                match exec.query_service_reg_key(svc) {
+                    Ok(Some(key))
+                        if !key.delete_flag
+                            && key.start_mode == rec.orig_start_mode
+                            && start_mode == key.start_mode =>
+                    {
+                        managed_revertible.insert(svc.to_ascii_lowercase());
+                    }
+                    Ok(_) => {
+                        blockers.push(format!("待重启核验服务 {svc} 当前配置已变化或仍含待删标记"))
+                    }
+                    Err(e) => blockers.push(format!("查询服务 {svc} 注册表失败: {e:#}")),
+                }
+            }
+            ServiceQuery::NotFound | ServiceQuery::OrphanPendingDelete => {
+                if let Err(err) =
+                    check_pending_reg_backup_read_only(&vault, svc, &rec.orig_start_mode)
+                {
+                    blockers.push(format!("待重启服务 {svc} 备份校验失败: {err:#}"));
+                } else {
+                    managed_revertible.insert(svc.to_ascii_lowercase());
+                }
+            }
+            ServiceQuery::PendingDeleteInScm { .. } => {
+                blockers.push(format!(
+                    "待重启服务 {svc} 处于 SCM 待删锁定中，请彻底退出小米电脑管家或重启后重试"
+                ));
+            }
+            ServiceQuery::Error(e) => blockers.push(format!("查询服务 {svc} 失败: {e}")),
+        }
+    }
+
+    // 3. 校验已删除服务及其待导入 .reg 备份（含 DeleteFlag=1 毒备份拦截）
+    for svc in &state.deleted_services {
+        if checked_import_svcs.contains(&svc.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Err(err) = validate_safe_service_name(svc) {
+            blockers.push(format!("{err:#}"));
+            continue;
+        }
+        match query_service_info(exec, svc) {
+            ServiceQuery::NotFound | ServiceQuery::OrphanPendingDelete => {
+                let reg_file = match backup::safe_join_under(&vault, &format!("services/{svc}.reg"))
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        blockers.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                if !reg_file.is_file() {
+                    blockers.push(format!(
+                        "缺少服务 {svc} 注册表备份文件: {}",
+                        reg_file.display()
+                    ));
+                    continue;
+                }
+                match validated_reg_start_mode(&reg_file, svc) {
+                    Ok(backup_mode) => {
+                        if let Some(rec) = state.service_records.get(svc)
+                            && (rec.name != *svc || rec.orig_start_mode != backup_mode)
+                        {
+                            blockers.push(format!("服务 {svc} 的原始记录与 .reg 备份不一致"));
+                        } else {
+                            managed_revertible.insert(svc.to_ascii_lowercase());
+                        }
+                    }
+                    Err(err) => blockers.push(format!("{err:#}")),
+                }
+            }
+            ServiceQuery::PendingDeleteInScm { .. } => {
+                blockers.push(format!(
+                    "服务 {svc} 仍在 SCM 待删锁定中（可能有进程仍持有服务句柄），请彻底退出小米电脑管家或重启 Windows 后再还原"
+                ));
+            }
+            ServiceQuery::Error(e) => blockers.push(format!("无法确认服务 {svc} 状态: {e}")),
+            ServiceQuery::Exists { .. } | ServiceQuery::RegistryOnly { .. } => {
+                blockers.push(format!("同名服务 {svc} 已存在，与已删除还原记录冲突"));
+            }
+        }
+    }
+
+    // 4. 校验 B1 禁用服务的当前可还原性
+    for (svc, orig_mode) in &state.disabled_services {
+        if let Err(err) =
+            validate_safe_service_name(svc).and_then(|_| validate_safe_start_mode(orig_mode))
+        {
+            blockers.push(format!("{err:#}"));
+            continue;
+        }
+        if let Some(rec) = state.service_records.get(svc)
+            && (rec.name != *svc || rec.orig_start_mode != *orig_mode)
+        {
+            blockers.push(format!("服务 {svc} 的原始禁用记录不一致"));
+            continue;
+        }
+        match query_service_info(exec, svc) {
+            ServiceQuery::Exists { start_mode, .. } | ServiceQuery::RegistryOnly { start_mode }
+                if start_mode == *orig_mode || start_mode == "disabled" =>
+            {
+                managed_revertible.insert(svc.to_ascii_lowercase());
+            }
+            ServiceQuery::PendingDeleteInScm { .. } => blockers.push(format!(
+                "已禁用服务 {svc} 处于 SCM 待删锁定中，请先彻底退出小米电脑管家或重启后重试"
+            )),
+            ServiceQuery::OrphanPendingDelete => blockers.push(format!(
+                "已禁用服务 {svc} 存在孤儿待删注册表键（SCM=1060 且 DeleteFlag=1），请先核对清理后再试"
+            )),
+            other => blockers.push(format!(
+                "不能确认禁用服务 {svc} 处于可还原状态: {other:?}"
+            )),
+        }
+    }
+
+    // 5. 只读校验待还原计划任务 XML 与现存任务冲突
+    for task in &state.deleted_tasks {
+        let xml_fn = match task_xml_safe_filename(task) {
+            Ok(n) => n,
+            Err(err) => {
+                blockers.push(format!("{err:#}"));
+                continue;
+            }
+        };
+        let xml_path = backup::safe_join_under(&vault, &format!("tasks/{xml_fn}"))?;
+        if !xml_path.is_file() {
+            blockers.push(format!(
+                "缺少计划任务 {task} XML 备份文件: {}",
+                xml_path.display()
+            ));
+            continue;
+        }
+        let raw = fs::read(&xml_path)
+            .with_context(|| format!("读取计划任务 XML 备份失败: {}", xml_path.display()))?;
+        let normalized = match normalize_task_xml_to_utf16le(&raw) {
+            Ok(b) => b,
+            Err(err) => {
+                blockers.push(format!("计划任务 {task} XML 备份校验失败: {err:#}"));
+                continue;
+            }
+        };
+        if let Err(err) = validate_task_xml_bytes(&normalized, Some(task)) {
+            blockers.push(format!("计划任务 {task} XML 备份校验失败: {err:#}"));
+            continue;
+        }
+        if let Some(digest) = state.task_xml_sha256.get(task)
+            && *digest != task_xml_digest(&normalized)
+        {
+            blockers.push(format!("计划任务 {task} 的 XML 备份摘要已变化"));
+            continue;
+        }
+        match query_task_xml(exec, task) {
+            TaskQuery::NotFound => {}
+            TaskQuery::Error(e) => blockers.push(format!("查询计划任务 {task} 失败: {e}")),
+            TaskQuery::Exists { raw_xml } => {
+                if normalize_task_xml_to_utf16le(&raw_xml).ok().as_ref() != Some(&normalized) {
+                    blockers.push(format!(
+                        "同名计划任务 {task} 的定义与备份不同，未覆盖现有任务"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 6. 若为 Apply，核查本轮启用分组涉及的目标服务与任务是否处于阻塞态
+    if let Some(cfg) = target_cfg {
+        for group in build_groups(cfg) {
+            if group.mode == ServiceMode::Keep {
+                continue;
+            }
+            for &svc in group.win_services {
+                if managed_revertible.contains(&svc.to_ascii_lowercase()) {
+                    continue;
+                }
+                match query_service_info(exec, svc) {
+                    ServiceQuery::PendingDeleteInScm { .. } => blockers.push(format!(
+                        "目标分组「{}」中的服务 {svc} 处于 SCM 待删锁定中，请先彻底退出小米电脑管家或重启后重试",
+                        group.label
+                    )),
+                    ServiceQuery::OrphanPendingDelete => blockers.push(format!(
+                        "目标分组「{}」中的服务 {svc} 存在孤儿待删注册表键（SCM=1060 且 DeleteFlag=1），请先清理该残留键或运行 BetterMiPC_CLI recover-service-backup",
+                        group.label
+                    )),
+                    ServiceQuery::Error(e) => blockers.push(format!(
+                        "查询目标分组「{}」中的服务 {svc} 失败: {e}",
+                        group.label
+                    )),
+                    ServiceQuery::Exists { .. } | ServiceQuery::RegistryOnly { .. } => {
+                        if group.mode == ServiceMode::RemoveB2
+                            && exec
+                                .query_service_reg_key(svc)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|r| r.delete_flag)
+                        {
+                            blockers.push(format!(
+                                "目标分组「{}」中的服务 {svc} 注册表含有 DeleteFlag=1，禁止导出与修改",
+                                group.label
+                            ));
+                        }
+                    }
+                    ServiceQuery::NotFound => {}
+                }
+            }
+            for &task in group.scheduled_tasks {
+                if let TaskQuery::Error(e) = query_task_xml(exec, task) {
+                    blockers.push(format!(
+                        "查询目标分组「{}」中的计划任务 {task} 失败: {e}",
+                        group.label
+                    ));
+                }
+            }
+        }
+    }
+
+    if !blockers.is_empty() {
+        bail!(
+            "后台服务/状态预检未通过（本次尚未修改任何文件或系统配置）：\n{}",
+            blockers.join("\n")
+        );
+    }
     Ok(())
 }
 
@@ -1158,12 +1562,45 @@ fn ensure_valid_task_xml_for_restore(path: &Path, expected_task: &str) -> Result
 /// 2. 禁止任何删除键语法 `[-HKEY_...]`
 /// 3. **每一个** `[...]` 节头都必须严格位于 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\<svc>` 及其子键内，
 ///    防范提权导入被篡改的越权注册表项！
-/// 4. 必须至少包含目标服务根键。
+/// 4. 必须包含目标服务根键，且拒绝包含 `DeleteFlag!=0` 的待删态毒快照。
 pub fn validate_reg_backup_file(path: &Path, service_name: &str) -> Result<()> {
     validated_reg_start_mode(path, service_name).map(|_| ())
 }
 
-fn validated_reg_start_mode(path: &Path, service_name: &str) -> Result<&'static str> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRegBackup {
+    start_mode: &'static str,
+    delete_flag: bool,
+    display_name: Option<String>,
+}
+
+fn unescape_reg_string(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    (!out.is_empty() && !out.chars().any(|c| c.is_control())).then_some(out)
+}
+
+fn parse_reg_backup(path: &Path, service_name: &str) -> Result<ParsedRegBackup> {
     validate_safe_service_name(service_name)?;
     backup::ensure_no_reparse_point(path)?;
     let raw =
@@ -1206,6 +1643,8 @@ fn validated_reg_start_mode(path: &Path, service_name: &str) -> Result<&'static 
     let mut at_root = false;
     let mut start = None;
     let mut delayed = false;
+    let mut delete_flag = false;
+    let mut display_name = None;
 
     for raw_line in lines {
         let line = raw_line.trim();
@@ -1231,12 +1670,29 @@ fn validated_reg_start_mode(path: &Path, service_name: &str) -> Result<&'static 
                 bail!("安全护栏拦截：服务 .reg 备份包含目标服务范围之外的越权注册表键 ({line})");
             }
             section_count += 1;
-        } else if at_root {
-            let lower = line.to_ascii_lowercase();
-            if let Some(value) = lower.strip_prefix("\"start\"=dword:") {
-                start = Some(u32::from_str_radix(value.trim(), 16)?);
-            } else if let Some(value) = lower.strip_prefix("\"delayedautostart\"=dword:") {
-                delayed = u32::from_str_radix(value.trim(), 16)? != 0;
+        } else if at_root && let Some((lhs, rhs)) = line.split_once('=') {
+            let key_lower = lhs.trim().to_ascii_lowercase();
+            let val_trimmed = rhs.trim();
+            let val_lower = val_trimmed.to_ascii_lowercase();
+            if key_lower == "\"start\"" {
+                let hex = val_lower
+                    .strip_prefix("dword:")
+                    .with_context(|| format!("服务 .reg 备份 Start 值格式非法: {line}"))?;
+                start = Some(u32::from_str_radix(hex.trim(), 16)?);
+            } else if key_lower == "\"delayedautostart\"" {
+                let hex = val_lower.strip_prefix("dword:").with_context(|| {
+                    format!("服务 .reg 备份 DelayedAutostart 值格式非法: {line}")
+                })?;
+                delayed = u32::from_str_radix(hex.trim(), 16)? != 0;
+            } else if key_lower == "\"deleteflag\"" {
+                let hex = val_lower
+                    .strip_prefix("dword:")
+                    .with_context(|| format!("服务 .reg 备份 DeleteFlag 值格式非法: {line}"))?;
+                if u32::from_str_radix(hex.trim(), 16)? != 0 {
+                    delete_flag = true;
+                }
+            } else if key_lower == "\"displayname\"" {
+                display_name = unescape_reg_string(val_trimmed);
             }
         }
     }
@@ -1247,15 +1703,31 @@ fn validated_reg_start_mode(path: &Path, service_name: &str) -> Result<&'static 
             path.display()
         );
     }
-    match start {
-        Some(0) => Ok("boot"),
-        Some(1) => Ok("system"),
-        Some(2) if delayed => Ok("delayed-auto"),
-        Some(2) => Ok("auto"),
-        Some(3) => Ok("demand"),
-        Some(4) => Ok("disabled"),
+    let start_mode = match start {
+        Some(0) => "boot",
+        Some(1) => "system",
+        Some(2) if delayed => "delayed-auto",
+        Some(2) => "auto",
+        Some(3) => "demand",
+        Some(4) => "disabled",
+        _ if delete_flag => "disabled",
         _ => bail!("服务 {service_name} 的备份缺少有效的根键 Start 值"),
+    };
+    Ok(ParsedRegBackup {
+        start_mode,
+        delete_flag,
+        display_name,
+    })
+}
+
+fn validated_reg_start_mode(path: &Path, service_name: &str) -> Result<&'static str> {
+    let parsed = parse_reg_backup(path, service_name)?;
+    if parsed.delete_flag {
+        bail!(
+            "服务 {service_name} 的 .reg 备份包含 DeleteFlag=1（属于待删态毒快照，禁止导入；可用 BetterMiPC_CLI recover-service-backup 脱困或手动核对保险箱）"
+        );
     }
+    Ok(parsed.start_mode)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1268,8 +1740,13 @@ enum ServiceQuery {
     RegistryOnly {
         start_mode: String,
     },
+    /// SCM 仍持有记录（如 sc qc==0 或 1072）且标记待删除，确需停进程/重启释放句柄
+    PendingDeleteInScm {
+        was_running: bool,
+    },
+    /// SCM 返回 1060 但注册表残留 DeleteFlag=1（常见于异常残留或毒备份导入），可直接删键自愈
+    OrphanPendingDelete,
     NotFound,
-    PendingDelete,
     Error(String),
 }
 
@@ -1352,7 +1829,7 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
         {
             return match exec.query_service_reg_key(svc) {
                 Ok(None) => ServiceQuery::NotFound,
-                Ok(Some(reg)) if reg.delete_flag => ServiceQuery::PendingDelete,
+                Ok(Some(reg)) if reg.delete_flag => ServiceQuery::OrphanPendingDelete,
                 Ok(Some(reg)) => ServiceQuery::RegistryOnly {
                     start_mode: reg.start_mode,
                 },
@@ -1364,7 +1841,7 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
             || lower.contains("marked for deletion")
             || txt.contains("已标记为删除")
         {
-            return ServiceQuery::PendingDelete;
+            return ServiceQuery::PendingDeleteInScm { was_running: false };
         }
         return ServiceQuery::Error(format!("sc qc {svc} 失败 (code={:?}): {txt}", qc.exit_code));
     }
@@ -1377,15 +1854,23 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
     let q = exec.run(SystemTool::Sc, &["query", svc]);
     if !q.ok {
         let txt = q.combined_text();
+        let lower = txt.to_ascii_lowercase();
         if q.exit_code == Some(1060) || (!is_access_denied_text(&txt) && txt.contains("1060")) {
             return match exec.query_service_reg_key(svc) {
                 Ok(None) => ServiceQuery::NotFound,
-                Ok(Some(reg)) if reg.delete_flag => ServiceQuery::PendingDelete,
+                Ok(Some(reg)) if reg.delete_flag => ServiceQuery::OrphanPendingDelete,
                 Ok(Some(reg)) => ServiceQuery::RegistryOnly {
                     start_mode: reg.start_mode,
                 },
                 Err(err) => ServiceQuery::Error(format!("查询服务 {svc} 注册表键失败: {err:#}")),
             };
+        }
+        if q.exit_code == Some(1072)
+            || txt.contains("1072")
+            || lower.contains("marked for deletion")
+            || txt.contains("已标记为删除")
+        {
+            return ServiceQuery::PendingDeleteInScm { was_running: false };
         }
         return ServiceQuery::Error(format!(
             "sc query {svc} 失败 (code={:?}): {txt}",
@@ -1395,6 +1880,23 @@ fn query_service_info(exec: &dyn SystemExecutor, svc: &str) -> ServiceQuery {
     let q_txt = q.combined_text();
     let q_upper = q_txt.to_ascii_uppercase();
     let was_running = q_upper.contains("RUNNING") || q_upper.contains("START_PENDING");
+
+    // 当进程仍持有 SCM 句柄时 sc qc/query 仍可能返回 0，必须交叉核查注册表 DeleteFlag。
+    match exec.query_service_reg_key(svc) {
+        Ok(Some(reg)) if reg.delete_flag => {
+            return ServiceQuery::PendingDeleteInScm { was_running };
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            #[cfg(any(windows, test))]
+            return ServiceQuery::Error(format!(
+                "服务 {svc} 已在 SCM 中存在但注册表键缺失或查询竞态，请重试"
+            ));
+        }
+        Err(err) => {
+            return ServiceQuery::Error(format!("查询服务 {svc} 注册表键失败: {err:#}"));
+        }
+    }
 
     ServiceQuery::Exists {
         start_mode,
@@ -1721,6 +2223,24 @@ fn remove_map_ci(map: &mut BTreeMap<String, String>, target: &str) {
     }
 }
 
+fn clean_orphan_pending_delete_key(
+    exec: &dyn SystemExecutor,
+    svc: &str,
+    logs: &mut Vec<String>,
+) -> Result<()> {
+    validate_safe_service_name(svc)?;
+    exec.delete_service_reg_key(svc)?;
+    match query_service_info(exec, svc) {
+        ServiceQuery::NotFound => {
+            logs.push(format!(
+                "✓ [自愈] 已清理服务 {svc} 的孤儿待删注册表键（SCM=1060 且 DeleteFlag=1）"
+            ));
+            Ok(())
+        }
+        other => bail!("清理服务 {svc} 孤儿待删注册表键后状态仍异常: {other:?}"),
+    }
+}
+
 /// 只有已看到写前导入意图或待重启记录，才能认领现有服务。
 /// 返回 false 表示服务键确实不存在，可以重试导入。
 fn confirm_service_import(
@@ -1738,7 +2258,16 @@ fn confirm_service_import(
             was_running,
         } => (true, was_running, start_mode),
         ServiceQuery::RegistryOnly { start_mode } => (false, false, start_mode),
-        ServiceQuery::PendingDelete => bail!("{name} 仍待删除，请重启后再还原"),
+        ServiceQuery::OrphanPendingDelete => {
+            clean_orphan_pending_delete_key(exec, name, logs)?;
+            remove_ci(&mut state.awaiting_reboot, name);
+            push_unique(&mut state.deleted_services, name.clone());
+            state.service_records.insert(name.clone(), record.clone());
+            return Ok(false);
+        }
+        ServiceQuery::PendingDeleteInScm { .. } => bail!(
+            "{name} 仍在 SCM 待删锁定中（可能有进程仍持有服务句柄），请彻底退出小米电脑管家或重启 Windows 后再还原"
+        ),
         ServiceQuery::Error(err) => bail!("无法确认 {name} 的恢复结果: {err}"),
     };
     let key = exec
@@ -1806,7 +2335,8 @@ fn reconcile_pending_ops(
                         }
                     }
                     ServiceQuery::NotFound
-                    | ServiceQuery::PendingDelete
+                    | ServiceQuery::PendingDeleteInScm { .. }
+                    | ServiceQuery::OrphanPendingDelete
                     | ServiceQuery::RegistryOnly { .. } => {}
                     ServiceQuery::Error(e) => {
                         let msg =
@@ -1856,7 +2386,9 @@ fn reconcile_pending_ops(
                             ));
                         }
                     }
-                    ServiceQuery::NotFound | ServiceQuery::PendingDelete => {}
+                    ServiceQuery::NotFound
+                    | ServiceQuery::PendingDeleteInScm { .. }
+                    | ServiceQuery::OrphanPendingDelete => {}
                     ServiceQuery::Error(e) => {
                         let msg =
                             format!("⚠ [崩溃对账失败] 查询服务 {} 状态失败: {e}", service.name);
@@ -1868,7 +2400,9 @@ fn reconcile_pending_ops(
             }
             PendingOp::DeleteService { ref service } if !files_only => {
                 match query_service_info(exec, &service.name) {
-                    ServiceQuery::NotFound | ServiceQuery::PendingDelete => {
+                    ServiceQuery::NotFound
+                    | ServiceQuery::PendingDeleteInScm { .. }
+                    | ServiceQuery::OrphanPendingDelete => {
                         remove_ci(&mut state.awaiting_reboot, &service.name);
                         push_unique(&mut state.deleted_services, service.name.clone());
                         if service.was_running {
@@ -2061,7 +2595,9 @@ fn reconcile_pending_ops(
                             ));
                         }
                     }
-                    ServiceQuery::NotFound | ServiceQuery::PendingDelete => {}
+                    ServiceQuery::NotFound
+                    | ServiceQuery::PendingDeleteInScm { .. }
+                    | ServiceQuery::OrphanPendingDelete => {}
                     ServiceQuery::Error(e) => {
                         let msg = format!(
                             "⚠ [崩溃对账失败] 确认服务 {} 配置状态失败: {e}",
@@ -2089,7 +2625,8 @@ fn reconcile_pending_ops(
                     }
                     | ServiceQuery::RegistryOnly { .. }
                     | ServiceQuery::NotFound
-                    | ServiceQuery::PendingDelete => {}
+                    | ServiceQuery::PendingDeleteInScm { .. }
+                    | ServiceQuery::OrphanPendingDelete => {}
                     ServiceQuery::Error(e) => {
                         let msg =
                             format!("⚠ [崩溃对账失败] 确认服务 {} 运行态失败: {e}", service.name);
@@ -2210,6 +2747,67 @@ fn reconcile_pending_ops(
     state.prune_unused_records();
     store.save(version_dir, state)?;
     Ok(())
+}
+
+fn export_and_validate_service_reg_backup(
+    exec: &dyn SystemExecutor,
+    vault: &Path,
+    svc: &str,
+    tag: &str,
+    group_label: &str,
+    pending_reboot_hint: bool,
+) -> Result<std::result::Result<String, String>> {
+    if exec
+        .query_service_reg_key(svc)?
+        .is_some_and(|r| r.delete_flag)
+    {
+        return Ok(Err(format!(
+            "⚠ [{tag}] 服务 {svc} 注册表含有 DeleteFlag=1（待删态），已拒绝导出备份并跳过整组「{group_label}」"
+        )));
+    }
+
+    backup::ensure_trusted_vault_dir(vault)?;
+    let reg_dir = vault.join("services");
+    backup::ensure_no_reparse_point(&reg_dir)?;
+    fs::create_dir_all(&reg_dir)?;
+    let reg_rel = format!("services/{svc}.reg");
+    let reg_file = reg_dir.join(format!("{svc}.reg"));
+    let tmp_reg = reg_dir.join(format!("{svc}.{}.tmp.reg", std::process::id()));
+    backup::ensure_no_reparse_point(&reg_file)?;
+    backup::ensure_no_reparse_point(&tmp_reg)?;
+    let _ = fs::remove_file(&tmp_reg);
+
+    let reg_key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
+    let tmp_reg_str = tmp_reg.to_string_lossy().to_string();
+    let exp = exec.run(SystemTool::Reg, &["export", &reg_key, &tmp_reg_str, "/y"]);
+    let scope_desc = if pending_reboot_hint {
+        "待重启服务"
+    } else {
+        "服务"
+    };
+    let untouched_desc = if pending_reboot_hint {
+        "未删/未移文件"
+    } else {
+        "未停服/未删/未移文件"
+    };
+    if !exp.ok {
+        let _ = fs::remove_file(&tmp_reg);
+        return Ok(Err(format!(
+            "⚠ [{tag}] 导出{scope_desc} {svc} 注册表备份失败，已跳过整组「{group_label}」（{untouched_desc}）: {}",
+            exp.combined_text()
+        )));
+    }
+    if let Err(err) = validate_reg_backup_file(&tmp_reg, svc) {
+        let _ = fs::remove_file(&tmp_reg);
+        return Ok(Err(format!(
+            "⚠ [{tag}] {scope_desc} {svc} 备份校验未通过，已跳过整组「{group_label}」（{untouched_desc}）: {err:#}"
+        )));
+    }
+    let bytes = fs::read(&tmp_reg)
+        .with_context(|| format!("读取暂存 .reg 备份失败: {}", tmp_reg.display()))?;
+    let _ = fs::remove_file(&tmp_reg);
+    backup::write_file_atomic(&reg_file, &bytes)?;
+    Ok(Ok(reg_rel))
 }
 
 /// 应用 B1/B2 服务与组件精简。每次应用前先对账并复原历史状态，再按分组门禁与写前日志逐项执行。
@@ -2335,9 +2933,19 @@ fn apply_with_io(
                                 }
                             }
                             ServiceQuery::NotFound => {}
-                            ServiceQuery::PendingDelete => {
+                            ServiceQuery::PendingDeleteInScm { .. } => {
                                 let msg = format!(
-                                    "⚠ [{tag}] 服务 {svc} 处于待删状态，已跳过分组「{}」",
+                                    "⚠ [{tag}] 服务 {svc} 处于 SCM 待删锁定状态（请先彻底退出小米电脑管家或重启后再试），已跳过分组「{}」",
+                                    group.label
+                                );
+                                logs.push(msg.clone());
+                                failures.push(msg);
+                                group_ok = false;
+                                break;
+                            }
+                            ServiceQuery::OrphanPendingDelete => {
+                                let msg = format!(
+                                    "⚠ [{tag}] 服务 {svc} 存在孤儿待删注册表键（SCM=1060 且 DeleteFlag=1），请先清理异常残留键或运行 recover-service-backup，已跳过分组「{}」",
                                     group.label
                                 );
                                 logs.push(msg.clone());
@@ -2634,9 +3242,19 @@ fn apply_with_io(
                     for &svc in group.win_services {
                         match query_service_info(exec, svc) {
                             ServiceQuery::NotFound => {}
-                            ServiceQuery::PendingDelete => {
+                            ServiceQuery::PendingDeleteInScm { .. } => {
                                 let msg = format!(
-                                    "⚠ [{tag}] 服务 {svc} 当前处于待删状态（需先重启），已跳过整组「{}」",
+                                    "⚠ [{tag}] 服务 {svc} 当前处于 SCM 待删锁定状态（请彻底退出小米电脑管家或重启后再试），已跳过整组「{}」",
+                                    group.label
+                                );
+                                logs.push(msg.clone());
+                                failures.push(msg);
+                                group_precheck_ok = false;
+                                break;
+                            }
+                            ServiceQuery::OrphanPendingDelete => {
+                                let msg = format!(
+                                    "⚠ [{tag}] 服务 {svc} 存在孤儿待删注册表键（SCM=1060 且 DeleteFlag=1），请先清理异常残留键或运行 recover-service-backup，已跳过整组「{}」",
                                     group.label
                                 );
                                 logs.push(msg.clone());
@@ -2658,44 +3276,22 @@ fn apply_with_io(
                                 start_mode,
                                 was_running,
                             } => {
-                                backup::ensure_trusted_vault_dir(&vault)?;
-                                let reg_dir = vault.join("services");
-                                backup::ensure_no_reparse_point(&reg_dir)?;
-                                fs::create_dir_all(&reg_dir)?;
-                                let reg_rel = format!("services/{svc}.reg");
-                                let reg_file = reg_dir.join(format!("{svc}.reg"));
-                                backup::ensure_no_reparse_point(&reg_file)?;
-                                let reg_key =
-                                    format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
-                                let reg_file_str = reg_file.to_string_lossy().to_string();
-
-                                let exp = exec.run(
-                                    SystemTool::Reg,
-                                    &["export", &reg_key, &reg_file_str, "/y"],
-                                );
-                                if !exp.ok {
-                                    let _ = fs::remove_file(&reg_file);
-                                    let msg = format!(
-                                        "⚠ [{tag}] 导出服务 {svc} 注册表备份失败，已跳过整组「{}」（未停服/未删/未移文件）: {}",
-                                        group.label,
-                                        exp.combined_text()
-                                    );
-                                    logs.push(msg.clone());
-                                    failures.push(msg);
-                                    group_precheck_ok = false;
-                                    break;
-                                }
-                                if let Err(err) = validate_reg_backup_file(&reg_file, svc) {
-                                    let _ = fs::remove_file(&reg_file);
-                                    let msg = format!(
-                                        "⚠ [{tag}] 服务 {svc} 备份校验未通过，已跳过整组「{}」（未停服/未删/未移文件）: {err:#}",
-                                        group.label
-                                    );
-                                    logs.push(msg.clone());
-                                    failures.push(msg);
-                                    group_precheck_ok = false;
-                                    break;
-                                }
+                                let reg_rel = match export_and_validate_service_reg_backup(
+                                    exec,
+                                    &vault,
+                                    svc,
+                                    tag,
+                                    group.label,
+                                    false,
+                                )? {
+                                    Ok(rel) => rel,
+                                    Err(msg) => {
+                                        logs.push(msg.clone());
+                                        failures.push(msg);
+                                        group_precheck_ok = false;
+                                        break;
+                                    }
+                                };
 
                                 verified_services.push((
                                     ServiceRecord {
@@ -2708,43 +3304,12 @@ fn apply_with_io(
                                 ));
                             }
                             ServiceQuery::RegistryOnly { start_mode } => {
-                                backup::ensure_trusted_vault_dir(&vault)?;
-                                let reg_dir = vault.join("services");
-                                backup::ensure_no_reparse_point(&reg_dir)?;
-                                fs::create_dir_all(&reg_dir)?;
-                                let reg_rel = format!("services/{svc}.reg");
-                                let reg_file = reg_dir.join(format!("{svc}.reg"));
-                                backup::ensure_no_reparse_point(&reg_file)?;
-                                if let Some(previous) = state.service_records.get(svc) {
-                                    // 未重启再次应用时，不能用临时导入的服务覆盖唯一的原始备份。
-                                    validate_reg_backup_file(&reg_file, svc)?;
-                                    verified_services.push((previous.clone(), true));
-                                    continue;
-                                }
-                                let reg_key =
-                                    format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}");
-                                let reg_file_str = reg_file.to_string_lossy().to_string();
-
-                                let exp = exec.run(
-                                    SystemTool::Reg,
-                                    &["export", &reg_key, &reg_file_str, "/y"],
-                                );
-                                if !exp.ok {
-                                    let _ = fs::remove_file(&reg_file);
+                                if exec
+                                    .query_service_reg_key(svc)?
+                                    .is_some_and(|r| r.delete_flag)
+                                {
                                     let msg = format!(
-                                        "⚠ [{tag}] 导出待重启服务 {svc} 注册表备份失败，已跳过整组「{}」（未删/未移文件）: {}",
-                                        group.label,
-                                        exp.combined_text()
-                                    );
-                                    logs.push(msg.clone());
-                                    failures.push(msg);
-                                    group_precheck_ok = false;
-                                    break;
-                                }
-                                if let Err(err) = validate_reg_backup_file(&reg_file, svc) {
-                                    let _ = fs::remove_file(&reg_file);
-                                    let msg = format!(
-                                        "⚠ [{tag}] 待重启服务 {svc} 备份校验未通过，已跳过整组「{}」（未删/未移文件）: {err:#}",
+                                        "⚠ [{tag}] 待重启服务 {svc} 注册表含有 DeleteFlag=1，已拒绝导出备份并跳过整组「{}」",
                                         group.label
                                     );
                                     logs.push(msg.clone());
@@ -2752,6 +3317,30 @@ fn apply_with_io(
                                     group_precheck_ok = false;
                                     break;
                                 }
+                                let reg_file = vault.join("services").join(format!("{svc}.reg"));
+                                backup::ensure_no_reparse_point(&reg_file)?;
+                                if let Some(previous) = state.service_records.get(svc) {
+                                    // 未重启再次应用时，不能用临时导入的服务覆盖唯一的原始备份。
+                                    validate_reg_backup_file(&reg_file, svc)?;
+                                    verified_services.push((previous.clone(), true));
+                                    continue;
+                                }
+                                let reg_rel = match export_and_validate_service_reg_backup(
+                                    exec,
+                                    &vault,
+                                    svc,
+                                    tag,
+                                    group.label,
+                                    true,
+                                )? {
+                                    Ok(rel) => rel,
+                                    Err(msg) => {
+                                        logs.push(msg.clone());
+                                        failures.push(msg);
+                                        group_precheck_ok = false;
+                                        break;
+                                    }
+                                };
 
                                 verified_services.push((
                                     ServiceRecord {
@@ -2943,19 +3532,58 @@ fn apply_with_io(
                                     svc_rec.name
                                 ));
                             }
-                            ServiceQuery::PendingDelete => {
+                            ServiceQuery::PendingDeleteInScm { .. } => {
                                 push_unique(&mut state.deleted_services, svc_rec.name.clone());
                                 state
                                     .service_records
                                     .insert(svc_rec.name.clone(), svc_rec.clone());
                                 store.save(version_dir, &state)?;
                                 let msg = format!(
-                                    "⚠ [{tag}] 服务 {} 仅标记为重启待删（尚未完全移除），已记录回滚信息并跳过同组文件移出",
+                                    "⚠ [{tag}] 服务 {} 仍处于 SCM 待删锁定中（可能有进程仍持有服务句柄，请彻底退出小米电脑管家或重启），已记录回滚信息并跳过同组文件移出",
                                     svc_rec.name
                                 );
                                 logs.push(msg.clone());
                                 failures.push(msg);
                                 group_system_deleted_all = false;
+                            }
+                            ServiceQuery::OrphanPendingDelete => {
+                                match clean_orphan_pending_delete_key(
+                                    exec,
+                                    &svc_rec.name,
+                                    &mut logs,
+                                ) {
+                                    Ok(()) => {
+                                        push_unique(
+                                            &mut state.deleted_services,
+                                            svc_rec.name.clone(),
+                                        );
+                                        state
+                                            .service_records
+                                            .insert(svc_rec.name.clone(), svc_rec.clone());
+                                        store.save(version_dir, &state)?;
+                                        logs.push(format!(
+                                            "✓ [{tag}] 已备份并确认永久卸载服务（已同步清理孤儿键）: {}",
+                                            svc_rec.name
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        push_unique(
+                                            &mut state.deleted_services,
+                                            svc_rec.name.clone(),
+                                        );
+                                        state
+                                            .service_records
+                                            .insert(svc_rec.name.clone(), svc_rec.clone());
+                                        store.save(version_dir, &state)?;
+                                        let msg = format!(
+                                            "⚠ [{tag}] 清理服务 {} 孤儿待删注册表键失败，已记录回滚信息并跳过同组文件移出: {err:#}",
+                                            svc_rec.name
+                                        );
+                                        logs.push(msg.clone());
+                                        failures.push(msg);
+                                        group_system_deleted_all = false;
+                                    }
+                                }
                             }
                             ServiceQuery::Exists { .. } | ServiceQuery::RegistryOnly { .. } => {
                                 if del.ok || del.exit_code == Some(1072) || del_msg.contains("1072")
@@ -3248,6 +3876,16 @@ fn revert_impl(
         &mut logs,
         &mut failures,
     )?;
+
+    if !failures.is_empty() {
+        state.prune_unused_records();
+        store.save(version_dir, &state)?;
+        return Ok(RevertOutcome {
+            logs,
+            failures,
+            remaining: state,
+        });
+    }
 
     let cross_version_err = check_cross_version_conflict(version_dir, &state).err();
     if let Some(ref msg) = cross_version_err {
@@ -3614,8 +4252,18 @@ fn revert_impl(
             }
             match query_service_info(exec, &svc) {
                 ServiceQuery::NotFound => {}
-                ServiceQuery::PendingDelete => {
-                    failures.push(format!("⚠ [还原等待] 服务 {svc} 仍待删除，请重启后再还原"));
+                ServiceQuery::OrphanPendingDelete => {
+                    if let Err(err) = clean_orphan_pending_delete_key(exec, &svc, &mut logs) {
+                        let msg = format!("⚠ [还原失败] {err:#}");
+                        logs.push(msg.clone());
+                        failures.push(msg);
+                        continue;
+                    }
+                }
+                ServiceQuery::PendingDeleteInScm { .. } => {
+                    failures.push(format!(
+                        "⚠ [还原等待] 服务 {svc} 仍在 SCM 待删锁定中（可能有进程仍持有服务句柄），请彻底退出小米电脑管家或重启 Windows 后再还原"
+                    ));
                     continue;
                 }
                 ServiceQuery::Error(err) => {
@@ -3679,7 +4327,10 @@ fn revert_impl(
             if res.ok {
                 match confirm_service_import(&mut state, &svc_rec, exec, &mut logs) {
                     Ok(true) => clear_pending_op(&mut state, &op),
-                    Ok(false) => failures.push(format!("⚠ [还原失败] 导入后仍找不到服务 {svc}")),
+                    Ok(false) => {
+                        clear_pending_op(&mut state, &op);
+                        failures.push(format!("⚠ [还原失败] 导入后仍找不到服务 {svc}"));
+                    }
                     Err(err) => failures.push(format!("⚠ [还原失败] {err:#}")),
                 }
                 store.save(version_dir, &state)?;
@@ -3903,6 +4554,289 @@ pub(crate) use purge::{
     execute as execute_purge, fingerprint as backup_fingerprint, measure as measure_backup,
 };
 mod upgrade;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoisonedBackupRecoveryMode {
+    Drop,
+    Rebuild,
+}
+
+fn rebuild_target_for_service(svc: &str) -> Option<(&'static str, &'static str)> {
+    match svc {
+        "handoff_service" => Some((
+            r"MiSmartShare\handoff\handoff_svc.exe",
+            "XiaoMi Handoff Service",
+        )),
+        "dist_service" => Some((r"MiSmartShare\dist_service.exe", "dist_service")),
+        "DistributedService" => Some((
+            r"MiSmartShare\DistributedService.exe",
+            "XiaoMi Distributed Service",
+        )),
+        "MiPlayCastService" => Some((r"MiSmartShare\MiPlayCastService.exe", "MiPlayCastService")),
+        "MAFSvr" => Some((r"MiSmartShare\MAFSvr.exe", "MAFSvr")),
+        _ => None,
+    }
+}
+
+fn next_poisoned_backup_path(reg_file: &Path) -> Result<PathBuf> {
+    let parent = reg_file.parent().context("服务备份缺少父目录")?;
+    let file_name = reg_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("服务备份文件名无效")?;
+    let first = parent.join(format!("{file_name}.poisoned.bak"));
+    backup::ensure_no_reparse_point(&first)?;
+    if !first.try_exists()? {
+        return Ok(first);
+    }
+    for idx in 1..=999usize {
+        let cand = parent.join(format!("{file_name}.poisoned.{idx}.bak"));
+        backup::ensure_no_reparse_point(&cand)?;
+        if !cand.try_exists()? {
+            return Ok(cand);
+        }
+    }
+    bail!("无法为毒备份生成隔离路径: {}", reg_file.display())
+}
+
+pub(crate) fn recover_poisoned_service_backups(
+    version_dir: &Path,
+    mode: PoisonedBackupRecoveryMode,
+) -> Result<Vec<String>> {
+    recover_poisoned_service_backups_with_io(
+        version_dir,
+        mode,
+        &RealSystemExecutor,
+        &DiskStateStore,
+        &crate::infra::process::verify_publisher,
+    )
+}
+
+fn recover_poisoned_service_backups_with_io(
+    version_dir: &Path,
+    mode: PoisonedBackupRecoveryMode,
+    exec: &dyn SystemExecutor,
+    store: &dyn StateStore,
+    verify_exe: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Vec<String>> {
+    let vault = backup::vault_root_for(version_dir);
+    let state_path = state_file_path(&vault);
+    if !state_path.is_file() {
+        return Ok(vec!["• 未检测到保险箱服务状态文件，无需脱困处理。".into()]);
+    }
+    backup::ensure_no_reparse_point(&vault)?;
+    let mut state = load_state_strict(&state_path)?;
+    check_cross_version_conflict(version_dir, &state).map_err(anyhow::Error::msg)?;
+
+    let mut candidates = Vec::new();
+    for svc in &state.deleted_services {
+        push_unique(&mut candidates, svc.clone());
+    }
+    for op in &state.pending_ops {
+        if let PendingOp::RevertServiceImport { service } = op {
+            push_unique(&mut candidates, service.name.clone());
+        }
+    }
+
+    let mut logs = Vec::new();
+    let mut recovered_count = 0usize;
+    let groups = build_groups(&ServiceConfig::all_keep());
+
+    for svc in candidates {
+        validate_safe_service_name(&svc)?;
+        let reg_file = backup::safe_join_under(&vault, &format!("services/{svc}.reg"))?;
+        if !reg_file.is_file() {
+            continue;
+        }
+        let parsed = parse_reg_backup(&reg_file, &svc)
+            .with_context(|| format!("服务 {svc} 的 .reg 备份无法安全解析（已保留现场未改）"))?;
+        if !parsed.delete_flag {
+            continue;
+        }
+
+        if mode == PoisonedBackupRecoveryMode::Rebuild && rebuild_target_for_service(&svc).is_none()
+        {
+            if svc.eq_ignore_ascii_case("netfilter2") {
+                bail!(
+                    "内核驱动服务 {svc} 不支持自动重建，请改用 --mode drop 清理异常记录后通过小米电脑管家官方安装程序修复"
+                );
+            }
+            bail!("服务 {svc} 不在可重建 Win32 服务白名单内，请改用 --mode drop");
+        }
+
+        let raw_current = query_service_info(exec, &svc);
+        match &raw_current {
+            ServiceQuery::PendingDeleteInScm { .. } => bail!(
+                "服务 {svc} 仍在 SCM 待删锁定中（可能有进程仍持有服务句柄），请先彻底退出小米电脑管家或重启 Windows 后再执行脱困"
+            ),
+            ServiceQuery::Error(e) => bail!("查询服务 {svc} 状态失败: {e}"),
+            ServiceQuery::RegistryOnly { .. } if mode == PoisonedBackupRecoveryMode::Rebuild => {
+                bail!(
+                    "服务 {svc} 注册表键已存在但尚未重启加载（RegistryOnly），请先重启后再重建或改用 --mode drop"
+                );
+            }
+            _ => {}
+        }
+
+        // Rebuild 模式下在删除任何孤儿注册表键之前先核验目标程序存在性与签名，确保失败零副作用
+        let validated_rebuild = if mode == PoisonedBackupRecoveryMode::Rebuild
+            && matches!(
+                raw_current,
+                ServiceQuery::NotFound | ServiceQuery::OrphanPendingDelete
+            ) {
+            let (rel_exe, default_display) =
+                rebuild_target_for_service(&svc).context("未找到服务重建目标定义")?;
+            let exe_path = backup::safe_join_under(version_dir, rel_exe)?;
+            if !exe_path.is_file() {
+                bail!(
+                    "无法重建服务 {svc}：缺少目标版本可执行文件 {}（若仍在保险箱中请先核对或改用 --mode drop）",
+                    exe_path.display()
+                );
+            }
+            backup::ensure_no_reparse_point(&exe_path)?;
+            verify_exe(&exe_path)
+                .with_context(|| format!("服务 {svc} 目标二进制发布者签名校验未通过"))?;
+            let display_name = parsed
+                .display_name
+                .as_deref()
+                .filter(|d| !d.is_empty() && !d.contains('"') && !d.chars().any(|c| c.is_control()))
+                .unwrap_or(default_display)
+                .to_string();
+            Some((exe_path, display_name))
+        } else {
+            None
+        };
+
+        let current = match raw_current {
+            ServiceQuery::OrphanPendingDelete => {
+                clean_orphan_pending_delete_key(exec, &svc, &mut logs)?;
+                ServiceQuery::NotFound
+            }
+            other => other,
+        };
+
+        match (mode, current) {
+            (PoisonedBackupRecoveryMode::Rebuild, ServiceQuery::NotFound) => {
+                let (exe_path, display_name) =
+                    validated_rebuild.context("缺少已核验的服务重建参数")?;
+                let bin_path_arg = format!("\"{}\"", exe_path.display());
+                let create = exec.run(
+                    SystemTool::Sc,
+                    &[
+                        "create",
+                        &svc,
+                        "binPath=",
+                        &bin_path_arg,
+                        "start=",
+                        "auto",
+                        "DisplayName=",
+                        &display_name,
+                    ],
+                );
+                if !create.ok {
+                    bail!(
+                        "重建服务 {svc} 失败 (code={:?}): {}",
+                        create.exit_code,
+                        create.combined_text()
+                    );
+                }
+                match query_service_info(exec, &svc) {
+                    ServiceQuery::Exists { .. } => {
+                        logs.push(format!(
+                            "✓ [脱困重建] 已通过已核验二进制重建服务 {svc}（start=auto）"
+                        ));
+                    }
+                    other => bail!("重建服务 {svc} 后无法确认在 SCM 就绪: {other:?}"),
+                }
+            }
+            (PoisonedBackupRecoveryMode::Rebuild, ServiceQuery::Exists { .. }) => {
+                logs.push(format!("• [脱困] 服务 {svc} 当前已在 SCM 注册，跳过重建"));
+            }
+            (PoisonedBackupRecoveryMode::Rebuild, ServiceQuery::RegistryOnly { .. }) => {
+                unreachable!()
+            }
+            (PoisonedBackupRecoveryMode::Drop, ServiceQuery::Exists { .. }) => {
+                logs.push(format!(
+                    "• [脱困] 检测到服务 {svc} 当前已存在于系统，保留现有服务并仅清理毒备份记录"
+                ));
+            }
+            (PoisonedBackupRecoveryMode::Drop, ServiceQuery::RegistryOnly { .. }) => {
+                logs.push(format!(
+                    "• [脱困] 检测到服务 {svc} 存在待重启注册表键，保留现有注册表并清理毒备份记录"
+                ));
+            }
+            (_, ServiceQuery::NotFound) => {}
+            (
+                _,
+                ServiceQuery::PendingDeleteInScm { .. }
+                | ServiceQuery::OrphanPendingDelete
+                | ServiceQuery::Error(_),
+            ) => unreachable!(),
+        }
+
+        let quarantine_path = next_poisoned_backup_path(&reg_file)?;
+        fs::rename(&reg_file, &quarantine_path).with_context(|| {
+            format!(
+                "隔离毒备份文件失败: {} -> {}",
+                reg_file.display(),
+                quarantine_path.display()
+            )
+        })?;
+        logs.push(format!(
+            "✓ [脱困] 已隔离含 DeleteFlag=1 的毒备份: {} -> {}",
+            reg_file.display(),
+            quarantine_path.display()
+        ));
+
+        state.pending_ops.retain(|op| {
+            !matches!(
+                op,
+                PendingOp::RevertServiceImport { service }
+                    if service.name.eq_ignore_ascii_case(&svc)
+            )
+        });
+        remove_ci(&mut state.deleted_services, &svc);
+        remove_ci(&mut state.awaiting_reboot, &svc);
+        remove_ci(&mut state.stopped_services, &svc);
+        let rec_keys: Vec<String> = state
+            .service_records
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&svc))
+            .cloned()
+            .collect();
+        for k in rec_keys {
+            state.service_records.remove(&k);
+        }
+        state.prune_unused_records();
+        store.save(version_dir, &state)?;
+
+        for group in &groups {
+            if group
+                .win_services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&svc))
+            {
+                for &rel in group.b2_remove_paths {
+                    let target = backup::safe_join_under(version_dir, rel)?;
+                    if target.try_exists()? {
+                        backup::reset_dacl_to_inherit_recursive(&target)?;
+                        logs.push(format!("✓ [权限修复] 已重置目录/文件继承权限: {rel}"));
+                    }
+                }
+            }
+        }
+        recovered_count += 1;
+    }
+
+    if recovered_count == 0 {
+        logs.push("• 未在保险箱检测到含 DeleteFlag=1 的异常服务 .reg 备份，无需脱困处理。".into());
+    } else {
+        logs.push(format!(
+            "★ 已完成 {recovered_count} 项异常服务备份脱困，现在可正常执行「还原修改」或重新「应用到本机」。"
+        ));
+    }
+    Ok(logs)
+}
+
 pub(crate) use upgrade::{
     B1Residue, UpgradeAudit, check_upgrade_records, cleanup_upgrade_b1_residues,
     inspect_upgrade_system,
@@ -4069,7 +5003,10 @@ fn detect_micont_health_with_io(exec: &dyn SystemExecutor) -> MicontHealth {
         }
         ServiceQuery::RegistryOnly { start_mode } => MicontHealth::PendingReboot { start_mode },
         ServiceQuery::NotFound => MicontHealth::Missing,
-        ServiceQuery::PendingDelete => MicontHealth::MarkedForDelete { running: false },
+        ServiceQuery::PendingDeleteInScm { was_running } => MicontHealth::MarkedForDelete {
+            running: was_running,
+        },
+        ServiceQuery::OrphanPendingDelete => MicontHealth::MarkedForDelete { running: false },
         ServiceQuery::Error(e) => MicontHealth::Unknown(e),
     }
 }
@@ -4087,7 +5024,9 @@ fn check_mi_service_dependency(exec: &dyn SystemExecutor) -> Result<(bool, bool)
             Ok((start_mode != "disabled", start_mode == "disabled"))
         }
         ServiceQuery::NotFound => Ok((false, false)),
-        ServiceQuery::RegistryOnly { .. } | ServiceQuery::PendingDelete => {
+        ServiceQuery::RegistryOnly { .. }
+        | ServiceQuery::PendingDeleteInScm { .. }
+        | ServiceQuery::OrphanPendingDelete => {
             bail!("MiService 当前处于待重启或待删除状态，保留已有依赖，请重启后再试")
         }
         ServiceQuery::Error(e) => bail!("无法确认 MiService 状态，保留已有依赖: {e}"),
@@ -4542,6 +5481,10 @@ mod tests {
                     let mut idx = 2;
                     while idx + 1 < args.len() {
                         match args[idx] {
+                            "binPath=" => {
+                                env.service_images
+                                    .insert(svc.to_string(), args[idx + 1].to_string());
+                            }
                             "start=" => start_mode = args[idx + 1].to_string(),
                             "depend=" => {
                                 depends = args[idx + 1]
@@ -4698,7 +5641,14 @@ mod tests {
                             .map(|v| v.0.as_str())
                             .or_else(|| env.reg_only_services.get(svc).map(|v| v.0.as_str()))
                             .unwrap();
-                        fs::write(out_path, make_reg_with_mode(svc, mode)).unwrap();
+                        let has_del_flag = env.reg_delete_flags.contains(svc)
+                            || matches!(env.services.get(svc), Some((_, _, true)))
+                            || matches!(env.reg_only_services.get(svc), Some((_, true)));
+                        fs::write(
+                            out_path,
+                            make_reg_with_mode_and_delete_flag(svc, mode, has_del_flag),
+                        )
+                        .unwrap();
                     }
                     CmdResult {
                         ok: true,
@@ -4721,13 +5671,20 @@ mod tests {
                             stderr: b"ERROR: Error accessing the registry.".to_vec(),
                         };
                     }
-                    let mode = validated_reg_start_mode(Path::new(path), stem).unwrap();
+                    let parsed = parse_reg_backup(Path::new(path), stem).unwrap();
+                    if parsed.delete_flag {
+                        env.reg_delete_flags.insert(stem.to_string());
+                    }
                     if env.reg_import_deferred_until_reboot {
-                        env.reg_only_services
-                            .insert(stem.to_string(), (mode.into(), false));
+                        env.reg_only_services.insert(
+                            stem.to_string(),
+                            (parsed.start_mode.into(), parsed.delete_flag),
+                        );
                     } else {
-                        env.services
-                            .insert(stem.to_string(), (mode.into(), false, false));
+                        env.services.insert(
+                            stem.to_string(),
+                            (parsed.start_mode.into(), false, parsed.delete_flag),
+                        );
                     }
                     CmdResult {
                         ok: true,
@@ -4911,6 +5868,7 @@ mod tests {
             validate_safe_service_name(svc)?;
             let mut env = self.env.borrow_mut();
             env.reg_only_services.remove(svc);
+            env.reg_delete_flags.remove(svc);
             Ok(())
         }
 
@@ -4961,6 +5919,10 @@ mod tests {
     }
 
     fn make_reg_with_mode(svc: &str, mode: &str) -> Vec<u8> {
+        make_reg_with_mode_and_delete_flag(svc, mode, false)
+    }
+
+    fn make_reg_with_mode_and_delete_flag(svc: &str, mode: &str, delete_flag: bool) -> Vec<u8> {
         let start = match mode {
             "boot" => 0,
             "system" => 1,
@@ -4970,8 +5932,13 @@ mod tests {
             _ => panic!("未知服务启动类型 {mode}"),
         };
         let delayed = u32::from(mode == "delayed-auto");
+        let del_line = if delete_flag {
+            "\"DeleteFlag\"=dword:00000001\r\n"
+        } else {
+            ""
+        };
         let content = format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}]\r\n\"Start\"=dword:{start:08x}\r\n\"DelayedAutostart\"=dword:{delayed:08x}\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}\\Parameters]\r\n\"Flag\"=dword:00000001\r\n"
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}]\r\n\"Start\"=dword:{start:08x}\r\n\"DelayedAutostart\"=dword:{delayed:08x}\r\n{del_line}\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\{svc}\\Parameters]\r\n\"Flag\"=dword:00000001\r\n"
         );
         let mut out = vec![0xFF, 0xFE];
         for u in content.encode_utf16() {

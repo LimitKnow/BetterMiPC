@@ -50,6 +50,18 @@ fn check_path(p: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_publisher(p: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        identity::verify_publisher(p)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        bail!("需要在 Windows 上确认程序发布者签名")
+    }
+}
+
 pub fn verify_product(dir: &Path) -> Result<()> {
     check_path(dir)?;
     let exe = backup::safe_join_under(dir, "XiaomiPCManager.exe")?;
@@ -173,23 +185,148 @@ pub fn resolve_version_dir(override_dir: Option<&Path>) -> Result<(PathBuf, Vec<
     detect_versions(&find_install_root().context("未检测到小米电脑管家安装目录")?)
 }
 
+#[cfg(windows)]
+fn matches_exe_name(path: &Path, names: &[&str]) -> bool {
+    let file_name = path.file_name().and_then(|s| s.to_str());
+    let file_stem = path.file_stem().and_then(|s| s.to_str());
+    names.iter().any(|target| {
+        file_name.is_some_and(|n| n.eq_ignore_ascii_case(target))
+            || file_stem.is_some_and(|s| s.eq_ignore_ascii_case(target))
+    })
+}
+
+#[cfg(windows)]
+fn matching_processes_in_dir(base: &Path, names: &[&str]) -> Vec<(u32, String)> {
+    use sysinfo::{ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.processes()
+        .values()
+        .filter_map(|p| {
+            let path = fs::canonicalize(p.exe()?).ok()?;
+            if !path.starts_with(base) || !matches_exe_name(&path, names) {
+                return None;
+            }
+            let exe_name = path.file_name()?.to_str()?.to_string();
+            Some((p.pid().as_u32(), exe_name))
+        })
+        .collect()
+}
+
+/// 枚举目标目录内正在运行的指定进程文件名（去重且排序）。
+#[cfg(windows)]
+pub fn list_running_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
+    if names.is_empty() || !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let base = fs::canonicalize(dir)?;
+    let found: std::collections::BTreeSet<String> = matching_processes_in_dir(&base, names)
+        .into_iter()
+        .map(|(_, exe)| exe)
+        .collect();
+    Ok(found.into_iter().collect())
+}
+
+#[cfg(not(windows))]
+pub fn list_running_in_dir(_dir: &Path, _names: &[&str]) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+/// 仅对已核验位于目标目录内的指定驻留进程执行终止（用于用户明确确认后的服务/文件解锁）。
+#[cfg(windows)]
+pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    };
+
+    if names.is_empty() || !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let base = fs::canonicalize(dir)?;
+    let candidates = matching_processes_in_dir(&base, names);
+    let self_pid = std::process::id();
+    let mut terminated = std::collections::BTreeSet::new();
+
+    for (pid, _) in candidates {
+        if pid == self_pid {
+            continue;
+        }
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                continue;
+            }
+            return Err(err).with_context(|| format!("打开目标进程 (PID={pid}) 失败"));
+        }
+
+        let res = (|| -> Result<Option<String>> {
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+            };
+            if ok == 0 || len == 0 {
+                return Ok(None);
+            }
+            let image_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            let Ok(canon) = fs::canonicalize(&image_path) else {
+                return Ok(None);
+            };
+            if !canon.starts_with(&base) || !matches_exe_name(&canon, names) {
+                return Ok(None);
+            }
+            let exe_name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if unsafe { TerminateProcess(handle, 1) } == 0 {
+                let err = std::io::Error::last_os_error();
+                if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| format!("结束进程 {exe_name} (PID={pid}) 失败"));
+            }
+            let _ = unsafe { WaitForSingleObject(handle, 2000) };
+            Ok(Some(exe_name))
+        })();
+
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if let Some(exe_name) = res? {
+            terminated.insert(exe_name);
+        }
+    }
+
+    Ok(terminated.into_iter().collect())
+}
+
+#[cfg(not(windows))]
+pub fn terminate_in_dir(_dir: &Path, _names: &[&str]) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
 /// 只向目标程序的可见主窗口请求关闭。WinForms NotifyIcon 还会创建隐藏顶层窗口，
 /// 单独关闭它会让托盘图标消失，即使管家本身仍在运行。返回实际发出请求的窗口数。
 #[cfg(windows)]
 pub fn close_windows(dir: &Path, names: &[&str]) -> Result<usize> {
-    use sysinfo::{ProcessesToUpdate, System};
+    if names.is_empty() {
+        return Ok(0);
+    }
     let base = fs::canonicalize(dir)?;
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    let pids: Vec<u32> = sys
-        .processes()
-        .values()
-        .filter_map(|p| {
-            let path = fs::canonicalize(p.exe()?).ok()?;
-            let stem = path.file_stem()?.to_str()?;
-            (path.starts_with(&base) && names.iter().any(|s| s.eq_ignore_ascii_case(stem)))
-                .then_some(p.pid().as_u32())
-        })
+    let pids: Vec<u32> = matching_processes_in_dir(&base, names)
+        .into_iter()
+        .map(|(pid, _)| pid)
         .collect();
     if pids.is_empty() {
         return Ok(0);

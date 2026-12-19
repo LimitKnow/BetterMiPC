@@ -2,6 +2,23 @@
 
 All notable changes to **BetterMiPC** will be documented in this file.
 
+## [1.0.6] - 2026-12-20
+
+### 修复
+- **阻断 `DeleteFlag=1` 服务误判、毒 `.reg` 导出与恢复死循环**：
+  - `query_service_info()` 在 `sc qc` / `sc query` 返回成功时同步交叉核查注册表 `DeleteFlag`，细分 `PendingDeleteInScm`（SCM 仍持有服务句柄）与 `OrphanPendingDelete`（SCM=`1060` 但注册表残留 `DeleteFlag=1`）；同步调整 `continuity` 区分孤儿待删键与 SCM 持有待删锁。
+  - B2 导出服务 `.reg` 前强制校验不存在 `DeleteFlag=1`，并通过同目录临时文件验证后再原子落盘；`validated_reg_start_mode()` 与升级检查显式拒收含 `DeleteFlag=1` 的毒 `.reg` 备份。
+  - 修复 `confirm_service_import()` 与 `revert_impl()` Step 6 死循环：遇到 `OrphanPendingDelete` 时自动清理孤儿键并销账 `PendingOp::RevertServiceImport`，若 `.reg` 含 `DeleteFlag=1` 则拒绝再次回灌。
+- **消除半提交裂脑状态与还原后 ACL 污染**：
+  - 新增 `preflight_apply_system()` 与 `preflight_revert_system()`，在 `file_plan.commit()` 与窗口关闭前完整核查未收敛 `pending_ops`、待删服务及待导入 `.reg` 合法性；`revert_impl()` 在 Step 0 对账产生 `failures` 时立即 Fail-Fast，不再将保险箱目录移回安装路径。
+  - 修复 `restore_from_vault()` 同卷 `fs::rename` 将保险箱受保护 DACL（`D:P`）带回安装目录的问题：改回原路径后使用初始化空 `ACL` + `UNPROTECTED_DACL_SECURITY_INFORMATION`（绝不写入 NULL DACL）递归清除 `SE_DACL_PROTECTED` 并恢复父目录继承权限。
+
+### 新增
+- **毒 `.reg` 脱困命令 `recover-service-backup`**：提供 `--mode drop`（清理孤儿键、隔离毒 `.reg` 为 `.poisoned.bak`、清理滞留记录并重置同组已存在目录继承权限）与 `--mode rebuild`（对白名单内 Win32 服务核验小米发布者签名后通过 `sc create` 重建，内核驱动 `netfilter2` 显式拒绝自动重建并引导官方修复）。
+- **B2 服务移除驻留进程预警与确认机制**：`status` 枚举目标目录内影响服务卸载的驻留进程；GUI 在应用含 B2 服务移除的配置且检测到托盘/宿主进程时弹出操作内确认条（可取消先从托盘退出、直接继续或确认结束驻留进程），CLI 新增 `apply --kill-resident`。
+- **回归测试矩阵**：补充 `sc qc` 成功+`DeleteFlag=1` 拦截、毒 `.reg` 拒收、孤儿待删键自愈与防死循环、Step 0 Fail-Fast、预检零文件副作用以及 Windows 还原继承 ACL 回归测试。
+- **文档与指南同步**：同步更新 `README.md`、`SECURITY.md`、`DISCLAIMER.md`、`CONTRIBUTING.md`、`docs/compatibility-6.0.2.30.md` 与 `docs/upgrade-recovery.md`，完整记录 `v1.0.6` 安全边界、脱困命令与驻留进程交互。
+
 ## [1.0.5] - 2026-12-20
 
 - 新增小米电脑管家 `6.0.2.30` 适配，保留 `6.0.0.39`。本机模式继续核验登记路径、版本资源和小米发布者签名。

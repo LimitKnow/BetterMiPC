@@ -264,9 +264,15 @@ pub(super) fn inspect_with(
             }
             ServiceQuery::NotFound if deleted => "仍缺失，不导入旧注册表".into(),
             ServiceQuery::NotFound => "未安装".into(),
-            ServiceQuery::PendingDelete | ServiceQuery::RegistryOnly { .. } => {
+            ServiceQuery::PendingDeleteInScm { .. } | ServiceQuery::RegistryOnly { .. } => {
                 audit.blockers.push(format!("{svc} 待删除或等待重启复核"));
                 "状态未稳定".into()
+            }
+            ServiceQuery::OrphanPendingDelete => {
+                audit.blockers.push(format!(
+                    "{svc} 存在孤儿待删注册表键（SCM=1060 且 DeleteFlag=1），请先清理异常残留键并复核"
+                ));
+                "孤儿待删键".into()
             }
             ServiceQuery::Error(err) => bail!("无法核对服务 {svc}：{err}"),
         };

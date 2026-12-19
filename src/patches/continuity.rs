@@ -354,7 +354,18 @@ fn read_service_config_from_registry(name: &str) -> Result<Option<SavedServiceCo
     };
     let delete_flag = optional_dword("DeleteFlag")?;
     if delete_flag != 0 {
-        bail!("服务 {name} 正在等待删除，已中止互联操作，请重启后重试");
+        let (ok, code, txt) = run_system32_tool("sc.exe", &["qc", name])?;
+        if !ok
+            && (code == Some(1060)
+                || (!services::is_access_denied_text(&txt) && txt.contains("1060")))
+        {
+            bail!(
+                "服务 {name} 存在孤儿待删注册表键（SCM=1060 且 DeleteFlag=1），请先核对保险箱或运行 BetterMiPC_CLI recover-service-backup 清理残留后再试"
+            );
+        }
+        bail!(
+            "服务 {name} 正在等待删除（SCM 仍持有记录），已中止互联操作，请先彻底退出小米电脑管家或重启后重试"
+        );
     }
 
     let start: u32 = key
@@ -437,7 +448,9 @@ impl ContinuityExecutor for RealContinuityExecutor {
             if code == Some(1072)
                 || (!services::is_access_denied_text(&txt) && txt.contains("1072"))
             {
-                bail!("服务 {name} 正在等待删除，已中止互联操作，请重启后重试");
+                bail!(
+                    "服务 {name} 正在等待删除（SCM 仍持有记录），已中止互联操作，请先彻底退出小米电脑管家或重启后重试"
+                );
             }
             bail!("查询服务 {name} SCM 配置失败 (code={code:?}): {txt}");
         }

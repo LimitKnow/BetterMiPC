@@ -1,6 +1,7 @@
 use anyhow::Result;
 use bettermipc::config::{ServiceMode, SlimmerConfig, UiAction};
 use bettermipc::ops::upgrade::{self, Action};
+use bettermipc::patches::services::PoisonedBackupRecoveryMode;
 use bettermipc::{elevate, ops};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -60,6 +61,21 @@ impl From<ServiceModeArg> for ServiceMode {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum RecoveryModeArg {
+    Drop,
+    Rebuild,
+}
+
+impl From<RecoveryModeArg> for PoisonedBackupRecoveryMode {
+    fn from(v: RecoveryModeArg) -> Self {
+        match v {
+            RecoveryModeArg::Drop => PoisonedBackupRecoveryMode::Drop,
+            RecoveryModeArg::Rebuild => PoisonedBackupRecoveryMode::Rebuild,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// 6.0.0.39 → 6.0.2.30 升级助手。先用 check 核对，不运行安装程序
@@ -89,6 +105,9 @@ enum Commands {
         /// 不自动关闭运行中进程
         #[arg(long)]
         no_kill: bool,
+        /// 执行 B2 移除服务时，确认自动结束目标目录内的后台/托盘驻留进程以释放句柄
+        #[arg(long, conflicts_with_all = ["no_kill", "files_only"])]
+        kill_resident: bool,
 
         /// 仅当 --dir 指向已登记的产品根且启用磁盘 B2 时，额外隔离核验过的旧版本
         #[arg(long, requires = "dir", conflicts_with = "files_only")]
@@ -154,6 +173,14 @@ enum Commands {
         /// 修复待删锁定时不自动关闭管家/互联宿主进程
         #[arg(long)]
         no_kill: bool,
+    },
+    /// 清理保险箱中含 DeleteFlag=1 的异常服务 .reg 毒备份并解除孤儿待删键
+    RecoverServiceBackup {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// drop=清理孤儿键并隔离毒备份；rebuild=通过已核验小米二进制重建 Win32 服务后隔离毒备份
+        #[arg(long, value_enum, default_value = "drop")]
+        mode: RecoveryModeArg,
     },
     /// 预览可清理的保险箱备份。永久清理需 --confirm 和交互确认
     PurgeVault {
@@ -326,6 +353,7 @@ fn main() -> Result<()> {
             ..
         } | Commands::Continuity { .. }
             | Commands::RepairMicont { .. }
+            | Commands::RecoverServiceBackup { .. }
             | Commands::PurgeVault { confirm: true, .. }
     );
     let needs_admin =
@@ -401,6 +429,12 @@ fn main() -> Result<()> {
                 st.micont_health.summary_text()
             );
             println!("局域网互联  : {}", st.continuity_summary);
+            if !st.resident_processes.is_empty() {
+                println!(
+                    "驻留进程    : {}（执行 B2 移除服务前建议从托盘退出管家，或使用 apply --kill-resident）",
+                    st.resident_processes.join(", ")
+                );
+            }
             if !st.files_only && st.micont_health.is_broken() {
                 println!("修复建议    : 运行 BetterMiPC_CLI repair-micont 一键修复并配置延迟启动");
             }
@@ -411,6 +445,7 @@ fn main() -> Result<()> {
             config,
             files_only,
             no_kill,
+            kill_resident,
             cleanup_old_versions,
             top_app_store,
             top_migrate,
@@ -499,9 +534,13 @@ fn main() -> Result<()> {
                 cfg.lan_continuity_fix = enabled;
             }
 
-            for line in
-                ops::apply_all_with_cleanup(dir.as_deref(), &cfg, no_kill, cleanup_old_versions)?
-            {
+            for line in ops::apply_all_with_options(
+                dir.as_deref(),
+                &cfg,
+                no_kill,
+                kill_resident,
+                cleanup_old_versions,
+            )? {
                 println!("{line}");
             }
         }
@@ -528,6 +567,11 @@ fn main() -> Result<()> {
         }
         Commands::RepairMicont { dir, no_kill } => {
             for line in ops::repair_micont_service(dir.as_deref(), no_kill)? {
+                println!("{line}");
+            }
+        }
+        Commands::RecoverServiceBackup { dir, mode } => {
+            for line in ops::recover_poisoned_service_backups(dir.as_deref(), mode.into())? {
                 println!("{line}");
             }
         }
@@ -655,5 +699,47 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn resident_kill_and_recover_service_backup_cli_flags() {
+        let cli = Cli::try_parse_from(["bm", "apply", "--kill-resident"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Apply {
+                kill_resident: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["bm", "apply", "--kill-resident", "--no-kill"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "bm",
+                "apply",
+                "--dir",
+                "copy",
+                "--files-only",
+                "--kill-resident"
+            ])
+            .is_err()
+        );
+
+        let rec_default = Cli::try_parse_from(["bm", "recover-service-backup"]).unwrap();
+        assert!(matches!(
+            rec_default.command,
+            Commands::RecoverServiceBackup {
+                mode: RecoveryModeArg::Drop,
+                ..
+            }
+        ));
+        let rec_rebuild =
+            Cli::try_parse_from(["bm", "recover-service-backup", "--mode", "rebuild"]).unwrap();
+        assert!(matches!(
+            rec_rebuild.command,
+            Commands::RecoverServiceBackup {
+                mode: RecoveryModeArg::Rebuild,
+                ..
+            }
+        ));
     }
 }

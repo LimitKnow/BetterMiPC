@@ -293,6 +293,9 @@ export component AppWindow inherits Window {
     in-out property <string> continuity-status: "检测中...";
     in-out property <bool> continuity-warning: false;
     in-out property <int> vaulted-items-count: 0;
+    in-out property <string> resident-warning: "";
+    in-out property <bool> confirm-resident-open: false;
+    in-out property <string> resident-prompt: "";
     in-out property <bool> confirm-purge-open: false;
     in-out property <string> purge-preview: "";
     in-out property <string> log-text: "";
@@ -341,6 +344,9 @@ export component AppWindow inherits Window {
     callback purge-vault-clicked();
     callback cancel-purge-vault();
     callback confirm-purge-vault();
+    callback cancel-resident-apply();
+    callback apply-kill-resident();
+    callback apply-keep-resident();
     callback check-upgrade();
     callback confirm-upgrade();
     callback copy-upgrade-report();
@@ -399,7 +405,7 @@ export component AppWindow inherits Window {
                             border-color: #d97706;
                             TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { if (!root.confirm-purge-open) { root.active-tab = 1; } }
+                                clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 1; } }
                             }
                             HorizontalLayout {
                                 padding-left: 8px;
@@ -428,7 +434,7 @@ export component AppWindow inherits Window {
                     PillButton {
                         label: "选择目录";
                         clicked => {
-                            if (!root.busy && !root.confirm-purge-open) {
+                            if (!root.busy && !root.confirm-purge-open && !root.confirm-resident-open) {
                                 root.pick-dir();
                             }
                         }
@@ -436,7 +442,7 @@ export component AppWindow inherits Window {
                     PillButton {
                         label: "刷新状态";
                         clicked => {
-                            if (!root.busy && !root.confirm-purge-open) {
+                            if (!root.busy && !root.confirm-purge-open && !root.confirm-resident-open) {
                                 root.refresh-status();
                             }
                         }
@@ -455,12 +461,12 @@ export component AppWindow inherits Window {
                 PillButton {
                     label: "1. 界面精简";
                     active: root.active-tab == 0;
-                    clicked => { if (!root.confirm-purge-open) { root.active-tab = 0; } }
+                    clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 0; } }
                 }
                 PillButton {
                     label: root.files-only ? "2. 插件与文件" : "2. 后台服务与互联";
                     active: root.active-tab == 1;
-                    clicked => { if (!root.confirm-purge-open) { root.active-tab = 1; } }
+                    clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 1; } }
                 }
                 PillButton {
                     label: "3. 日志与保险箱";
@@ -471,7 +477,7 @@ export component AppWindow inherits Window {
                     label: "4. 升级助手";
                     active: root.active-tab == 3;
                     fg: root.upgrade-required ? #fcd34d : #bae6fd;
-                    clicked => { if (!root.confirm-purge-open) { root.active-tab = 3; } }
+                    clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 3; } }
                 }
             }
 
@@ -785,6 +791,25 @@ export component AppWindow inherits Window {
                         value <=> root.opt-lan-continuity-fix;
                     }
 
+                    if (!root.files-only && !root.upgrade-required && root.resident-warning != ""): Rectangle {
+                        border-radius: 9px;
+                        background: #2b1a10;
+                        border-width: 1px;
+                        border-color: #d97706;
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            padding-top: 9px;
+                            padding-bottom: 9px;
+                            Text {
+                                text: root.resident-warning;
+                                font-size: 11.5px;
+                                color: #fde68a;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
                     OptionRow {
                         title: "垃圾清理 & 开机加速插件套件";
                         desc: "Plugins 下的 PluginJunkCleaner / CleanerEngine / PluginSystemBoost / bootacc";
@@ -970,20 +995,67 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: root.confirm-purge-open ? "清空预览 · 请核对下方来源版本、保险箱路径和清单" : "执行日志 · 保险箱记录 " + root.vaulted-items-count + " 项文件或目录";
+                        text: root.confirm-purge-open ? "清空预览 · 请核对下方来源版本、保险箱路径和清单" : (root.confirm-resident-open ? "驻留进程确认 · 建议先从托盘退出小米电脑管家后再执行 B2 服务移除" : "执行日志 · 保险箱记录 " + root.vaulted-items-count + " 项文件或目录");
                         font-size: 12px;
                         color: #94a3b8;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    if (!root.confirm-purge-open && root.target-ready && !root.upgrade-required): PillButton {
+                    if (!root.confirm-purge-open && !root.confirm-resident-open && root.target-ready && !root.upgrade-required): PillButton {
                         label: "预览清空保险箱";
                         bg: #451a24;
                         fg: #fda4af;
                         clicked => {
                             if (!root.busy) {
                                 root.purge-vault-clicked();
+                            }
+                        }
+                    }
+                }
+
+                if root.confirm-resident-open: Rectangle {
+                    border-radius: 8px;
+                    background: #2b1a10;
+                    border-width: 1px;
+                    border-color: #d97706;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: "⚠ 检测到管家托盘/互联宿主仍在后台运行，直接执行 B2 移除服务易触发待删锁定（DeleteFlag=1）。建议先从系统托盘彻底退出后重试。";
+                            font-size: 11.5px;
+                            color: #fde68a;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            PillButton {
+                                label: "取消（先从托盘退出）";
+                                bg: #334155;
+                                fg: #e2e8f0;
+                                clicked => { root.cancel-resident-apply(); }
+                            }
+                            PillButton {
+                                label: "直接继续";
+                                bg: #263145;
+                                fg: #cbd5e1;
+                                clicked => {
+                                    if (!root.busy) {
+                                        root.apply-keep-resident();
+                                    }
+                                }
+                            }
+                            PillButton {
+                                label: "结束后台进程并继续";
+                                bg: #b45309;
+                                fg: #ffffff;
+                                clicked => {
+                                    if (!root.busy) {
+                                        root.apply-kill-resident();
+                                    }
+                                }
                             }
                         }
                     }
@@ -1041,7 +1113,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             Text {
-                                text: root.confirm-purge-open ? root.purge-preview : (root.vault-warning == "" ? root.log-text : "⚠ " + root.vault-warning + "\n\n" + root.log-text);
+                                text: root.confirm-purge-open ? root.purge-preview : (root.confirm-resident-open ? root.resident-prompt : (root.vault-warning == "" ? root.log-text : "⚠ " + root.vault-warning + "\n\n" + root.log-text));
                                 font-size: 12px;
                                 color: #cbd5e1;
                                 wrap: char-wrap;
@@ -1061,6 +1133,7 @@ export component AppWindow inherits Window {
                 text: root.busy ? "正在处理，请稍候..." :
                      !root.target-ready ? "请选择管家安装目录或独立的版本副本。" :
                      root.confirm-purge-open ? "确认前可滚动查看完整清单。" :
+                     root.confirm-resident-open ? "请选择：从托盘退出后重试、直接继续，或结束驻留进程。" :
                      root.upgrade-required ? "旧版记录已隔离显示，请先在升级助手中核对。" :
                      root.active-tab == 3 ? "升级助手不会自动启动官方安装程序或直接应用精简。" :
                      (root.choices-loaded && root.choices-guard-warning && !root.opt-lan-continuity-fix) ? "已载入旧版选择（未应用）。互联自愈当前关闭，直接应用将移除现有登录守护。" :
@@ -1073,7 +1146,7 @@ export component AppWindow inherits Window {
                 vertical-alignment: center;
             }
 
-            if (root.target-ready && !root.confirm-purge-open && !root.upgrade-required && root.active-tab != 3): HorizontalLayout {
+            if (root.target-ready && !root.confirm-purge-open && !root.confirm-resident-open && !root.upgrade-required && root.active-tab != 3): HorizontalLayout {
                 spacing: 10px;
                 PillButton {
                     label: root.files-only ? "还原副本文件" : "还原修改";
