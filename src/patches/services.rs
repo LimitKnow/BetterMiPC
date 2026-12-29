@@ -20,7 +20,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STATE_FILE_NAME: &str = "service_prune_state.json";
+mod partial_recovery;
 mod purge;
+pub use partial_recovery::{
+    PartialRecoveryAction, PartialRecoveryEntry, PartialVaultRecoveryPlan,
+    execute_partial_vault_recovery, inspect_partial_vault_recovery,
+};
 pub use purge::{PurgePlan, preview_purge};
 const IFEO_BASE_KEY: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
@@ -588,7 +593,7 @@ fn build_groups(cfg: &ServiceConfig) -> Vec<GroupDef> {
             ],
             b1_disable_files: &[],
             // 注意：绝不移除 dist_*_sdk.dll / lyra_dist_srv_sdk.dll（被 MiSmartShareDLL.dll 静态导入）
-            // 6.0.0.39 和 6.0.2.30 中 handoff_service 程序位于 MiSmartShare\handoff\handoff_svc.exe，
+            // 6.0.0.39 / 6.0.2.30 / 6.0.2.47 中 handoff_service 程序均位于 MiSmartShare\handoff\handoff_svc.exe，
             // 且 handoff 子目录内全部 DLL 均不属 MiSmartShareDLL.dll 静态导入，移出可彻底杜绝自检复活。
             b2_remove_paths: &[
                 r"MiSmartShare\MiSmartShareHandoff.exe",
@@ -805,7 +810,80 @@ pub fn preflight_vault_and_state(version_dir: &Path) -> Result<()> {
             _ => {}
         }
     }
+    crate::patches::background_opt::preflight_vault_only(version_dir)?;
     Ok(())
+}
+
+/// 返回本轮 `services::apply` 即将重命名或移入保险箱的目标相对路径（用于在提交 A 层文件前做只读占用检测）。
+/// 在线模式下若某分组的 Windows 服务当前仍在运行，跳过该分组需待 `sc stop` 停止的服务二进制，避免误报；
+/// 非服务类插件/目录（如 `Plugins\data`、`Plugins\PluginJunkCleaner.dll` 等）以及离线模式下的全部目标均严格检测。
+pub(crate) fn planned_file_targets_for_apply(
+    version_dir: &Path,
+    cfg: &ServiceConfig,
+    files_only: bool,
+) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    let mut push_if_exists = |rel: &str| -> Result<()> {
+        let p = backup::safe_join_under(version_dir, rel)?;
+        if p.try_exists()? {
+            targets.push(rel.to_string());
+        }
+        Ok(())
+    };
+
+    if let Some(prev) = load_state_checked(version_dir)? {
+        for rel in &prev.renamed_disabled_files {
+            push_if_exists(&format!("{rel}.disabled"))?;
+        }
+    }
+
+    for group in build_groups(cfg) {
+        match group.mode {
+            ServiceMode::Keep => {}
+            ServiceMode::DisableB1 => {
+                for &rel in group.b1_disable_files {
+                    push_if_exists(rel)?;
+                }
+            }
+            ServiceMode::RemoveB2 => {
+                let any_win_svc_running = !files_only
+                    && group.win_services.iter().any(|svc| {
+                        matches!(
+                            query_service_info(&RealSystemExecutor, svc),
+                            ServiceQuery::Exists {
+                                was_running: true,
+                                ..
+                            }
+                        )
+                    });
+                if any_win_svc_running {
+                    // 服务仍在运行时先检测同组用户态插件（如 PluginNetProtect.dll），服务自身文件待 sc stop 后原子移入。
+                    for &rel in group.b1_disable_files {
+                        push_if_exists(rel)?;
+                    }
+                } else {
+                    for &rel in group.b2_remove_paths {
+                        push_if_exists(rel)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// 返回本轮 `services::revert` 即将操作的目标目录内相对路径（供提交 A 层文件前做只读占用检测）。
+pub(crate) fn planned_file_targets_for_revert(version_dir: &Path) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    if let Some(state) = load_state_checked(version_dir)? {
+        for rel in &state.renamed_disabled_files {
+            let dis = format!("{rel}.disabled");
+            if backup::safe_join_under(version_dir, &dis)?.try_exists()? {
+                targets.push(dis);
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// 在文件补丁、关闭进程或修改系统配置前执行的只读全链路预检。
@@ -1758,7 +1836,7 @@ pub(crate) fn is_access_denied_text(text: &str) -> bool {
         || lower.contains("error 5:")
 }
 
-fn parse_start_mode_from_qc(qc_txt: &str) -> Option<String> {
+pub(crate) fn parse_start_mode_from_qc(qc_txt: &str) -> Option<String> {
     for line in qc_txt.lines() {
         let upper = line.trim().to_ascii_uppercase();
         if upper.contains("START_TYPE") {
@@ -3721,20 +3799,25 @@ fn apply_with_io(
                         };
                         begin_pending_op(version_dir, &mut state, store, op.clone())?;
                         let mv = backup::move_to_vault(&src, &vdst);
-                        clear_pending_op(&mut state, &op);
                         match mv {
                             Ok(true) => {
+                                clear_pending_op(&mut state, &op);
                                 push_unique(&mut state.vaulted_version_paths, rel.to_string());
                                 remove_ci(&mut state.purged_version_paths, rel);
                                 store.save(version_dir, &state)?;
                                 count += 1;
                             }
                             Ok(false) => {
+                                clear_pending_op(&mut state, &op);
                                 state.prune_unused_records();
                                 store.save(version_dir, &state)?;
                             }
                             Err(err) => {
-                                state.prune_unused_records();
+                                // 仅当确认保险箱侧未产生目标文件/目录时才清除 WAL；若保险箱侧存在残留或无法确认，必须保留 PendingOp::MoveToVault。
+                                if matches!(vdst.try_exists(), Ok(false)) {
+                                    clear_pending_op(&mut state, &op);
+                                    state.prune_unused_records();
+                                }
                                 store.save(version_dir, &state)?;
                                 let msg = format!("⚠ [{tag}] 移出组件 {rel} 失败: {err:#}");
                                 logs.push(msg.clone());
@@ -3769,18 +3852,24 @@ fn apply_with_io(
                 };
                 begin_pending_op(version_dir, &mut state, store, op.clone())?;
                 let mv = backup::move_to_vault(old_dir, &vdst);
-                clear_pending_op(&mut state, &op);
                 match mv {
                     Ok(true) => {
+                        clear_pending_op(&mut state, &op);
                         push_unique(&mut state.vaulted_old_versions, name.to_string());
                         remove_ci(&mut state.purged_old_versions, name);
                         store.save(version_dir, &state)?;
                         logs.push(format!("✓ [B2-永久移除] 已移出旧版本残留目录: {name}"));
                     }
                     Ok(false) => {
+                        clear_pending_op(&mut state, &op);
+                        state.prune_unused_records();
                         store.save(version_dir, &state)?;
                     }
                     Err(err) => {
+                        if matches!(vdst.try_exists(), Ok(false)) {
+                            clear_pending_op(&mut state, &op);
+                            state.prune_unused_records();
+                        }
                         store.save(version_dir, &state)?;
                         let msg = format!("⚠ [B2-永久移除] 移出旧版本目录 {name} 失败: {err:#}");
                         logs.push(msg.clone());
@@ -3895,7 +3984,18 @@ fn revert_impl(
 
     // 1. 恢复 B2 移入保险箱的文件（逐项写前日志 + 校验路径边界 + 确认恢复后提交；禁止跨版本恢复）
     if cross_version_err.is_none() {
-        let vaulted_files = state.vaulted_version_paths.clone();
+        let mut vaulted_files = state.vaulted_version_paths.clone();
+        // 先还原 OSDUtility.exe 再还原 OSDLauncher.exe，避免 MiDeviceService 检测到 OSDLauncher 后 5ms 竞态。
+        vaulted_files.sort_by_key(|rel| {
+            let norm = rel.replace('/', "\\");
+            if norm.eq_ignore_ascii_case("OSDUtility.exe") {
+                0u8
+            } else if norm.eq_ignore_ascii_case("OSDLauncher.exe") {
+                2u8
+            } else {
+                1u8
+            }
+        });
         for rel in vaulted_files {
             let (vsrc, dst) = match (
                 backup::safe_join_under(&vault.join("files"), &rel),
@@ -3928,20 +4028,30 @@ fn revert_impl(
             };
             begin_pending_op(version_dir, &mut state, store, op.clone())?;
             let res = backup::restore_from_vault(&vsrc, &dst);
-            clear_pending_op(&mut state, &op);
             match res {
                 Ok(true) if dst.exists() => {
+                    clear_pending_op(&mut state, &op);
                     remove_ci(&mut state.vaulted_version_paths, &rel);
                     store.save(version_dir, &state)?;
                     logs.push(format!("✓ [还原] 已恢复文件: {rel}"));
                 }
                 Ok(_) => {
+                    if matches!(dst.try_exists(), Ok(false))
+                        && matches!(vsrc.try_exists(), Ok(true))
+                    {
+                        clear_pending_op(&mut state, &op);
+                    }
                     store.save(version_dir, &state)?;
                     let msg = format!("⚠ [还原失败] 文件 {rel} 恢复后未能确认存在");
                     logs.push(msg.clone());
                     failures.push(msg);
                 }
                 Err(err) => {
+                    if matches!(dst.try_exists(), Ok(false))
+                        && matches!(vsrc.try_exists(), Ok(true))
+                    {
+                        clear_pending_op(&mut state, &op);
+                    }
                     store.save(version_dir, &state)?;
                     let msg = format!("⚠ [还原失败] 恢复文件 {rel} 失败: {err:#}");
                     logs.push(msg.clone());
@@ -3986,20 +4096,30 @@ fn revert_impl(
             };
             begin_pending_op(version_dir, &mut state, store, op.clone())?;
             let res = backup::restore_from_vault(&vsrc, &dst);
-            clear_pending_op(&mut state, &op);
             match res {
                 Ok(true) if dst.exists() => {
+                    clear_pending_op(&mut state, &op);
                     remove_ci(&mut state.vaulted_old_versions, &old_name);
                     store.save(version_dir, &state)?;
                     logs.push(format!("✓ [还原] 已恢复旧版本目录: {old_name}"));
                 }
                 Ok(_) => {
+                    if matches!(dst.try_exists(), Ok(false))
+                        && matches!(vsrc.try_exists(), Ok(true))
+                    {
+                        clear_pending_op(&mut state, &op);
+                    }
                     store.save(version_dir, &state)?;
                     let msg = format!("⚠ [还原失败] 旧版本目录 {old_name} 恢复后未能确认存在");
                     logs.push(msg.clone());
                     failures.push(msg);
                 }
                 Err(err) => {
+                    if matches!(dst.try_exists(), Ok(false))
+                        && matches!(vsrc.try_exists(), Ok(true))
+                    {
+                        clear_pending_op(&mut state, &op);
+                    }
                     store.save(version_dir, &state)?;
                     let msg = format!("⚠ [还原失败] 恢复旧版本目录 {old_name} 失败: {err:#}");
                     logs.push(msg.clone());

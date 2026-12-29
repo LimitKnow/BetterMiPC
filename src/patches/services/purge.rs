@@ -8,6 +8,7 @@ pub struct PurgePlan {
     vault: PathBuf,
     state: ServicePruneState,
     items: Vec<Item>,
+    protected_opt_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,13 @@ impl PurgePlan {
             };
             lines.push(format!("[{action}] {}", item.path.display()));
         }
+        if !self.protected_opt_files.is_empty() {
+            lines.push(format!(
+                "• 另有 {} 项后台优化可逆隔离备份（{}）受保护未纳入本次清空，关闭对应开关或还原时仍可无损恢复。",
+                self.protected_opt_files.len(),
+                self.protected_opt_files.join("、")
+            ));
+        }
         lines.join("\n")
     }
 }
@@ -83,6 +91,14 @@ fn check_contents(dir: &Path, known: &[PathBuf], old: bool) -> Result<()> {
 }
 
 fn check_index(dir: &Path, state: &ServicePruneState) -> Result<()> {
+    check_index_allowing(dir, state, &[])
+}
+
+pub(super) fn check_index_allowing(
+    dir: &Path,
+    state: &ServicePruneState,
+    extra_allowed_files: &[&str],
+) -> Result<()> {
     let vault = backup::vault_root_for(dir);
     backup::ensure_no_reparse_point(&vault)?;
     for (old, base, list) in [
@@ -103,6 +119,43 @@ fn check_index(dir: &Path, state: &ServicePruneState) -> Result<()> {
                 bail!("保险箱索引重复：{name}")
             }
             known.push(path);
+        }
+        if !old {
+            for rel in extra_allowed_files {
+                let path = backup::safe_join_under(&base, rel)?;
+                if !known.contains(&path) {
+                    known.push(path);
+                }
+            }
+            if let Some(opt_state) = crate::patches::background_opt::load_state_checked(dir)? {
+                for rel in &opt_state.isolated_files {
+                    if crate::patches::background_opt::CONTROLLED_OPT_ISOLATE_FILES
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(rel))
+                    {
+                        let path = backup::safe_join_under(&base, rel)?;
+                        if known.contains(&path) {
+                            bail!("保险箱索引与后台优化隔离记录重复：{rel}");
+                        }
+                        known.push(path);
+                    }
+                }
+                for op in &opt_state.pending_ops {
+                    if let crate::patches::background_opt::OptPendingOp::IsolateFile { rel_path }
+                    | crate::patches::background_opt::OptPendingOp::RestoreIsolatedFile {
+                        rel_path,
+                    } = op
+                        && crate::patches::background_opt::CONTROLLED_OPT_ISOLATE_FILES
+                            .iter()
+                            .any(|allowed| allowed.eq_ignore_ascii_case(rel_path))
+                    {
+                        let path = backup::safe_join_under(&base, rel_path)?;
+                        if !known.contains(&path) {
+                            known.push(path);
+                        }
+                    }
+                }
+            }
         }
         for op in &state.pending_ops {
             if let PendingOp::MoveToVault {
@@ -179,6 +232,11 @@ pub fn preview_purge(dir: &Path) -> Result<PurgePlan> {
     if !state.pending_ops.is_empty() {
         bail!("存在未完成的变更记录，请先核对还原状态")
     }
+    let opt_state = crate::patches::background_opt::load_state_checked(dir)?.unwrap_or_default();
+    if !opt_state.pending_ops.is_empty() {
+        bail!("后台优化存在未完成的变更记录，请先核对还原状态")
+    }
+    crate::patches::background_opt::preflight_vault_only(dir)?;
     check_index(dir, &state)?;
     let mut items = Vec::new();
     let groups = build_groups(&ServiceConfig::all_keep());
@@ -236,6 +294,7 @@ pub fn preview_purge(dir: &Path) -> Result<PurgePlan> {
         vault,
         state,
         items,
+        protected_opt_files: opt_state.isolated_files,
     })
 }
 

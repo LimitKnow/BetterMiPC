@@ -299,10 +299,51 @@ impl ServiceConfig {
     }
 }
 
+/// 后台优化独立开关（均默认 false = 保持原状；不静默改动原有预设与旧 JSON）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundOptConfig {
+    /// 禁止目标目录内 `XiaomiPcHost.exe` 后台自启（目标目录文件级隔离，不影响 `XiaomiHost.exe` 与外部同名程序）
+    #[serde(default)]
+    pub disable_pchost: bool,
+    /// 单独停用 `Plugins\PluginGesture.dll`（可恢复，保留 `XiaomiPcHost.exe` 其余功能）
+    #[serde(default)]
+    pub disable_gesture: bool,
+    /// 独立停用/恢复 `MiRemoteDeskService` 远程桌面服务（不卸载，保留原启动类型/运行态/延迟设置）
+    #[serde(default)]
+    pub disable_remote_desk: bool,
+    /// 独立停用/恢复小米 `AIService` 服务（不卸载，保留原启动类型/运行态/延迟设置，含 `AIBroker.exe` 行为告知）
+    #[serde(default)]
+    pub disable_ai_service: bool,
+    /// OSD 静默等待模式（仅本机 6.0.2.47：先备份再关闭当前用户 OsdSwitch/OsdCapsLock/OsdNumLock 提示，并配合 svc-osd=keep 恢复原厂 OSD 以减少缺失轮询；单独保留 OSD 时绝不自动改写用户注册表）
+    #[serde(default)]
+    pub osd_quiet: bool,
+}
+
+impl BackgroundOptConfig {
+    pub fn all_keep() -> Self {
+        Self::default()
+    }
+
+    pub fn active_count(&self) -> usize {
+        usize::from(self.disable_pchost)
+            + usize::from(self.disable_gesture)
+            + usize::from(self.disable_remote_desk)
+            + usize::from(self.disable_ai_service)
+            + usize::from(self.osd_quiet)
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.active_count() > 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlimmerConfig {
     pub ui: UiConfig,
     pub services: ServiceConfig,
+    /// 后台优化独立开关（旧 JSON 缺失时默认全部 false = 保留）
+    #[serde(default)]
+    pub background_opt: BackgroundOptConfig,
     /// 局域网互联修复（micont_service 延迟启动依赖 + 登录桌面自检守护任务）
     #[serde(default)]
     pub lan_continuity_fix: bool,
@@ -324,6 +365,7 @@ impl SlimmerConfig {
         Self {
             ui: UiConfig::recommended_remove(),
             services: ServiceConfig::recommended_b2(),
+            background_opt: BackgroundOptConfig::all_keep(),
             lan_continuity_fix: true,
             files_only: false,
         }
@@ -334,6 +376,7 @@ impl SlimmerConfig {
         Self {
             ui: UiConfig::recommended_hide(),
             services: ServiceConfig::conservative_b1(),
+            background_opt: BackgroundOptConfig::all_keep(),
             lan_continuity_fix: true,
             files_only: false,
         }
@@ -344,6 +387,7 @@ impl SlimmerConfig {
         Self {
             ui: UiConfig::all_keep(),
             services: ServiceConfig::all_keep(),
+            background_opt: BackgroundOptConfig::all_keep(),
             lan_continuity_fix: false,
             files_only: false,
         }

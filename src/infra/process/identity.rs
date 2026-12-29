@@ -11,6 +11,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use winreg::{RegKey, enums::*};
 
+pub(super) const PUBLISHER_XIAOMI_SMART_CN: &str = "北京小米智能科技有限公司";
+pub(super) const PUBLISHER_XIAOMI_COMM_EN: &str = "Xiaomi Communications Co., Ltd.";
+
 pub(super) fn registered_dir() -> Option<PathBuf> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
@@ -28,6 +31,70 @@ pub(super) fn registered_dir() -> Option<PathBuf> {
                 && dir.join("XiaomiPCManager.exe").is_file()
             {
                 return Some(dir.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 只读读取独立组件 `AIService` 的卸载登记目录与版本号（严禁与 `XiaomiPCManager` 混用）。
+pub(super) fn registered_ai_service_install() -> Option<(PathBuf, Option<String>)> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let Ok(key) = hklm.open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AIService",
+            KEY_READ | view,
+        ) else {
+            continue;
+        };
+        if let Ok(pub_name) = key.get_value::<String, _>("Publisher") {
+            let trimmed = pub_name.trim();
+            if !trimmed.is_empty()
+                && trimmed != "小米科技有限责任公司"
+                && trimmed != PUBLISHER_XIAOMI_COMM_EN
+                && trimmed != PUBLISHER_XIAOMI_SMART_CN
+            {
+                continue;
+            }
+        }
+        let display_ver = key
+            .get_value::<String, _>("DisplayVersion")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut candidates = Vec::new();
+        if let Ok(uninst) = key.get_value::<String, _>("UninstallString") {
+            let cleaned = uninst.trim().trim_matches('"');
+            let path = PathBuf::from(cleaned);
+            if path.is_absolute()
+                && let Some(parent) = path.parent()
+            {
+                candidates.push(parent.to_path_buf());
+            }
+        }
+        if let Ok(loc) = key.get_value::<String, _>("InstallLocation") {
+            let cleaned = loc.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                let path = PathBuf::from(cleaned);
+                if path.is_absolute() {
+                    candidates.push(path);
+                }
+            }
+        }
+        if let Ok(icon) = key.get_value::<String, _>("DisplayIcon") {
+            let cleaned = icon.trim().trim_end_matches(",0").trim_matches('"');
+            let path = PathBuf::from(cleaned);
+            if path.is_absolute()
+                && let Some(parent) = path.parent()
+            {
+                candidates.push(parent.to_path_buf());
+            }
+        }
+
+        for dir in candidates {
+            if dir.is_dir() && dir.join("AIService.exe").is_file() {
+                return Some((dir, display_ver));
             }
         }
     }
@@ -76,7 +143,7 @@ pub(super) fn version(p: &Path) -> Result<String> {
     ))
 }
 
-pub(super) fn verify_publisher(p: &Path) -> Result<()> {
+fn verify_exact_publisher(p: &Path, expected_signer: &str) -> Result<()> {
     let name = wide(p);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -124,12 +191,55 @@ pub(super) fn verify_publisher(p: &Path) -> Result<()> {
     if status != 0
         || n == 0
         || n > display.len()
-        || String::from_utf16_lossy(&display[..n - 1]) != "北京小米智能科技有限公司"
+        || String::from_utf16_lossy(&display[..n - 1]) != expected_signer
     {
         bail!(
-            "未能离线验证小米发布者签名：{} (0x{status:08x})，拒绝系统操作",
+            "未能离线验证预期发布者签名（预期 {expected_signer}）：{} (0x{status:08x})，拒绝系统操作",
             p.display()
         )
     }
     Ok(())
+}
+
+/// 严格校验小米电脑管家原产品发布者（仅限「北京小米智能科技有限公司」，绝不放宽）。
+pub(super) fn verify_publisher(p: &Path) -> Result<()> {
+    verify_exact_publisher(p, PUBLISHER_XIAOMI_SMART_CN)
+}
+
+/// 独立校验小米 AIService / AIBroker 二进制发布者（仅限「Xiaomi Communications Co., Ltd.」+ 严格目录与文件名）。
+pub(super) fn verify_ai_service_binary_publisher(p: &Path) -> Result<()> {
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("无法识别 AIService 文件名")?;
+    if !file_name.eq_ignore_ascii_case("AIService.exe")
+        && !file_name.eq_ignore_ascii_case("AIBroker.exe")
+    {
+        bail!("安全护栏拦截：AI 独立签名校验仅限 AIService.exe / AIBroker.exe（收到 {file_name}）");
+    }
+    let ver_dir = p.parent().context("AIService 文件缺少版本目录")?;
+    let ver_name = ver_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("无法识别 AIService 版本目录名")?;
+    if parse_version(ver_name).is_none() {
+        bail!("安全护栏拦截：AIService 所在版本目录名非法 ({ver_name})");
+    }
+    let product_root = ver_dir.parent().context("AIService 缺少产品根目录")?;
+    let product_name = product_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let vendor_name = product_root
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !product_name.eq_ignore_ascii_case("AIService") || !vendor_name.eq_ignore_ascii_case("MI") {
+        bail!(
+            "安全护栏拦截：AIService 路径不符合 MI\\AIService\\<版本> 目录结构：{}",
+            p.display()
+        );
+    }
+    verify_exact_publisher(p, PUBLISHER_XIAOMI_COMM_EN)
 }

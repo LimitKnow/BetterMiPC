@@ -1,0 +1,1118 @@
+// Reusable Dark Liquid Glass UI primitives & stylized frameless window controls
+
+import { GlassTheme } from "theme.slint";
+import { LinearIcon } from "icons.slint";
+
+// Primary floating smoked glass container (radius 18px, subtle specular rim + deep shadow)
+export component GlassShell inherits Rectangle {
+    background: transparent;
+
+    Image {
+        x: -10px;
+        y: -8px;
+        width: parent.width + 20px;
+        height: parent.height + 22px;
+        source: GlassTheme.panel-shell;
+        image-fit: fill;
+    }
+
+    @children
+}
+
+// Left vertical navigation rail dark frosted glass panel
+export component GlassSidebar inherits Rectangle {
+    background: transparent;
+
+    Image {
+        x: -10px;
+        y: -8px;
+        width: parent.width + 20px;
+        height: parent.height + 22px;
+        source: GlassTheme.panel-sidebar;
+        image-fit: fill;
+    }
+
+    @children
+}
+
+// Elevated dark frosted glass settings group card (radius 14px)
+export component GlassCard inherits Rectangle {
+    background: transparent;
+
+    Image {
+        x: -7px;
+        y: -5px;
+        width: parent.width + 14px;
+        height: parent.height + 14px;
+        source: GlassTheme.card-glass;
+        image-fit: fill;
+    }
+
+    @children
+}
+
+// Stylized frameless window control button (minimize / maximize-restore / crimson close)
+component WindowChromeBtn inherits Rectangle {
+    in property <string> icon;
+    in property <bool> is-close: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    width: 30px;
+    height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    opacity: root.disabled ? 0.36 : 1.0;
+    background:
+        root.disabled ? (root.is-close ? rgba(232, 62, 82, 0.10) : transparent) :
+        root.is-close
+            ? (ta.pressed ? GlassTheme.chrome-close-press : (ta.has-hover ? GlassTheme.chrome-close-hover : GlassTheme.chrome-close-rest))
+            : (ta.pressed ? GlassTheme.chrome-press : (ta.has-hover ? GlassTheme.chrome-hover : transparent));
+
+    animate background { duration: 120ms; }
+    animate opacity { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => {
+            if (!root.disabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            LinearIcon {
+                name: root.icon;
+                size: 13px;
+                stroke-width: root.is-close ? 1.75px : 1.55px;
+                tint:
+                    root.disabled ? GlassTheme.ink-muted :
+                    root.is-close
+                        ? ((ta.has-hover || ta.pressed) ? #ffffff : #ffb6c0)
+                        : ((ta.has-hover || ta.pressed) ? #ffffff : #c8d7ec);
+            }
+        }
+    }
+}
+
+// Integrated top-right Liquid Glass window control dock (min / max-restore / close)
+export component WindowControls inherits Rectangle {
+    in property <bool> maximized: false;
+    in property <bool> close-disabled: false;
+    callback minimize-clicked();
+    callback toggle-maximize-clicked();
+    callback close-clicked();
+
+    width: 100px;
+    height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 9px;
+    background: GlassTheme.chrome-dock-bg;
+    border-width: 1px;
+    border-color: GlassTheme.chrome-dock-border;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        alignment: center;
+
+        WindowChromeBtn {
+            icon: "win-min";
+            clicked => { root.minimize-clicked(); }
+        }
+
+        WindowChromeBtn {
+            icon: root.maximized ? "win-restore" : "win-max";
+            clicked => { root.toggle-maximize-clicked(); }
+        }
+
+        WindowChromeBtn {
+            icon: "win-close";
+            is-close: true;
+            disabled: root.close-disabled;
+            clicked => { root.close-clicked(); }
+        }
+    }
+}
+
+// Compact translucent status badge pill (soft glass rim, clear dark-mode legibility)
+export component GlassBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "info"; // "info" | "success" | "warning" | "danger" | "neutral"
+    in property <bool> clickable: false;
+    in property <bool> show-dot: false;
+    callback clicked();
+
+    height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 12px;
+    border-width: 1px;
+    background:
+        root.tone == "success" ? GlassTheme.success-bg :
+        root.tone == "warning" ? GlassTheme.warning-bg :
+        root.tone == "danger" ? GlassTheme.danger-bg :
+        root.tone == "neutral" ? GlassTheme.neutral-bg :
+        GlassTheme.info-bg;
+    border-color:
+        root.tone == "success" ? GlassTheme.success-border :
+        root.tone == "warning" ? GlassTheme.warning-border :
+        root.tone == "danger" ? GlassTheme.danger-border :
+        root.tone == "neutral" ? GlassTheme.neutral-border :
+        GlassTheme.info-border;
+
+    if root.clickable: TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.show-dot: VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background:
+                    root.tone == "success" ? GlassTheme.success-dot :
+                    root.tone == "warning" ? GlassTheme.warning-dot :
+                    root.tone == "danger" ? GlassTheme.danger-dot :
+                    root.tone == "neutral" ? GlassTheme.ink-muted :
+                    GlassTheme.accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            color:
+                root.tone == "success" ? GlassTheme.success-title :
+                root.tone == "warning" ? GlassTheme.warning-title :
+                root.tone == "danger" ? GlassTheme.danger-title :
+                root.tone == "neutral" ? GlassTheme.ink-secondary :
+                GlassTheme.info-title;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// Dark Liquid Glass interactive button (intrinsic width, crisp press/hover)
+export component GlassButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon: "";
+    in property <string> variant: "glass"; // "glass" | "primary" | "amber" | "danger" | "rose-soft" | "ghost"
+    in property <bool> compact: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    height: root.compact ? 28px : 33px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: transparent;
+    opacity: root.disabled ? 0.46 : (ta.pressed ? 0.88 : 1.0);
+    animate opacity { duration: 120ms; }
+
+    property <bool> is-solid: root.variant == "primary" || root.variant == "amber" || root.variant == "danger";
+    property <color> text-color:
+        root.is-solid ? GlassTheme.ink-on-accent :
+        root.variant == "rose-soft" ? GlassTheme.danger-title :
+        (ta.has-hover && !root.disabled) ? #ffffff : GlassTheme.ink-primary;
+
+    if root.variant == "glass": Image {
+        x: -5px;
+        y: ta.pressed && !root.disabled ? -2px : -3px;
+        width: parent.width + 10px;
+        height: parent.height + 9px;
+        source: (ta.has-hover && !root.disabled) ? GlassTheme.btn-glass-hover : GlassTheme.btn-glass;
+        image-fit: fill;
+    }
+
+    if root.variant == "primary": Image {
+        x: -5px;
+        y: ta.pressed && !root.disabled ? -2px : -3px;
+        width: parent.width + 10px;
+        height: parent.height + 10px;
+        source: (ta.has-hover && !root.disabled) ? GlassTheme.btn-primary-hover : GlassTheme.btn-primary;
+        image-fit: fill;
+    }
+
+    if root.variant == "amber": Image {
+        x: -5px;
+        y: ta.pressed && !root.disabled ? -2px : -3px;
+        width: parent.width + 10px;
+        height: parent.height + 10px;
+        source: GlassTheme.btn-amber;
+        image-fit: fill;
+    }
+
+    if root.variant == "danger": Image {
+        x: -5px;
+        y: ta.pressed && !root.disabled ? -2px : -3px;
+        width: parent.width + 10px;
+        height: parent.height + 10px;
+        source: GlassTheme.btn-danger;
+        image-fit: fill;
+    }
+
+    if root.variant == "rose-soft": Image {
+        x: -5px;
+        y: ta.pressed && !root.disabled ? -2px : -3px;
+        width: parent.width + 10px;
+        height: parent.height + 9px;
+        source: GlassTheme.btn-rose-soft;
+        image-fit: fill;
+    }
+
+    if root.variant == "ghost": Rectangle {
+        border-radius: 9px;
+        background: (ta.has-hover && !root.disabled) ? rgba(182, 210, 255, 0.16) : rgba(182, 210, 255, 0.08);
+        border-width: 1px;
+        border-color: (ta.has-hover && !root.disabled) ? rgba(190, 218, 255, 0.28) : rgba(186, 214, 255, 0.15);
+        animate background { duration: 140ms; }
+        animate border-color { duration: 140ms; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => {
+            if (!root.disabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 10px : 14px;
+        padding-right: root.compact ? 10px : 14px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.icon != "": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            LinearIcon {
+                name: root.icon;
+                size: root.compact ? 13px : 14px;
+                stroke-width: 1.8px;
+                tint: root.text-color;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: root.compact ? 11.5px : 12px;
+            font-weight: 600;
+            color: root.text-color;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// Custom dark-glass ScrollView (symmetrical gutters, sleek translucent pill scrollbar)
+export component GlassScrollView inherits Rectangle {
+    in property <length> content-padding: 13px;
+    in property <length> content-spacing: 10px;
+    in-out property <length> scroll-y <=> flick.content-y;
+
+    background: transparent;
+    clip: true;
+
+    flick := Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        mouse-drag-pan-enabled: false;
+        content-width: self.width;
+        content-height: inner.preferred-height;
+
+        inner := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: flick.width - 6px;
+            padding-left: root.content-padding;
+            padding-right: root.content-padding;
+            padding-top: root.content-padding;
+            padding-bottom: root.content-padding;
+            spacing: root.content-spacing;
+            @children
+        }
+    }
+
+    property <length> max-scroll: max(0px, flick.content-height - flick.height);
+    property <length> track-h: max(1px, root.height - 16px);
+    property <length> thumb-h:
+        max-scroll <= 0px ? 0px :
+        max(28px, track-h * (flick.height / max(1px, flick.content-height)));
+    property <float> scroll-ratio:
+        max-scroll <= 0px ? 0.0 : clamp(-flick.content-y / max-scroll, 0.0, 1.0);
+
+    if max-scroll > 0px: Rectangle {
+        x: parent.width - 9px;
+        y: 8px;
+        width: 8px;
+        height: track-h;
+        background: transparent;
+
+        sb-ta := TouchArea {
+            property <length> start-mouse-y: 0px;
+            property <length> start-vp-y: 0px;
+
+            pointer-event(ev) => {
+                if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                    self.start-mouse-y = self.mouse-y;
+                    self.start-vp-y = flick.content-y;
+                }
+            }
+
+            moved => {
+                if (self.pressed && max-scroll > 0px) {
+                    let travel = max(1px, track-h - thumb-h);
+                    let delta = (self.mouse-y - self.start-mouse-y) * (max-scroll / travel);
+                    flick.content-y = clamp(self.start-vp-y - delta, -max-scroll, 0px);
+                }
+            }
+
+            scroll-event(ev) => {
+                if (ev.delta-y != 0px) {
+                    flick.content-y = clamp(flick.content-y + ev.delta-y, -max-scroll, 0px);
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        Rectangle {
+            x: sb-ta.has-hover || sb-ta.pressed ? 1px : 2px;
+            y: (track-h - thumb-h) * scroll-ratio;
+            width: sb-ta.has-hover || sb-ta.pressed ? 6px : 4px;
+            height: thumb-h;
+            border-radius: self.width / 2;
+            background: sb-ta.has-hover || sb-ta.pressed ? GlassTheme.scrollbar-thumb-hover : GlassTheme.scrollbar-thumb;
+            animate width, x { duration: 140ms; easing: ease-out; }
+            animate background { duration: 140ms; }
+        }
+    }
+}
+
+// Section header for grouped setting cards
+export component SectionHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> count: "";
+    in property <string> subtitle: "";
+
+    spacing: 8px;
+    padding-left: 4px;
+    padding-right: 4px;
+    padding-top: 2px;
+
+    HorizontalLayout {
+        horizontal-stretch: 0;
+        spacing: 6px;
+        alignment: start;
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: 3px;
+                height: 13px;
+                border-radius: 1.5px;
+                background: GlassTheme.accent;
+            }
+        }
+
+        Text {
+            text: root.title;
+            font-size: 13px;
+            font-weight: 700;
+            color: GlassTheme.ink-primary;
+            vertical-alignment: center;
+        }
+
+        if root.count != "": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                border-radius: 9px;
+                background: GlassTheme.accent-soft;
+                border-width: 1px;
+                border-color: GlassTheme.accent-soft-border;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: root.count;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        color: GlassTheme.accent-deep;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    if root.subtitle != "": Text {
+        text: root.subtitle;
+        font-size: 11px;
+        color: GlassTheme.ink-muted;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Semantic smoked glass callout banner (subtle optical rim + left accent bar)
+export component GlassBanner inherits Rectangle {
+    in property <string> tone: "info"; // "info" | "success" | "warning" | "danger"
+    in property <string> icon: "info";
+    in property <string> title: "";
+    in property <string> body: "";
+
+    border-radius: 14px;
+    border-width: 1px;
+    background:
+        root.tone == "success" ? GlassTheme.success-bg :
+        root.tone == "warning" ? GlassTheme.warning-bg :
+        root.tone == "danger" ? GlassTheme.danger-bg :
+        GlassTheme.info-bg;
+    border-color:
+        root.tone == "success" ? GlassTheme.success-border :
+        root.tone == "warning" ? GlassTheme.warning-border :
+        root.tone == "danger" ? GlassTheme.danger-border :
+        GlassTheme.info-border;
+
+    // Subtle left semantic accent capsule
+    Rectangle {
+        x: 5px;
+        y: 10px;
+        width: 3px;
+        height: max(16px, parent.height - 20px);
+        border-radius: 1.5px;
+        background:
+            root.tone == "success" ? GlassTheme.success-accent :
+            root.tone == "warning" ? GlassTheme.warning-accent :
+            root.tone == "danger" ? GlassTheme.danger-accent :
+            GlassTheme.info-accent;
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 13px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: start;
+            padding-top: 1px;
+            LinearIcon {
+                name: root.icon;
+                size: 16px;
+                stroke-width: 1.85px;
+                tint:
+                    root.tone == "success" ? GlassTheme.success-title :
+                    root.tone == "warning" ? GlassTheme.warning-title :
+                    root.tone == "danger" ? GlassTheme.danger-title :
+                    GlassTheme.accent;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 3px;
+            alignment: center;
+
+            if root.title != "": Text {
+                text: root.title;
+                font-size: 12.5px;
+                font-weight: 700;
+                color:
+                    root.tone == "success" ? GlassTheme.success-title :
+                    root.tone == "warning" ? GlassTheme.warning-title :
+                    root.tone == "danger" ? GlassTheme.danger-title :
+                    GlassTheme.info-title;
+                wrap: word-wrap;
+            }
+
+            if root.body != "": Text {
+                text: root.body;
+                font-size: 11.5px;
+                color:
+                    root.tone == "success" ? GlassTheme.success-body :
+                    root.tone == "warning" ? GlassTheme.warning-body :
+                    root.tone == "danger" ? GlassTheme.danger-body :
+                    GlassTheme.info-body;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+    }
+}
+
+// 3-state Dark Liquid Glass floating-thumb segmented control
+export component ModeSegment inherits Rectangle {
+    in property <string> opt0: "保留";
+    in property <string> opt1: "隐藏";
+    in property <string> opt2: "移除";
+    in-out property <int> value: 2;
+    callback changed(int);
+
+    width: 180px;
+    height: 32px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 10px;
+    background: GlassTheme.track-bg;
+    border-width: 1px;
+    border-color: GlassTheme.track-border;
+
+    property <int> clamped: clamp(root.value, 0, 2);
+    property <length> slot-w: (self.width - 6px) / 3;
+
+    // Animated floating dark-glass thumb behind active segment
+    Rectangle {
+        x: 3px + clamped * slot-w;
+        y: 3px;
+        width: slot-w;
+        height: parent.height - 6px;
+        background: transparent;
+
+        animate x { duration: 150ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        Image {
+            x: -4px;
+            y: -3px;
+            width: parent.width + 8px;
+            height: parent.height + 8px;
+            source:
+                clamped == 0 ? GlassTheme.thumb-white :
+                clamped == 1 ? GlassTheme.thumb-azure :
+                GlassTheme.thumb-primary;
+            image-fit: fill;
+        }
+    }
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 0px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 7px;
+            background: (t0.has-hover && clamped != 0) ? rgba(185, 212, 255, 0.11) : transparent;
+            animate background { duration: 120ms; }
+            t0 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = 0; root.changed(0); }
+            }
+            Text {
+                text: root.opt0;
+                font-size: 11.5px;
+                font-weight: clamped == 0 ? 700 : 500;
+                color: clamped == 0 ? #f2f7ff : GlassTheme.ink-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 7px;
+            background: (t1.has-hover && clamped != 1) ? rgba(185, 212, 255, 0.11) : transparent;
+            animate background { duration: 120ms; }
+            t1 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = 1; root.changed(1); }
+            }
+            Text {
+                text: root.opt1;
+                font-size: 11.5px;
+                font-weight: clamped == 1 ? 700 : 500;
+                color: clamped == 1 ? #c2e0ff : GlassTheme.ink-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 7px;
+            background: (t2.has-hover && clamped != 2) ? rgba(185, 212, 255, 0.11) : transparent;
+            animate background { duration: 120ms; }
+            t2 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.value = 2; root.changed(2); }
+            }
+            Text {
+                text: root.opt2;
+                font-size: 11.5px;
+                font-weight: clamped == 2 ? 700 : 500;
+                color: clamped == 2 ? GlassTheme.ink-on-accent : GlassTheme.ink-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// 2-state Dark Liquid Glass floating-thumb toggle control
+export component ToggleSegment inherits Rectangle {
+    in property <string> opt0: "关闭";
+    in property <string> opt1: "启用修复";
+    in property <bool> disabled: false;
+    in property <bool> controlled: false;
+    in-out property <bool> value: true;
+    callback changed(bool);
+
+    width: 180px;
+    height: 32px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 10px;
+    background: GlassTheme.track-bg;
+    border-width: 1px;
+    border-color: GlassTheme.track-border;
+    opacity: root.disabled ? 0.44 : 1.0;
+    animate opacity { duration: 120ms; }
+
+    property <length> slot-w: (self.width - 6px) / 2;
+
+    Rectangle {
+        x: 3px + (root.value ? slot-w : 0px);
+        y: 3px;
+        width: slot-w;
+        height: parent.height - 6px;
+        background: transparent;
+
+        animate x { duration: 150ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        Image {
+            x: -4px;
+            y: -3px;
+            width: parent.width + 8px;
+            height: parent.height + 8px;
+            source: root.value ? GlassTheme.thumb-primary : GlassTheme.thumb-white;
+            image-fit: fill;
+        }
+    }
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 0px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 7px;
+            background: (!root.disabled && b0.has-hover && root.value) ? rgba(185, 212, 255, 0.11) : transparent;
+            animate background { duration: 120ms; }
+            b0 := TouchArea {
+                mouse-cursor: root.disabled ? default : pointer;
+                clicked => {
+                    if (!root.disabled) {
+                        if (!root.controlled) {
+                            root.value = false;
+                        }
+                        root.changed(false);
+                    }
+                }
+            }
+            Text {
+                text: root.opt0;
+                font-size: 11.5px;
+                font-weight: !root.value ? 700 : 500;
+                color: !root.value ? #f2f7ff : GlassTheme.ink-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 7px;
+            background: (!root.disabled && b1.has-hover && !root.value) ? rgba(185, 212, 255, 0.11) : transparent;
+            animate background { duration: 120ms; }
+            b1 := TouchArea {
+                mouse-cursor: root.disabled ? default : pointer;
+                clicked => {
+                    if (!root.disabled) {
+                        if (!root.controlled) {
+                            root.value = true;
+                        }
+                        root.changed(true);
+                    }
+                }
+            }
+            Text {
+                text: root.opt1;
+                font-size: 11.5px;
+                font-weight: root.value ? 700 : 500;
+                color: root.value ? GlassTheme.ink-on-accent : GlassTheme.ink-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// Grouped setting row (3-state) — flush-right segment, auto-height wrapped description
+export component SettingOptionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> desc;
+    in property <string> tag: "";
+    in property <string> opt0: "保留";
+    in property <string> opt1: "隐藏";
+    in property <string> opt2: "移除";
+    in property <bool> show-divider: true;
+    in-out property <int> value: 2;
+    callback changed(int);
+
+    min-height: 54px;
+    border-radius: 10px;
+    background: row-ta.has-hover ? GlassTheme.row-hover : transparent;
+    animate background { duration: 140ms; }
+
+    row-ta := TouchArea { }
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 9px;
+            padding-bottom: 9px;
+            spacing: 12px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 3px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: root.title;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: GlassTheme.ink-primary;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+
+                    if root.tag != "": VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        Rectangle {
+                            height: 18px;
+                            border-radius: 6px;
+                            background: GlassTheme.accent-soft;
+                            border-width: 1px;
+                            border-color: GlassTheme.accent-soft-border;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: root.tag;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    color: GlassTheme.accent-deep;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.desc;
+                    font-size: 11px;
+                    color: GlassTheme.ink-secondary;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                ModeSegment {
+                    opt0: root.opt0;
+                    opt1: root.opt1;
+                    opt2: root.opt2;
+                    value <=> root.value;
+                    changed(v) => { root.changed(v); }
+                }
+            }
+        }
+
+        if root.show-divider: Rectangle {
+            height: 1px;
+            background: transparent;
+            Rectangle {
+                x: 14px;
+                width: max(0px, parent.width - 28px);
+                height: 1px;
+                background: GlassTheme.divider;
+            }
+        }
+    }
+}
+
+// Grouped setting row (boolean toggle, supports optional semantic tag, basis hint & controlled/disabled states)
+export component BooleanSettingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> desc;
+    in property <string> hint: "";
+    in property <string> hint-tone: "muted"; // "muted" | "warning" | "info" | "success"
+    in property <string> tag: "";
+    in property <string> tag-tone: "info"; // "info" | "warning" | "success" | "neutral"
+    in property <string> opt0: "关闭";
+    in property <string> opt1: "启用修复";
+    in property <bool> show-divider: false;
+    in property <bool> disabled: false;
+    in property <bool> controlled: false;
+    in property <bool> compact: false;
+    in property <length> toggle-width: 180px;
+    in-out property <bool> value: true;
+    callback changed(bool);
+
+    min-height: root.compact ? 48px : 54px;
+    border-radius: 10px;
+    background: (!root.disabled && b-ta.has-hover) ? GlassTheme.row-hover : transparent;
+    animate background { duration: 140ms; }
+
+    b-ta := TouchArea { }
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: root.compact ? 7px : 9px;
+            padding-bottom: root.compact ? 7px : 9px;
+            spacing: 12px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 3px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: root.title;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: root.disabled ? GlassTheme.ink-secondary : GlassTheme.ink-primary;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+
+                    if root.tag != "": VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        Rectangle {
+                            height: 18px;
+                            border-radius: 6px;
+                            background:
+                                root.tag-tone == "warning" ? GlassTheme.warning-bg :
+                                root.tag-tone == "success" ? GlassTheme.success-bg :
+                                root.tag-tone == "neutral" ? GlassTheme.neutral-bg :
+                                GlassTheme.accent-soft;
+                            border-width: 1px;
+                            border-color:
+                                root.tag-tone == "warning" ? GlassTheme.warning-border :
+                                root.tag-tone == "success" ? GlassTheme.success-border :
+                                root.tag-tone == "neutral" ? GlassTheme.neutral-border :
+                                GlassTheme.accent-soft-border;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: root.tag;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    color:
+                                        root.tag-tone == "warning" ? GlassTheme.warning-title :
+                                        root.tag-tone == "success" ? GlassTheme.success-title :
+                                        root.tag-tone == "neutral" ? GlassTheme.ink-secondary :
+                                        GlassTheme.accent-deep;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.desc;
+                    font-size: 11px;
+                    color: root.disabled ? GlassTheme.ink-muted : GlassTheme.ink-secondary;
+                    wrap: word-wrap;
+                }
+
+                if root.hint != "": Text {
+                    text: root.hint;
+                    font-size: 10.5px;
+                    color:
+                        root.hint-tone == "warning" ? GlassTheme.warning-body :
+                        root.hint-tone == "info" ? GlassTheme.info-body :
+                        root.hint-tone == "success" ? GlassTheme.success-body :
+                        GlassTheme.ink-muted;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                ToggleSegment {
+                    width: root.toggle-width;
+                    height: root.compact ? 30px : 32px;
+                    opt0: root.opt0;
+                    opt1: root.opt1;
+                    disabled: root.disabled;
+                    controlled: root.controlled;
+                    value <=> root.value;
+                    changed(v) => { root.changed(v); }
+                }
+            }
+        }
+
+        if root.show-divider: Rectangle {
+            height: 1px;
+            background: transparent;
+            Rectangle {
+                x: 14px;
+                width: max(0px, parent.width - 28px);
+                height: 1px;
+                background: GlassTheme.divider;
+            }
+        }
+    }
+}
+
+// Compact left navigation rail item (dark frosted hover & crisp luminous active ink)
+export component NavRailItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> badge: "";
+    in property <bool> active: false;
+    in property <bool> alert: false;
+    in property <bool> locked: false;
+    callback clicked();
+
+    height: 41px;
+    border-radius: 12px;
+    background:
+        root.active ? transparent :
+        (ta.has-hover && !root.locked) ? rgba(182, 210, 255, 0.085) :
+        transparent;
+    animate background { duration: 140ms; }
+
+    ta := TouchArea {
+        mouse-cursor: root.locked ? default : pointer;
+        clicked => {
+            if (!root.locked) {
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 9px;
+        spacing: 8px;
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            LinearIcon {
+                name: root.icon;
+                size: 17px;
+                stroke-width: root.active ? 1.95px : 1.65px;
+                tint:
+                    root.alert && !root.active ? GlassTheme.warning-title :
+                    root.active ? #74b4ff :
+                    ta.has-hover && !root.locked ? GlassTheme.ink-primary :
+                    GlassTheme.ink-secondary;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: root.active ? 700 : 500;
+            color:
+                root.alert && !root.active ? GlassTheme.warning-title :
+                root.active ? #ffffff :
+                ta.has-hover && !root.locked ? GlassTheme.ink-primary :
+                GlassTheme.ink-secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+
+        if root.alert: VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: GlassTheme.warning-dot;
+            }
+        }
+
+        if !root.alert && root.badge != "": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                min-width: 22px;
+                border-radius: 9px;
+                background: root.active ? rgba(108, 174, 255, 0.28) : rgba(164, 196, 246, 0.13);
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    Text {
+                        text: root.badge;
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: root.active ? #dceeff : GlassTheme.ink-secondary;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

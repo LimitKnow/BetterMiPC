@@ -1,4 +1,6 @@
 //! 独立审查的文件回归用例。只在临时目录创建夹具，不调用系统服务。
+mod common;
+
 use bettermipc::config::{ServiceMode, SlimmerConfig, UiAction, UiConfig};
 use bettermipc::infra::backup;
 use bettermipc::ops;
@@ -313,9 +315,10 @@ fn audit_purge_preserves_history_after_partial_failure() {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "需要本机 6.0.0.39 的三个原始文件或对应的 .orig.bak"]
+#[ignore = "需要 BETTERMIPC_SAMPLE_60039 或本机 6.0.0.39 原件或对应的 .orig.bak"]
 fn audit_recommended_offline_real_copy_scope() {
-    let source = Path::new(r"C:\Program Files\MI\XiaomiPCManager\6.0.0.39");
+    let sample = common::sample_60039();
+    let source = sample.as_path();
     let f = Fixture::new("real_copy");
     let ver = f.version();
     // 全新安装和完整还原后没有 .orig.bak。此时只允许从未打补丁的样本读取基线。
@@ -452,4 +455,100 @@ fn invalid_saved_scope_never_falls_back_to_recommended() {
         fs::read(vault.join("applied_config.json")).unwrap(),
         b"{broken"
     );
+}
+
+#[test]
+fn unknown_version_blocks_offline_apply_for_a1_and_b2_without_writes() {
+    let f = Fixture::new("unknown_60248");
+    let unknown = f.0.join("6.0.2.48");
+    fs::create_dir_all(unknown.join("dist")).unwrap();
+    let html = b"<html><body>future</body></html>";
+    fs::write(unknown.join("dist/index.html"), html).unwrap();
+    fs::write(unknown.join("XaAppStore.exe"), b"future-store").unwrap();
+
+    let st = ops::detect_status(Some(&unknown)).unwrap();
+    assert!(st.files_only);
+    assert!(
+        st.vault_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("6.0.2.48") && w.contains("不在受支持范围"))
+    );
+
+    let mut hide_only = SlimmerConfig::all_keep();
+    hide_only.files_only = true;
+    hide_only.ui.home_banner = UiAction::Hide;
+    let err_a1 = ops::apply_all(Some(&unknown), &hide_only, true).unwrap_err();
+    assert!(format!("{err_a1:#}").contains("6.0.2.48"));
+    assert!(web_a1::apply(&unknown, &hide_only.ui).is_err());
+
+    let mut b2_only = SlimmerConfig::all_keep();
+    b2_only.files_only = true;
+    b2_only.services.app_store_bundle = ServiceMode::RemoveB2;
+    let err_b2 = ops::apply_all(Some(&unknown), &b2_only, true).unwrap_err();
+    assert!(format!("{err_b2:#}").contains("6.0.2.48"));
+
+    let mut keep_only = SlimmerConfig::all_keep();
+    keep_only.files_only = true;
+    assert!(ops::apply_all(Some(&unknown), &keep_only, true).is_err());
+
+    assert_eq!(fs::read(unknown.join("dist/index.html")).unwrap(), html);
+    assert_eq!(
+        fs::read(unknown.join("XaAppStore.exe")).unwrap(),
+        b"future-store"
+    );
+    assert!(!backup::backup_path(&unknown.join("dist/index.html")).exists());
+    assert!(!unknown.join("dist/bettermipc.js").exists());
+    assert!(!unknown.join("dist/bettermipc.css").exists());
+    assert!(!unknown.join(".bettermipc-patches.json").exists());
+    assert!(!backup::vault_root_for(&unknown).exists());
+}
+
+#[test]
+fn relabeling_an_old_bundle_does_not_enable_60247_patch_set() {
+    let f = Fixture::new("mixed_60247");
+    let new = f.0.join("6.0.2.47");
+    fs::create_dir_all(new.join("dist/static/js")).unwrap();
+    let mut ui = UiConfig::all_keep();
+    ui.home_banner = UiAction::Remove;
+    ui.cc_perf_mode = UiAction::Hide;
+    let files = ["dist/index.html", web_a2::MAIN_JS_REL, wpf_a3::TARGET_DLL];
+    for file in files {
+        fs::copy(f.version().join(file), new.join(file)).unwrap();
+    }
+    for result in [
+        web_a1::apply(&new, &ui),
+        web_a2::apply(&new, &ui),
+        wpf_a3::apply(&new, &ui, &bettermipc::config::ServiceConfig::all_keep()),
+    ] {
+        assert!(format!("{:#}", result.unwrap_err()).contains("6.0.2.47 原件"));
+    }
+    for file in files {
+        assert_eq!(
+            fs::read(f.version().join(file)).unwrap(),
+            fs::read(new.join(file)).unwrap()
+        );
+        assert!(!backup::backup_path(&new.join(file)).exists());
+    }
+    assert!(!new.join(".bettermipc-patches.json").exists());
+}
+
+#[test]
+fn supported_versions_60230_and_60247_cannot_share_a_nonempty_vault() {
+    let f = Fixture::new("cross_30_47");
+    let v30 = f.0.join("6.0.2.30");
+    fs::create_dir_all(v30.join("dist")).unwrap();
+    fs::write(v30.join("XaAppStore.exe"), b"store-30").unwrap();
+    let mut cfg = SlimmerConfig::all_keep();
+    cfg.files_only = true;
+    cfg.services.app_store_bundle = ServiceMode::RemoveB2;
+    ops::apply_all(Some(&v30), &cfg, true).unwrap();
+
+    let v47 = f.0.join("6.0.2.47");
+    fs::create_dir_all(v47.join("dist")).unwrap();
+    fs::write(v47.join("XaAppStore.exe"), b"store-47").unwrap();
+    let err = ops::apply_all(Some(&v47), &cfg, true).unwrap_err();
+    assert!(format!("{err:#}").contains("跨版本"));
+    assert!(ops::revert_all(Some(&v47), true, true).is_err());
+    assert!(ops::preview_purge(Some(&v47)).is_err());
+    assert_eq!(fs::read(v47.join("XaAppStore.exe")).unwrap(), b"store-47");
 }

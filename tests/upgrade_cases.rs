@@ -560,3 +560,65 @@ fn previous_interruption_does_not_publish_a_profile_or_replace_the_old_vault() {
     drop(lock);
     assert!(backup::OperationLock::acquire(&f.old()).is_ok());
 }
+
+#[test]
+fn corrupt_prior_isolated_60230_vault_and_reverse_downgrade_are_blocked() {
+    let f = Fixture::new("iso30_guard");
+    let v47 = f.0.join("6.0.2.47");
+    fs::create_dir_all(v47.join("dist")).unwrap();
+
+    // 1. 缺少归属记录的旧版独立保险箱 _bettermipc_vault_6.0.2.30 必须直接阻断 6.0.2.47，不可静默跳过。
+    let iso30 = f.0.join("_bettermipc_vault_6.0.2.30");
+    fs::create_dir(&iso30).unwrap();
+    assert!(ops::detect_status(Some(&v47)).is_err());
+    assert!(upgrade::inspect(Some(&v47), true).is_err());
+    let mut cfg = SlimmerConfig::all_keep();
+    cfg.files_only = true;
+    assert!(ops::apply_all(Some(&v47), &cfg, true).is_err());
+    assert!(ops::revert_all(Some(&v47), true, true).is_err());
+    fs::remove_dir_all(&iso30).unwrap();
+
+    // 2. 6.0.2.47 共享保险箱不可反向降级迁移到 6.0.2.30。
+    fs::write(v47.join("XaAppStore.exe"), b"store-47").unwrap();
+    let mut cfg_b2 = SlimmerConfig::all_keep();
+    cfg_b2.files_only = true;
+    cfg_b2.services.app_store_bundle = ServiceMode::RemoveB2;
+    ops::apply_all(Some(&v47), &cfg_b2, true).unwrap();
+
+    let v30 = f.0.join("6.0.2.30");
+    fs::create_dir_all(v30.join("dist")).unwrap();
+    let st30 = ops::detect_status(Some(&v30)).unwrap();
+    assert!(st30.upgrade_required);
+    assert!(upgrade::inspect(Some(&v30), true).is_err());
+    assert!(ops::apply_all(Some(&v30), &cfg, true).is_err());
+    assert!(ops::revert_all(Some(&v30), true, true).is_err());
+}
+
+#[test]
+fn prepare_on_60230_and_dual_vault_conflict_detection() {
+    let f = Fixture::new("prep_30_conflict");
+    let v30 = f.0.join("6.0.2.30");
+    fs::create_dir_all(v30.join("dist")).unwrap();
+    fs::write(v30.join("XaAppStore.exe"), b"store-30").unwrap();
+    let mut cfg = SlimmerConfig::all_keep();
+    cfg.files_only = true;
+    cfg.services.app_store_bundle = ServiceMode::RemoveB2;
+    ops::apply_all(Some(&v30), &cfg, true).unwrap();
+
+    let check = upgrade::inspect(Some(&v30), true).unwrap();
+    assert_eq!(check.action, Some(Action::Prepare), "{}", check.summary());
+    upgrade::execute(Some(&v30), true, Action::Prepare, &check.confirmation).unwrap();
+    assert!(f.0.join("_bettermipc_upgrades/6.0.2.30").is_dir());
+
+    // 若同时存在声明归属 6.0.2.30 的共享保险箱与独立保险箱，6.0.2.47 必须显式报错拦截。
+    let shared = backup::vault_root_for(&v30);
+    let iso30 = f.0.join("_bettermipc_vault_6.0.2.30");
+    backup::copy_path_recursive(&shared, &iso30).unwrap();
+    let v47 = f.0.join("6.0.2.47");
+    fs::create_dir_all(v47.join("dist")).unwrap();
+    let err = ops::detect_status(Some(&v47)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("同时发现冲突"),
+        "应拦截 6.0.2.30 共享与独立保险箱冲突：{err:#}"
+    );
+}

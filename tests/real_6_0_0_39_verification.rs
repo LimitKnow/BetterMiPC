@@ -1,21 +1,14 @@
+mod common;
+
 use bettermipc::config::{ServiceConfig, ServiceMode, SlimmerConfig, UiAction, UiConfig};
 use bettermipc::infra::pe::PeInfo;
 use bettermipc::ops;
 use bettermipc::patches::{web_a2, wpf_a3};
 use std::fs;
-use std::path::{Path, PathBuf};
-
-const REAL_V6_DIR: &str = r"C:\Program Files\MI\XiaomiPCManager\6.0.0.39";
-
-fn real_v6_exists() -> bool {
-    Path::new(REAL_V6_DIR).join("XiaomiPCManager.dll").is_file()
-        && Path::new(REAL_V6_DIR)
-            .join("dist/static/js/main.js")
-            .is_file()
-}
+use std::path::PathBuf;
 
 fn read_factory_file(rel: &str) -> Vec<u8> {
-    let base = Path::new(REAL_V6_DIR).join(rel);
+    let base = common::sample_60039().join(rel);
     let mut bak_os = base.as_os_str().to_os_string();
     bak_os.push(".orig.bak");
     let bak = PathBuf::from(bak_os);
@@ -27,7 +20,7 @@ fn read_factory_file(rel: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "需要本机小米电脑管家 6.0.0.39 的原版 main.js 和 DLL"]
+#[ignore = "需要 BETTERMIPC_SAMPLE_60039 或本机 6.0.0.39 原件"]
 fn osd_only_switches_remove_the_page_and_restore_original_files() {
     let root = std::env::temp_dir().join(format!("bm_osd_{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -109,7 +102,7 @@ fn osd_only_switches_remove_the_page_and_restore_original_files() {
 }
 
 #[test]
-#[ignore = "需要本机小米电脑管家 6.0.0.39 原版文件"]
+#[ignore = "需要 BETTERMIPC_SAMPLE_60039 或本机 6.0.0.39 原件"]
 fn previous_osd_b2_without_manifest_requires_byte_exact_replay() {
     use bettermipc::infra::backup;
     let root = std::env::temp_dir().join(format!("bm_osd_legacy_{}", std::process::id()));
@@ -147,9 +140,8 @@ fn previous_osd_b2_without_manifest_requires_byte_exact_replay() {
 }
 
 #[test]
-#[ignore = "需要本机小米电脑管家 6.0.0.39 文件样本"]
+#[ignore = "需要 BETTERMIPC_SAMPLE_60039 或本机 6.0.0.39 原件"]
 fn test_a2_all_combinations_on_real_main_js() {
-    assert!(real_v6_exists(), "需要 6.0.0.39 样本");
     let orig = read_factory_file("dist/static/js/main.js");
 
     // 1a. 通用推荐移除（11 项 Web 移除，默认保留首页电池状态卡 sB 适配笔记本）
@@ -235,9 +227,8 @@ fn test_a2_all_combinations_on_real_main_js() {
 }
 
 #[test]
-#[ignore = "需要本机小米电脑管家 6.0.0.39 文件样本"]
+#[ignore = "需要 BETTERMIPC_SAMPLE_60039 或本机 6.0.0.39 原件"]
 fn test_a3_hide_and_remove_on_real_dll() {
-    assert!(real_v6_exists(), "需要 6.0.0.39 样本");
     let orig = read_factory_file("XiaomiPCManager.dll");
 
     // 1. 仅隐藏控制中心性能模式（BAML 折叠 + 高度 568→468，不新增 .bmipc 节）
@@ -277,10 +268,8 @@ fn test_a3_hide_and_remove_on_real_dll() {
 }
 
 #[test]
-#[ignore = "需要本机小米电脑管家 6.0.0.39 文件样本"]
+#[ignore = "需要 BETTERMIPC_SAMPLE_60039 或本机 6.0.0.39 原件"]
 fn test_full_e2e_staging_apply_switch_and_byte_exact_revert() {
-    assert!(real_v6_exists(), "需要 6.0.0.39 样本");
-
     let tmp_root = std::env::temp_dir().join(format!("bettermipc_e2e_test_{}", std::process::id()));
     fs::create_dir(&tmp_root).unwrap();
     let ver_dir = tmp_root.join("6.0.0.39");

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 #[command(
     name = "BetterMiPC_CLI",
     version,
-    about = env!("CARGO_PKG_DESCRIPTION")
+    about = "BetterMiPC - 小米电脑管家 6.0.0.39 / 6.0.2.30 / 6.0.2.47 界面精简、后台优化与互联维护工具"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -78,7 +78,7 @@ impl From<RecoveryModeArg> for PoisonedBackupRecoveryMode {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 6.0.0.39 → 6.0.2.30 升级助手。先用 check 核对，不运行安装程序
+    /// 6.0.0.39 / 6.0.2.30 → 6.0.2.47 升级助手（兼容 6.0.0.39 → 6.0.2.30）。先用 check 核对，不运行安装程序
     Upgrade {
         #[command(subcommand)]
         step: UpgradeStep,
@@ -105,7 +105,7 @@ enum Commands {
         /// 不自动关闭运行中进程
         #[arg(long)]
         no_kill: bool,
-        /// 执行 B2 移除服务时，确认自动结束目标目录内的后台/托盘驻留进程以释放句柄
+        /// 确认自动结束目标目录内与本轮操作相关的后台/托盘/插件宿主进程以释放句柄与文件占用
         #[arg(long, conflicts_with_all = ["no_kill", "files_only"])]
         kill_resident: bool,
 
@@ -151,6 +151,21 @@ enum Commands {
         /// 单独覆盖双层局域网互联修复开关（true / false）
         #[arg(long)]
         lan_continuity_fix: Option<bool>,
+        /// 后台优化：禁止目标目录内 XiaomiPcHost.exe 后台自启（true / false）
+        #[arg(long)]
+        disable_pchost: Option<bool>,
+        /// 后台优化：单独停用 Plugins\PluginGesture.dll 手势插件（true / false）
+        #[arg(long)]
+        disable_gesture: Option<bool>,
+        /// 后台优化：独立停用/恢复 MiRemoteDeskService 远程桌面服务（true / false）
+        #[arg(long)]
+        disable_remote_desk: Option<bool>,
+        /// 后台优化：独立停用/恢复小米 AIService 服务（true / false）
+        #[arg(long)]
+        disable_ai_service: Option<bool>,
+        /// 后台优化：启用 OSD 静默等待模式（仅本机 6.0.2.47，须配合 --osd keep）
+        #[arg(long)]
+        osd_quiet: Option<bool>,
     },
     /// 单独应用或还原双层局域网互联自愈修复（delayed-auto 依赖链 + 登录自愈守护任务）
     Continuity {
@@ -181,6 +196,17 @@ enum Commands {
         /// drop=清理孤儿键并隔离毒备份；rebuild=通过已核验小米二进制重建 Win32 服务后隔离毒备份
         #[arg(long, value_enum, default_value = "drop")]
         mode: RecoveryModeArg,
+    },
+    /// 预览或显式确认无损修复旧版中断遗留的 Plugins\data 半移入状态（不覆盖现有文件、不改动其余备份）
+    RecoverPartialVault {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 仅处理离线副本，必须与 --dir 同时使用
+        #[arg(long, requires = "dir")]
+        files_only: bool,
+        /// 显式确认码（不传时仅只读预览恢复计划并输出确认码）
+        #[arg(long)]
+        confirm: Option<String>,
     },
     /// 预览可清理的保险箱备份。永久清理需 --confirm 和交互确认
     PurgeVault {
@@ -354,6 +380,11 @@ fn main() -> Result<()> {
         } | Commands::Continuity { .. }
             | Commands::RepairMicont { .. }
             | Commands::RecoverServiceBackup { .. }
+            | Commands::RecoverPartialVault {
+                files_only: false,
+                confirm: Some(_),
+                ..
+            }
             | Commands::PurgeVault { confirm: true, .. }
     );
     let needs_admin =
@@ -423,6 +454,23 @@ fn main() -> Result<()> {
                 },
                 st.vaulted_items
             );
+            println!(
+                "后台优化    : {}",
+                if st.background_opt_active {
+                    "已启用"
+                } else {
+                    "未启用"
+                }
+            );
+            println!(
+                "OSD 静默等待: {} ({})",
+                if st.osd_quiet_supported {
+                    "可用"
+                } else {
+                    "不可用"
+                },
+                st.osd_quiet_hint
+            );
             println!("核心互联保护: 妙享桌面 / 小米互传 / 跨端剪贴板 [已锁定保护]");
             println!(
                 "互联服务状态: micont_service — {}",
@@ -431,7 +479,7 @@ fn main() -> Result<()> {
             println!("局域网互联  : {}", st.continuity_summary);
             if !st.resident_processes.is_empty() {
                 println!(
-                    "驻留进程    : {}（执行 B2 移除服务前建议从托盘退出管家，或使用 apply --kill-resident）",
+                    "驻留进程    : {}（应用前建议从托盘退出管家，或使用 apply --kill-resident 确认结束相关进程释放文件/服务句柄）",
                     st.resident_processes.join(", ")
                 );
             }
@@ -463,6 +511,11 @@ fn main() -> Result<()> {
             services,
             osd,
             lan_continuity_fix,
+            disable_pchost,
+            disable_gesture,
+            disable_remote_desk,
+            disable_ai_service,
+            osd_quiet,
         } => {
             let mut cfg = if let Some(path) = config {
                 SlimmerConfig::load_from_file(&path)?
@@ -533,6 +586,24 @@ fn main() -> Result<()> {
             if let Some(enabled) = lan_continuity_fix {
                 cfg.lan_continuity_fix = enabled;
             }
+            if let Some(enabled) = disable_pchost {
+                cfg.background_opt.disable_pchost = enabled;
+            }
+            if let Some(enabled) = disable_gesture {
+                cfg.background_opt.disable_gesture = enabled;
+            }
+            if let Some(enabled) = disable_remote_desk {
+                cfg.background_opt.disable_remote_desk = enabled;
+            }
+            if let Some(enabled) = disable_ai_service {
+                cfg.background_opt.disable_ai_service = enabled;
+            }
+            if let Some(enabled) = osd_quiet {
+                cfg.background_opt.osd_quiet = enabled;
+                if enabled && osd.is_none() {
+                    cfg.services.osd = ServiceMode::Keep;
+                }
+            }
 
             for line in ops::apply_all_with_options(
                 dir.as_deref(),
@@ -573,6 +644,43 @@ fn main() -> Result<()> {
         Commands::RecoverServiceBackup { dir, mode } => {
             for line in ops::recover_poisoned_service_backups(dir.as_deref(), mode.into())? {
                 println!("{line}");
+            }
+        }
+        Commands::RecoverPartialVault {
+            dir,
+            files_only,
+            confirm,
+        } => {
+            let Some(plan) = ops::preview_partial_vault_recovery(dir.as_deref(), files_only)?
+            else {
+                println!(
+                    "未检测到待修复的 Plugins\\data 半移入状态（其余保险箱异常请运行 status 核对，本命令仅处理经核验的 Plugins\\data 半移入）。"
+                );
+                return Ok(());
+            };
+            match confirm {
+                None => {
+                    println!("{}", plan.summary());
+                    let mode = if files_only { " --files-only" } else { "" };
+                    println!(
+                        "\n核对无误后在 PowerShell 运行以下命令确认仅执行上述无损修复：\n& {} recover-partial-vault --dir {}{mode} --confirm {}",
+                        powershell_path(&std::env::current_exe()?),
+                        powershell_path(&plan.version_dir),
+                        plan.confirmation
+                    );
+                }
+                Some(code) => {
+                    if !code.trim().eq_ignore_ascii_case(&plan.confirmation) {
+                        anyhow::bail!(
+                            "确认码不匹配（收到 `{}`，当前校验码 `{}`），已取消修复，未修改任何文件。请重新运行不带 --confirm 的命令预览核对。",
+                            code.trim(),
+                            plan.confirmation
+                        );
+                    }
+                    for line in ops::confirm_partial_vault_recovery(&plan, files_only)? {
+                        println!("{line}");
+                    }
+                }
             }
         }
         Commands::PurgeVault { dir, confirm } => {
@@ -738,6 +846,84 @@ mod tests {
             rec_rebuild.command,
             Commands::RecoverServiceBackup {
                 mode: RecoveryModeArg::Rebuild,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn recover_partial_vault_cli_flags() {
+        let preview = Cli::try_parse_from(["bm", "recover-partial-vault"]).unwrap();
+        assert!(matches!(
+            preview.command,
+            Commands::RecoverPartialVault {
+                dir: None,
+                files_only: false,
+                confirm: None,
+            }
+        ));
+        assert!(Cli::try_parse_from(["bm", "recover-partial-vault", "--files-only"]).is_err());
+        let offline_preview = Cli::try_parse_from([
+            "bm",
+            "recover-partial-vault",
+            "--dir",
+            "copy",
+            "--files-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            offline_preview.command,
+            Commands::RecoverPartialVault {
+                dir: Some(_),
+                files_only: true,
+                confirm: None,
+            }
+        ));
+        let confirm = Cli::try_parse_from([
+            "bm",
+            "recover-partial-vault",
+            "--dir",
+            "copy",
+            "--files-only",
+            "--confirm",
+            "ABCD1234EF567890",
+        ])
+        .unwrap();
+        assert!(matches!(
+            confirm.command,
+            Commands::RecoverPartialVault {
+                dir: Some(_),
+                files_only: true,
+                confirm: Some(ref code),
+            } if code == "ABCD1234EF567890"
+        ));
+    }
+
+    #[test]
+    fn background_opt_cli_flags() {
+        let cli = Cli::try_parse_from([
+            "bm",
+            "apply",
+            "--disable-pchost",
+            "true",
+            "--disable-gesture",
+            "true",
+            "--disable-remote-desk",
+            "false",
+            "--disable-ai-service",
+            "true",
+            "--osd-quiet",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Apply {
+                disable_pchost: Some(true),
+                disable_gesture: Some(true),
+                disable_remote_desk: Some(false),
+                disable_ai_service: Some(true),
+                osd_quiet: Some(true),
                 ..
             }
         ));

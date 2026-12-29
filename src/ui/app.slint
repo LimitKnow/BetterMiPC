@@ -1,274 +1,31 @@
-import { ScrollView } from "std-widgets.slint";
-
-component ModeSegment inherits Rectangle {
-    in property <string> opt0: "保留";
-    in property <string> opt1: "隐藏";
-    in property <string> opt2: "移除";
-    in-out property <int> value: 2;
-    callback changed(int);
-
-    height: 30px;
-    width: 192px;
-    border-radius: 7px;
-    background: #141923;
-    border-width: 1px;
-    border-color: #2b3446;
-
-    HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
-
-        Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 5px;
-            background: root.value == 0 ? #334155 : transparent;
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.value = 0; root.changed(0); }
-            }
-            Text {
-                text: root.opt0;
-                font-size: 12px;
-                color: root.value == 0 ? #f8fafc : #94a3b8;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 5px;
-            background: root.value == 1 ? #2563eb : transparent;
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.value = 1; root.changed(1); }
-            }
-            Text {
-                text: root.opt1;
-                font-size: 12px;
-                color: root.value == 1 ? #ffffff : #94a3b8;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 5px;
-            background: root.value == 2 ? #0ea5e9 : transparent;
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.value = 2; root.changed(2); }
-            }
-            Text {
-                text: root.opt2;
-                font-size: 12px;
-                color: root.value == 2 ? #ffffff : #94a3b8;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
-
-component OptionRow inherits Rectangle {
-    in property <string> title;
-    in property <string> desc;
-    in property <string> opt0: "保留";
-    in property <string> opt1: "隐藏";
-    in property <string> opt2: "移除";
-    in-out property <int> value: 2;
-    callback changed(int);
-
-    height: 54px;
-    border-radius: 9px;
-    background: #1b2230;
-    border-width: 1px;
-    border-color: #273144;
-
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        spacing: 12px;
-        alignment: space-between;
-
-        VerticalLayout {
-            alignment: center;
-            spacing: 3px;
-            horizontal-stretch: 1;
-            Text {
-                text: root.title;
-                font-size: 13px;
-                font-weight: 600;
-                color: #f1f5f9;
-                overflow: elide;
-            }
-            Text {
-                text: root.desc;
-                font-size: 11px;
-                color: #8b9bb4;
-                overflow: elide;
-            }
-        }
-
-        VerticalLayout {
-            alignment: center;
-            ModeSegment {
-                opt0: root.opt0;
-                opt1: root.opt1;
-                opt2: root.opt2;
-                value <=> root.value;
-                changed(v) => { root.changed(v); }
-            }
-        }
-    }
-}
-
-component ToggleSegment inherits Rectangle {
-    in property <string> opt0: "关闭";
-    in property <string> opt1: "启用修复";
-    in-out property <bool> value: true;
-    callback changed(bool);
-
-    height: 30px;
-    width: 192px;
-    border-radius: 7px;
-    background: #141923;
-    border-width: 1px;
-    border-color: #2b3446;
-
-    HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
-
-        Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 5px;
-            background: !root.value ? #334155 : transparent;
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.value = false; root.changed(false); }
-            }
-            Text {
-                text: root.opt0;
-                font-size: 12px;
-                color: !root.value ? #f8fafc : #94a3b8;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
-            border-radius: 5px;
-            background: root.value ? #0ea5e9 : transparent;
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.value = true; root.changed(true); }
-            }
-            Text {
-                text: root.opt1;
-                font-size: 12px;
-                color: root.value ? #ffffff : #94a3b8;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
-
-component BooleanOptionRow inherits Rectangle {
-    in property <string> title;
-    in property <string> desc;
-    in property <string> opt0: "关闭";
-    in property <string> opt1: "启用修复";
-    in-out property <bool> value: true;
-    callback changed(bool);
-
-    height: 54px;
-    border-radius: 9px;
-    background: #1b2230;
-    border-width: 1px;
-    border-color: #273144;
-
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        spacing: 12px;
-        alignment: space-between;
-
-        VerticalLayout {
-            alignment: center;
-            spacing: 3px;
-            horizontal-stretch: 1;
-            Text {
-                text: root.title;
-                font-size: 13px;
-                font-weight: 600;
-                color: #f1f5f9;
-                overflow: elide;
-            }
-            Text {
-                text: root.desc;
-                font-size: 11px;
-                color: #8b9bb4;
-                overflow: elide;
-            }
-        }
-
-        VerticalLayout {
-            alignment: center;
-            ToggleSegment {
-                opt0: root.opt0;
-                opt1: root.opt1;
-                value <=> root.value;
-                changed(v) => { root.changed(v); }
-            }
-        }
-    }
-}
-
-component PillButton inherits Rectangle {
-    in property <string> label;
-    in property <color> bg: #263145;
-    in property <color> fg: #e2e8f0;
-    in property <bool> active: false;
-    callback clicked();
-
-    height: 32px;
-    border-radius: 7px;
-    background: root.active ? #2563eb : (ta.has-hover ? root.bg.brighter(0.15) : root.bg);
-    border-width: 1px;
-    border-color: root.active ? #60a5fa : #334155;
-
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        Text {
-            text: root.label;
-            font-size: 12px;
-            font-weight: 600;
-            color: root.active ? #ffffff : root.fg;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-        }
-    }
-}
+import { GlassTheme } from "glass/theme.slint";
+import { BrandMark, LinearIcon } from "glass/icons.slint";
+import {
+    GlassShell,
+    GlassSidebar,
+    GlassCard,
+    GlassBadge,
+    GlassButton,
+    GlassScrollView,
+    SectionHeader,
+    GlassBanner,
+    SettingOptionRow,
+    BooleanSettingRow,
+    NavRailItem,
+    WindowControls,
+} from "glass/components.slint";
 
 export struct SnapshotOption { label: string, key: string }
 
 export component AppWindow inherits Window {
-    title: "BetterMiPC · 小米电脑管家 6.0.0.39 / 6.0.2.30";
-    preferred-width: 820px;
+    title: "BetterMiPC v1.0.7 · 小米电脑管家优化";
+    no-frame: true;
+    resize-border-width: root.maximized ? 0px : 6px;
+    preferred-width: 960px;
     preferred-height: 720px;
     min-width: 740px;
     min-height: 620px;
-    background: #10151f;
+    background: #0b101b;
     default-font-family: "Microsoft YaHei UI";
 
     in-out property <int> active-tab: 0;
@@ -300,6 +57,8 @@ export component AppWindow inherits Window {
     in-out property <string> purge-preview: "";
     in-out property <string> log-text: "";
     in-out property <bool> busy: false;
+    in property <bool> partial-recovery-available: false;
+    in property <bool> partial-recovery-ready: false;
 
     // 随应用启用的双层局域网互联修复开关
     in-out property <bool> opt-lan-continuity-fix: true;
@@ -331,6 +90,16 @@ export component AppWindow inherits Window {
     in-out property <int> svc-anti-resurrect: 2;
     in-out property <int> svc-disk-cleanup: 2;
 
+    // 后台优化页 (active-tab = 4) 持久化开关、OSD 静默兼容与运行时复查状态
+    in-out property <bool> opt-host-off: false;
+    in-out property <bool> opt-gesture-off: false;
+    in-out property <bool> opt-remote-off: false;
+    in-out property <bool> opt-ai-off: false;
+    in-out property <bool> opt-osd-quiet: false;
+    in-out property <bool> osd-quiet-supported: false;
+    in-out property <string> osd-quiet-hint: "";
+    in-out property <string> runtime-report: "";
+
     callback pick-dir();
     callback refresh-status();
     callback preset-recommended();
@@ -351,816 +120,2170 @@ export component AppWindow inherits Window {
     callback confirm-upgrade();
     callback copy-upgrade-report();
     callback load-snapshot(string);
+    callback inspect-runtime();
+    callback trim-webview();
 
-    VerticalLayout {
-        padding: 16px;
+    // 跨目标/重载/保存后由引擎按需调用，清空静默撤销记忆以默认退回保留(0)
+    public function reset-osd-quiet-undo() {
+        root.prev-osd-mode-before-quiet = 0;
+    }
+
+    // 内部状态派生量与交互门禁
+    property <bool> modal-open: root.confirm-purge-open || root.confirm-resident-open;
+    property <bool> opt-file-locked: root.busy || root.modal-open || root.upgrade-required || root.partial-recovery-ready;
+    property <bool> opt-service-locked: root.files-only || root.opt-file-locked;
+    property <bool> runtime-action-locked: !root.target-ready || root.opt-service-locked;
+    property <bool> osd-quiet-active: root.opt-osd-quiet && root.osd-quiet-supported && !root.files-only && root.svc-osd == 0;
+    property <int> prev-osd-mode-before-quiet: 0;
+    property <int> nav-clamped: clamp(root.active-tab, 0, 4);
+    property <int> safe-profile-index:
+        root.upgrade-profiles.length > 0 ? clamp(root.upgrade-index, 0, root.upgrade-profiles.length - 1) : 0;
+
+    // 底层原创深石墨蓝冷色柔光弥散背景（透光基底）
+    Image {
+        width: 100%;
+        height: 100%;
+        source: GlassTheme.ambient-bg;
+        image-fit: cover;
+    }
+
+    // 主桌面布局：左侧紧凑竖向磨砂玻璃导航 + 右侧分层玻璃工作台
+    HorizontalLayout {
+        padding: 12px;
         spacing: 12px;
 
-        // 顶部状态栏
-        Rectangle {
-            height: 76px;
-            border-radius: 12px;
-            background: #171e2b;
-            border-width: 1px;
-            border-color: #283347;
+        // ============================================================
+        // 左侧竖向暗色磨砂玻璃导航栏
+        // ============================================================
+        GlassSidebar {
+            width: 192px;
+            horizontal-stretch: 0;
 
-            HorizontalLayout {
-                padding: 14px;
-                spacing: 12px;
-                alignment: space-between;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
 
-                VerticalLayout {
-                    spacing: 4px;
-                    alignment: center;
-                    horizontal-stretch: 1;
+                // 品牌标识区（支持拖动窗口与双击最大化/还原）
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: 44px;
+                    background: transparent;
+
+                    WindowMoveArea {
+                        width: 100%;
+                        height: 100%;
+                        TouchArea {
+                            double-clicked => { root.maximized = !root.maximized; }
+                        }
+                    }
+
                     HorizontalLayout {
+                        padding-left: 2px;
+                        padding-top: 2px;
+                        padding-bottom: 4px;
                         spacing: 10px;
-                        Text {
-                            text: !root.target-ready ? "BetterMiPC" : (root.files-only ? "BetterMiPC · 离线文件" : "BetterMiPC · 本机安装");
-                            font-size: 16px;
-                            font-weight: 700;
-                            color: #f8fafc;
-                            vertical-alignment: center;
-                        }
-                        Rectangle {
-                            height: 22px;
-                            border-radius: 6px;
-                            background: #1e3a5f;
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                Text {
-                                    text: root.status-badge;
-                                    font-size: 11px;
-                                    color: #93c5fd;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                        if (root.micont-broken && !root.files-only): Rectangle {
-                            height: 22px;
-                            border-radius: 6px;
-                            background: #451a03;
-                            border-width: 1px;
-                            border-color: #d97706;
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 1; } }
-                            }
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                Text {
-                                    text: "⚠ 互联服务异常";
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    color: #fbbf24;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                    Text {
-                        text: "目标路径: " + root.target-dir;
-                        font-size: 11px;
-                        color: #94a3b8;
-                        overflow: elide;
-                    }
-                }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: center;
-                    PillButton {
-                        label: "选择目录";
-                        clicked => {
-                            if (!root.busy && !root.confirm-purge-open && !root.confirm-resident-open) {
-                                root.pick-dir();
-                            }
-                        }
-                    }
-                    PillButton {
-                        label: "刷新状态";
-                        clicked => {
-                            if (!root.busy && !root.confirm-purge-open && !root.confirm-resident-open) {
-                                root.refresh-status();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 导航 Tab + 快捷预设条
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: space-between;
-
-            HorizontalLayout {
-                spacing: 6px;
-                PillButton {
-                    label: "1. 界面精简";
-                    active: root.active-tab == 0;
-                    clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 0; } }
-                }
-                PillButton {
-                    label: root.files-only ? "2. 插件与文件" : "2. 后台服务与互联";
-                    active: root.active-tab == 1;
-                    clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 1; } }
-                }
-                PillButton {
-                    label: "3. 日志与保险箱";
-                    active: root.active-tab == 2;
-                    clicked => { root.active-tab = 2; }
-                }
-                PillButton {
-                    label: "4. 升级助手";
-                    active: root.active-tab == 3;
-                    fg: root.upgrade-required ? #fcd34d : #bae6fd;
-                    clicked => { if (!root.confirm-purge-open && !root.confirm-resident-open) { root.active-tab = 3; } }
-                }
-            }
-
-            if (!root.upgrade-required && root.active-tab != 3): HorizontalLayout {
-                spacing: 6px;
-                PillButton {
-                    label: "推荐移除";
-                    bg: #1e3a5f;
-                    fg: #bae6fd;
-                    clicked => { if (!root.busy) { root.preset-recommended(); } }
-                }
-                PillButton {
-                    label: "保守隐藏";
-                    clicked => { if (!root.busy) { root.preset-hide(); } }
-                }
-                PillButton {
-                    label: "全部保留";
-                    clicked => { if (!root.busy) { root.preset-keep(); } }
-                }
-            }
-        }
-
-        // 主内容区
-        Rectangle {
-            vertical-stretch: 1;
-            border-radius: 12px;
-            background: #141a25;
-            border-width: 1px;
-            border-color: #242e40;
-            clip: true;
-
-            // TAB 0: 13 处界面精简
-            if root.active-tab == 0: ScrollView {
-                width: 100%;
-                height: 100%;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-
-                    if root.choices-loaded: Rectangle {
-                        border-radius: 9px;
-                        background: (root.choices-guard-warning && !root.opt-lan-continuity-fix) ? #2b1a10 : #132233;
-                        border-width: 1px;
-                        border-color: (root.choices-guard-warning && !root.opt-lan-continuity-fix) ? #d97706 : #254b6e;
                         VerticalLayout {
-                            padding: 10px;
-                            spacing: 2px;
-                            Text {
-                                text: (root.choices-guard-warning && !root.opt-lan-continuity-fix)
-                                    ? "⚠ 已载入旧版选择（未应用）· 互联自愈当前为关闭，直接应用将移除现有登录守护"
-                                    : "● 已载入旧版选择（尚未应用）";
-                                font-size: 12px;
-                                font-weight: 700;
-                                color: (root.choices-guard-warning && !root.opt-lan-continuity-fix) ? #fbbf24 : #7dd3fc;
-                                wrap: word-wrap;
-                            }
-                            Text {
-                                text: (root.choices-guard-warning && !root.opt-lan-continuity-fix)
-                                    ? "如需保留已核实的登录守护，请先前往「2. 后台服务与互联」重新开启双层互联修复，并逐项复核界面与后台 B2 项。"
-                                    : "请逐项复核界面精简及「2. 后台服务与互联」中的 B2 移除项后再点击应用。";
-                                font-size: 11px;
-                                color: (root.choices-guard-warning && !root.opt-lan-continuity-fix) ? #fde68a : #94a3b8;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    Text {
-                        text: "主界面元素（隐藏 = A1 自适应重排，移除 = A2 源码/轮询剔除 + A1 重排）";
-                        font-size: 12px;
-                        font-weight: 600;
-                        color: #60a5fa;
-                    }
-
-                    OptionRow {
-                        title: "右上角「应用商店」按钮";
-                        desc: "移除模式同步停掉启动时的应用商店安装状态查询";
-                        value <=> root.ui-top-app-store;
-                    }
-                    OptionRow {
-                        title: "右上角「换机助手」按钮";
-                        desc: "自动隐藏孤立分割线；两者都关闭时自动收起右侧按钮栏";
-                        value <=> root.ui-top-migrate;
-                    }
-                    OptionRow {
-                        title: "左侧栏底部「反馈」导航";
-                        desc: "自动去掉「互联」下方悬空分割线，仅保留首页 / 工具 / 互联";
-                        value <=> root.ui-nav-feedback;
-                    }
-                    OptionRow {
-                        title: "首页左上「换机助手」轮播卡片";
-                        desc: "移除模式彻底停掉 5s 轮播定时器与激活时间查询";
-                        value <=> root.ui-home-banner;
-                    }
-                    OptionRow {
-                        title: "首页中上「垃圾清理 / 正在扫描」卡片";
-                        desc: "移除模式同步由 A3 阻断后台启动清理扫描与低空间提醒";
-                        value <=> root.ui-home-cleaner;
-                    }
-                    OptionRow {
-                        title: "首页左下「开机加速」卡片";
-                        desc: "移除模式彻底停掉开机加速扫描，底行自动重排为对称大卡片";
-                        value <=> root.ui-home-boot-boost;
-                    }
-                    OptionRow {
-                        title: "首页中下「驱动管理」卡片";
-                        desc: "移除模式彻底消除「从服务器获取信息失败」并停掉驱动订阅";
-                        value <=> root.ui-home-driver;
-                    }
-                    OptionRow {
-                        title: "首页电池卡片内「性能模式」四按钮区";
-                        desc: "保留顶部电量与渐变进度条，自动收紧为优雅紧凑的顶部状态横幅";
-                        value <=> root.ui-home-perf-mode;
-                    }
-                    OptionRow {
-                        title: "首页顶部「电池状态 / 电量进度」整张卡片（台式机适合移除）";
-                        desc: "默认保留（笔记本实用）；台式机常显示 255% 电量，隐藏/移除后底行「小米互传 + 妙享桌面」自动铺满全页";
-                        value <=> root.ui-home-battery;
-                    }
-
-                    Rectangle { height: 6px; }
-                    Text {
-                        text: "控制中心浮窗（A3 WPF BAML 折叠 + 窗口高度 568px → 468px 自动收紧）";
-                        font-size: 12px;
-                        font-weight: 600;
-                        color: #38bdf8;
-                    }
-
-                    OptionRow {
-                        title: "控制中心「电池性能模式」整个卡片";
-                        desc: "隐藏 = BAML 折叠 + 高度收紧不留黑边；移除 = 额外通过 IL 桩彻底停用性能模式初始化";
-                        value <=> root.ui-cc-perf-mode;
-                    }
-
-                    Rectangle { height: 6px; }
-                    Text {
-                        text: "工具页左侧导航入口（隐藏 = A1 隐藏并自动折叠空分组，移除 = A2 从工具页路由数组彻底剔除）";
-                        font-size: 12px;
-                        font-weight: 600;
-                        color: #a78bfa;
-                    }
-
-                    OptionRow {
-                        title: "工具页「屏幕与显示」入口";
-                        desc: "隐藏/移除工具页左侧的屏幕与显示入口，避免残留空白分组间距";
-                        value <=> root.ui-tool-display;
-                    }
-                    OptionRow {
-                        title: "工具页「电脑清理」入口";
-                        desc: "与开机加速同属一个分组；两者均关闭时自动折叠整个分组不留空行";
-                        value <=> root.ui-tool-cleaner;
-                    }
-                    OptionRow {
-                        title: "工具页「开机加速」入口";
-                        desc: "若上次停留在该页，进入工具页时自动切换至「设备互联」避免停在失效页";
-                        value <=> root.ui-tool-boot-boost;
-                    }
-                }
-            }
-
-            // TAB 1: B1 / B2 后台服务与插件
-            if root.active-tab == 1: ScrollView {
-                width: 100%;
-                height: 100%;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-
-                    // 绿色白名单锁定提示条
-                    Rectangle {
-                        height: 48px;
-                        border-radius: 9px;
-                        background: #0f2922;
-                        border-width: 1px;
-                        border-color: #15803d;
-                        VerticalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
+                            horizontal-stretch: 0;
                             alignment: center;
-                            spacing: 2px;
-                            Text {
-                                text: root.files-only ? "离线模式 · 以下选项只处理副本文件" : "核心互联保护名单";
-                                font-size: 12px;
-                                font-weight: 700;
-                                color: #4ade80;
-                            }
-                            Text {
-                                text: root.files-only ? "跳过进程、系统服务、计划任务、注册表和互联修复。B1 可以重命名插件，B2 可将文件移入保险箱。" : "妙享桌面 · 小米互传 · 跨端剪贴板（MiService / micont_service / XiaomiService / XiaomiHost / XiaomiClipboard 等）";
-                                font-size: 10.5px;
-                                color: #86efac;
-                                overflow: elide;
-                            }
+                            BrandMark { size: 34px; }
                         }
-                    }
 
-                    if (!root.files-only && root.upgrade-required): Rectangle {
-                        border-radius: 9px;
-                        background: #2b1a10;
-                        border-width: 1px;
-                        border-color: #d97706;
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            padding-top: 10px;
-                            padding-bottom: 10px;
-                            spacing: 12px;
-                            alignment: space-between;
-                            Text {
-                                text: "⚠ 检测到跨版本或来源待核验的共享保险箱。已暂停系统服务修改与自愈操作，请先在「4. 升级助手」检查并切换保险箱。";
-                                font-size: 11.5px;
-                                color: #fde68a;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-                            PillButton {
-                                label: "前往升级助手";
-                                bg: #b45309;
-                                fg: #ffffff;
-                                clicked => { if (!root.busy && !root.confirm-purge-open) { root.active-tab = 3; } }
-                            }
-                        }
-                    }
-
-                    // 核心互联服务 micont_service 体检与一键修复卡片
-                    if (!root.files-only && !root.upgrade-required): Rectangle {
-                        height: 58px;
-                        border-radius: 9px;
-                        background: root.micont-broken ? #2b1a10 : #132233;
-                        border-width: 1px;
-                        border-color: root.micont-broken ? #d97706 : #254b6e;
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            spacing: 12px;
-                            alignment: space-between;
-
-                            VerticalLayout {
-                                alignment: center;
-                                spacing: 3px;
-                                horizontal-stretch: 1;
-                                Text {
-                                    text: root.micont-broken ? "⚠ 核心互联服务体检 (micont_service)" : "● 核心互联服务体检 (micont_service)";
-                                    font-size: 12.5px;
-                                    font-weight: 700;
-                                    color: root.micont-broken ? #fbbf24 : #7dd3fc;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: root.micont-status-text;
-                                    font-size: 11px;
-                                    color: root.micont-broken ? #fde68a : #94a3b8;
-                                    overflow: elide;
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                PillButton {
-                                    label: root.micont-broken ? "一键修复互联服务" : (root.micont-optimal ? "重新校验修复" : "优化延迟与依赖");
-                                    bg: root.micont-broken ? #b45309 : #1e3a5f;
-                                    fg: root.micont-broken ? #ffffff : #bae6fd;
-                                    clicked => { if (!root.busy && !root.files-only) { root.repair-micont-clicked(); } }
-                                }
-                            }
-                        }
-                    }
-
-                    // 双层局域网互联自愈诊断与快捷控制条
-                    if (!root.files-only && !root.upgrade-required): Rectangle {
-                        height: 46px;
-                        border-radius: 9px;
-                        background: root.continuity-warning ? #2b1e10 : #161e2e;
-                        border-width: 1px;
-                        border-color: root.continuity-warning ? #d97706 : #273144;
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            spacing: 10px;
-                            alignment: space-between;
-                            Text {
-                                text: "双层互联自愈状态: " + root.continuity-status;
-                                font-size: 11px;
-                                color: root.continuity-warning ? #fbbf24 : #93c5fd;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: center;
-                                PillButton {
-                                    label: "启用双层自愈";
-                                    bg: #1e3a5f;
-                                    fg: #bae6fd;
-                                    clicked => { if (!root.busy && !root.files-only) { root.continuity-apply-clicked(); } }
-                                }
-                                PillButton {
-                                    label: "撤销自愈";
-                                    bg: #263145;
-                                    fg: #cbd5e1;
-                                    clicked => { if (!root.busy && !root.files-only) { root.continuity-revert-clicked(); } }
-                                }
-                            }
-                        }
-                    }
-
-                    if (!root.files-only): BooleanOptionRow {
-                        title: "随应用启用双层局域网互联修复（防开机/锁屏失联）";
-                        desc: "协同服务 delayed-auto 依赖链 + 登录桌面 15s 自动自检恢复任务（不复活已禁用服务）";
-                        value <=> root.opt-lan-continuity-fix;
-                    }
-
-                    if (!root.files-only && !root.upgrade-required && root.resident-warning != ""): Rectangle {
-                        border-radius: 9px;
-                        background: #2b1a10;
-                        border-width: 1px;
-                        border-color: #d97706;
                         VerticalLayout {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            padding-top: 9px;
-                            padding-bottom: 9px;
+                            alignment: center;
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+
                             Text {
-                                text: root.resident-warning;
-                                font-size: 11.5px;
-                                color: #fde68a;
-                                wrap: word-wrap;
+                                text: "BetterMiPC";
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: GlassTheme.ink-primary;
+                                overflow: elide;
+                            }
+
+                            HorizontalLayout {
+                                alignment: start;
+                                Rectangle {
+                                    height: 18px;
+                                    border-radius: 6px;
+                                    background: GlassTheme.accent-soft;
+                                    border-width: 1px;
+                                    border-color: GlassTheme.accent-soft-border;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text {
+                                            text: "v1.0.7";
+                                            font-size: 9.5px;
+                                            font-weight: 700;
+                                            color: GlassTheme.accent-deep;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
-
-                    OptionRow {
-                        title: "垃圾清理 & 开机加速插件套件";
-                        desc: "Plugins 下的 PluginJunkCleaner / CleanerEngine / PluginSystemBoost / bootacc";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-cleaner-boost;
-                    }
-                    OptionRow {
-                        title: "网络防护内核驱动 (netfilter2)";
-                        desc: root.files-only ? "PluginNetProtect.dll / Plugins\\netfilter2" : "netfilter2 服务与插件文件（保留驱动包）";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-net-protect;
-                    }
-                    OptionRow {
-                        title: "小米应用商店 / 腾讯应用宝 / 换机助手";
-                        desc: "XaAppStore.exe / PcyybAssistant.exe / AndrowsInstaller.exe / MiMigrateCSharp.dll";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-app-store;
-                    }
-                    OptionRow {
-                        title: "辅助修复插件与开机宿主计划任务";
-                        desc: root.files-only ? "PluginAppRepair / AppRecovery / ECLog" : "\\XiaomiPCHostTask 计划任务 + PluginAppRepair / AppRecovery / ECLog";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-aux-plugins;
-                    }
-                    OptionRow {
-                        title: "音频流转 / 妙播服务";
-                        desc: "MiPlayCastService / MAFSvr / MiPCAudio.exe 及虚拟音频驱动（保留静态导入 DLL）";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-audio-cast;
-                    }
-                    OptionRow {
-                        title: "跨设备虚拟相机与远程串流服务";
-                        desc: "MiDistributedCameraBroker / mistreamservice.exe 及虚拟相机驱动";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-camera-stream;
-                    }
-                    OptionRow {
-                        title: "应用接力与分布式文件虚拟盘 / SMB 共享";
-                        desc: "handoff_service (handoff_svc.exe) / dist_service / DistributedService / SambaServer（保留核心互联 SDK）";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-dist-handoff;
-                    }
-                    OptionRow {
-                        title: "桌面快捷键 / 亮度音量 OSD 提示（默认 B2 移除）";
-                        desc: "B2 同时移除「工具 → OSD 设置」及其通知开关逻辑，B1 保留设置页";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-osd;
-                    }
-                    OptionRow {
-                        title: "防复活与去自动更新 (A3 + FixServiceTool)";
-                        desc: "A3 IL 阻断自动更新覆盖补丁 + 拦截/移除 FixServiceTool 自检重装";
-                        opt1: "B1 禁用";
-                        opt2: "B2 移除";
-                        value <=> root.svc-anti-resurrect;
-                    }
-                    OptionRow {
-                        title: "当前版本安装包清理";
-                        desc: "B2 可移出 MiService2_Setup.exe 和运行库安装包。旧版本目录需在命令行单独选择。";
-                        opt1: "B1 跳过";
-                        opt2: "B2 清理";
-                        value <=> root.svc-disk-cleanup;
                     }
                 }
-            }
 
-            if root.active-tab == 3: VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 12px;
+                // 细微玻璃光带分割线
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: 1px;
+                    background: GlassTheme.divider;
+                }
+
+                // 导航列表（带平滑浮动玻璃选中滑块，5 项适配 740×620 / 960×720）
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: 225px;
+                    background: transparent;
+
+                    // 浮动暗色液态玻璃选中指示胶囊（41px 项高 + 5px 间距 = 46px 步距）
+                    Rectangle {
+                        x: 0px;
+                        y: root.nav-clamped * 46px;
+                        width: parent.width;
+                        height: 41px;
+                        background: transparent;
+
+                        animate y { duration: 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+                        Image {
+                            x: -6px;
+                            y: -4px;
+                            width: parent.width + 12px;
+                            height: parent.height + 12px;
+                            source: GlassTheme.pill-nav-active;
+                            image-fit: fill;
+                        }
+
+                        // 左侧高亮光柱指示条
+                        Rectangle {
+                            x: 3px;
+                            y: 11px;
+                            width: 3px;
+                            height: 19px;
+                            border-radius: 1.5px;
+                            background: GlassTheme.accent;
+                        }
+                    }
+
                     VerticalLayout {
                         spacing: 5px;
-                        horizontal-stretch: 1;
-                        Text {
-                            text: "管家升级    6.0.0.39   →   6.0.2.30";
-                            font-size: 16px;
-                            font-weight: 600;
-                            color: #f1f5f9;
+
+                        NavRailItem {
+                            icon: "layout";
+                            label: "界面精简";
+                            badge: "13";
+                            active: root.active-tab == 0;
+                            locked: root.modal-open;
+                            clicked => { if (!root.modal-open) { root.active-tab = 0; } }
                         }
-                        Text {
-                            text: root.upgrade-required ? "检测到旧版或待核验保险箱。先检查，再确认切换方式。" : "升级前保存快照并还原。安装新版后重新选目录，检查并载入选择。";
-                            font-size: 12px;
-                            color: root.upgrade-required ? #fbbf24 : #9fb3cd;
-                            wrap: word-wrap;
+
+                        NavRailItem {
+                            icon: "layers";
+                            label: "后台与互联";
+                            badge: "10";
+                            active: root.active-tab == 1;
+                            alert: root.micont-broken && !root.files-only;
+                            locked: root.modal-open;
+                            clicked => { if (!root.modal-open) { root.active-tab = 1; } }
                         }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: center;
-                        if root.upgrade-report != "" && !root.busy: PillButton {
-                            label: root.upgrade-copied ? "已复制" : "复制报告";
-                            clicked => { root.copy-upgrade-report(); }
+
+                        NavRailItem {
+                            icon: "archive";
+                            label: "日志与保险箱";
+                            badge: root.vaulted-items-count > 0 ? "" + root.vaulted-items-count : "";
+                            active: root.active-tab == 2;
+                            alert: root.vault-warning != "";
+                            locked: false;
+                            clicked => { root.active-tab = 2; }
                         }
-                        if root.target-ready && !root.busy: PillButton {
-                            label: root.upgrade-report == "" ? "开始检查" : "重新检查";
-                            bg: #1e3a5f;
-                            fg: #bae6fd;
-                            clicked => { root.check-upgrade(); }
+
+                        NavRailItem {
+                            icon: "upgrade";
+                            label: "升级助手";
+                            active: root.active-tab == 3;
+                            alert: root.upgrade-required;
+                            locked: root.modal-open;
+                            clicked => { if (!root.modal-open) { root.active-tab = 3; } }
+                        }
+
+                        NavRailItem {
+                            icon: "gauge";
+                            label: "后台优化";
+                            badge: "7";
+                            active: root.active-tab == 4;
+                            locked: root.modal-open;
+                            clicked => { if (!root.modal-open) { root.active-tab = 4; } }
                         }
                     }
                 }
+
+                // 弹性空白区（集中全部多余垂直留白，空白处亦支持平滑拖动窗口）
                 Rectangle {
                     vertical-stretch: 1;
-                    border-radius: 8px;
-                    background: #0b1019;
-                    border-width: 1px;
-                    border-color: root.upgrade-blocked ? #854d0e : #253247;
-                    ScrollView {
+                    min-height: 8px;
+                    background: transparent;
+
+                    WindowMoveArea {
                         width: 100%;
                         height: 100%;
-                        VerticalLayout {
-                            padding: 14px;
+                    }
+                }
+
+                // 左侧底部环境与模式状态玻璃小卡（严格限制为自然内容高度）
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: sidebar-status-inner.preferred-height;
+                    border-radius: 14px;
+                    background: GlassTheme.sub-card-bg;
+                    border-width: 1px;
+                    border-color: GlassTheme.glass-rim-soft;
+
+                    sidebar-status-inner := VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        // 运行范围指示
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background:
+                                        !root.target-ready ? GlassTheme.ink-muted :
+                                        root.files-only ? GlassTheme.accent :
+                                        GlassTheme.success-dot;
+                                }
+                            }
                             Text {
-                                text: root.upgrade-report == "" ?
-                                    "检查只读取当前目录和备份。本机模式还会核对服务、计划任务与登录守护。\n\n升级前  ·  保存快照后，在「日志与保险箱」执行还原。确认还原完成，再自行安装新版。\n\n覆盖后  ·  保留旧保险箱，核对新版原件，按版本分别保存备份；如有已核实的旧 B1 残留可一并确认解除。\n\n恢复选择  ·  仅载入界面和后台选项。请复核 B2 移除项与互联自愈开关，再决定是否应用。"
-                                    : root.upgrade-report;
-                                font-size: 13px;
-                                color: root.upgrade-blocked ? #fde68a : #cbd5e1;
-                                wrap: char-wrap;
+                                text: !root.target-ready ? "未选择目标目录" : (root.files-only ? "离线副本模式" : "本机系统模式");
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: GlassTheme.ink-primary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        // 保险箱 / 升级状态摘要
+                        Text {
+                            text: root.upgrade-required
+                                ? "跨版本隔离中 · 需先检查"
+                                : "保险箱已存 " + root.vaulted-items-count + " 项备份";
+                            font-size: 10.5px;
+                            color: root.upgrade-required ? GlassTheme.warning-title : GlassTheme.ink-secondary;
+                            wrap: word-wrap;
+                        }
+
+                        // 互联状态快捷状态行（本机模式可见）
+                        if (root.target-ready && !root.files-only): Rectangle {
+                            height: 24px;
+                            border-radius: 8px;
+                            background: root.micont-broken ? GlassTheme.warning-bg : GlassTheme.success-bg;
+                            border-width: 1px;
+                            border-color: root.micont-broken ? GlassTheme.warning-border : GlassTheme.success-border;
+
+                            TouchArea {
+                                mouse-cursor: root.modal-open ? default : pointer;
+                                clicked => { if (!root.modal-open) { root.active-tab = 1; } }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                spacing: 5px;
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    LinearIcon {
+                                        name: root.micont-broken ? "alert" : "shield";
+                                        size: 12px;
+                                        tint: root.micont-broken ? GlassTheme.warning-title : GlassTheme.success-title;
+                                    }
+                                }
+                                Text {
+                                    text: root.micont-broken ? "互联异常 · 去修复" : (root.micont-optimal ? "核心互联已优化" : "核心互联受保护");
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: root.micont-broken ? GlassTheme.warning-title : GlassTheme.success-title;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 离散适配版本说明
+                        Rectangle {
+                            height: 1px;
+                            background: GlassTheme.divider;
+                        }
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "适配版本";
+                                font-size: 9.5px;
+                                color: GlassTheme.ink-muted;
+                            }
+                            Text {
+                                text: "6.0.0.39 · 6.0.2.30 · 6.0.2.47";
+                                font-size: 9.5px;
+                                font-weight: 600;
+                                color: GlassTheme.ink-secondary;
+                                overflow: elide;
                             }
                         }
                     }
                 }
-                if root.upgrade-token != "" && root.upgrade-action > 0 && !root.busy: HorizontalLayout {
-                    spacing: 12px;
-                    Text {
-                        text: root.upgrade-action == 1 ? "仅保存快照。还原和安装需另行操作。" :
-                              root.upgrade-action == 2 ? "旧版已完整还原，将直接启用新版独立保险箱。" :
-                              root.upgrade-action == 4 ? "将先归档旧保险箱，再仅解除已核实的旧 B1 拦截/禁用态后启用新版保险箱。" :
-                              "旧保险箱原地保留，切换不会直接应用精简。";
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        color: root.upgrade-action == 4 ? #fcd34d : #a7bdde;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    PillButton {
-                        label: root.upgrade-action == 1 ? "确认保存升级前快照" :
-                               root.upgrade-action == 2 ? "确认启用新版保险箱" :
-                               root.upgrade-action == 4 ? "确认清理旧 B1 残留并切换" :
-                               "确认归档并启用新版保险箱";
-                        bg: root.upgrade-action == 4 ? #b45309 : #263145;
-                        fg: root.upgrade-action == 4 ? #ffffff : #e2e8f0;
-                        active: root.upgrade-action != 4;
-                        clicked => { root.confirm-upgrade(); }
+            }
+        }
+
+        // ============================================================
+        // 右侧主工作区列（一体化顶区 + 预设条 + 玻璃舞台 + 底部操作栏）
+        // ============================================================
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 10px;
+
+            // 1. 一体化顶部上下文玻璃栏（无额外标题栏：右上集成三窗体控件 + 空白处拖动/双击最大化）
+            GlassShell {
+                min-height: 76px;
+
+                // 底层拖动与双击最大化/还原热区（所有可点击按钮与徽章位于其上，互不干扰）
+                WindowMoveArea {
+                    width: 100%;
+                    height: 100%;
+                    TouchArea {
+                        double-clicked => { root.maximized = !root.maximized; }
                     }
                 }
-                if root.upgrade-profiles.length > 0 && !root.busy: HorizontalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: (root.upgrade-index + 1) + "/" + root.upgrade-profiles.length + "    " + root.upgrade-profiles[root.upgrade-index].label;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        font-size: 12px;
-                        color: #a7bdde;
-                        overflow: elide;
+
+                VerticalLayout {
+                    padding-left: 15px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 9px;
+                    spacing: 7px;
+
+                    // 第一行：页面标题 + 状态徽章 + 空白拖动区 + 右上三窗口控件占位
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 8px;
+
+                        Text {
+                            text:
+                                root.active-tab == 0 ? "界面精简" :
+                                root.active-tab == 1 ? "后台与互联" :
+                                root.active-tab == 2 ? "日志与保险箱" :
+                                root.active-tab == 3 ? "升级助手" :
+                                "后台优化";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: GlassTheme.ink-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+
+                        Rectangle {
+                            height: 28px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 24px;
+                                        min-width: 0px;
+                                        border-radius: 12px;
+                                        border-width: 1px;
+                                        background:
+                                            !root.target-ready ? GlassTheme.neutral-bg :
+                                            root.upgrade-required ? GlassTheme.warning-bg :
+                                            GlassTheme.info-bg;
+                                        border-color:
+                                            !root.target-ready ? GlassTheme.neutral-border :
+                                            root.upgrade-required ? GlassTheme.warning-border :
+                                            GlassTheme.info-border;
+
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            spacing: 5px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 0;
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 6px;
+                                                    height: 6px;
+                                                    border-radius: 3px;
+                                                    background:
+                                                        !root.target-ready ? GlassTheme.ink-muted :
+                                                        root.upgrade-required ? GlassTheme.warning-dot :
+                                                        GlassTheme.accent;
+                                                }
+                                            }
+                                            Text {
+                                                text: root.status-badge;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color:
+                                                    !root.target-ready ? GlassTheme.ink-secondary :
+                                                    root.upgrade-required ? GlassTheme.warning-title :
+                                                    GlassTheme.info-title;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (root.micont-broken && !root.files-only): VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    GlassBadge {
+                                        text: "互联异常";
+                                        min-width: 76px;
+                                        tone: "warning";
+                                        show-dot: true;
+                                        clickable: !root.modal-open;
+                                        clicked => { if (!root.modal-open) { root.active-tab = 1; } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 为顶层悬浮三窗口控件预留精确右上方空间（100px 控件 + 4px 缓冲）
+                        Rectangle {
+                            width: 104px;
+                            height: 28px;
+                            horizontal-stretch: 0;
+                            background: transparent;
+                        }
                     }
-                    if root.upgrade-profiles.length > 1: PillButton {
-                        label: "切换快照";
-                        clicked => { root.upgrade-index = root.upgrade-index + 1 < root.upgrade-profiles.length ? root.upgrade-index + 1 : 0; }
-                    }
-                    PillButton {
-                        label: "载入选择并复核";
-                        active: true;
-                        clicked => { root.load-snapshot(root.upgrade-profiles[root.upgrade-index].key); }
+
+                    // 第二行：目标路径（左侧自动省略） + 选择目录 / 刷新状态（右侧垂直居中并紧贴右沿）
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 6px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                LinearIcon {
+                                    name: "folder";
+                                    size: 13px;
+                                    tint: GlassTheme.ink-muted;
+                                }
+                            }
+
+                            Text {
+                                text: "目标路径: " + root.target-dir;
+                                font-size: 11px;
+                                color: GlassTheme.ink-secondary;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+
+                            HorizontalLayout {
+                                spacing: 7px;
+
+                                GlassButton {
+                                    label: "选择目录";
+                                    icon: "folder";
+                                    variant: "glass";
+                                    compact: true;
+                                    disabled: root.busy || root.modal-open;
+                                    clicked => {
+                                        if (!root.busy && !root.modal-open) {
+                                            root.prev-osd-mode-before-quiet = 0;
+                                            root.pick-dir();
+                                        }
+                                    }
+                                }
+
+                                GlassButton {
+                                    label: "刷新状态";
+                                    icon: "refresh";
+                                    variant: "glass";
+                                    compact: true;
+                                    disabled: root.busy || root.modal-open;
+                                    clicked => {
+                                        if (!root.busy && !root.modal-open) {
+                                            root.prev-osd-mode-before-quiet = 0;
+                                            root.refresh-status();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // TAB 2: 操作日志与保险箱管理
-            if root.active-tab == 2: VerticalLayout {
-                padding: 14px;
-                spacing: 10px;
+            // 2. 快捷预设玻璃条（仅界面/后台/日志页显示；不静默改动独立 AI 或远程桌面）
+            if (!root.upgrade-required && root.active-tab != 3 && root.active-tab != 4): GlassCard {
+                height: 44px;
 
                 HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: root.confirm-purge-open ? "清空预览 · 请核对下方来源版本、保险箱路径和清单" : (root.confirm-resident-open ? "驻留进程确认 · 建议先从托盘退出小米电脑管家后再执行 B2 服务移除" : "执行日志 · 保险箱记录 " + root.vaulted-items-count + " 项文件或目录");
-                        font-size: 12px;
-                        color: #94a3b8;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                    if (!root.confirm-purge-open && !root.confirm-resident-open && root.target-ready && !root.upgrade-required): PillButton {
-                        label: "预览清空保险箱";
-                        bg: #451a24;
-                        fg: #fda4af;
-                        clicked => {
-                            if (!root.busy) {
-                                root.purge-vault-clicked();
-                            }
-                        }
-                    }
-                }
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 10px;
 
-                if root.confirm-resident-open: Rectangle {
-                    border-radius: 8px;
-                    background: #2b1a10;
-                    border-width: 1px;
-                    border-color: #d97706;
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 8px;
-                        Text {
-                            text: "⚠ 检测到管家托盘/互联宿主仍在后台运行，直接执行 B2 移除服务易触发待删锁定（DeleteFlag=1）。建议先从系统托盘彻底退出后重试。";
-                            font-size: 11.5px;
-                            color: #fde68a;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: end;
-                            PillButton {
-                                label: "取消（先从托盘退出）";
-                                bg: #334155;
-                                fg: #e2e8f0;
-                                clicked => { root.cancel-resident-apply(); }
-                            }
-                            PillButton {
-                                label: "直接继续";
-                                bg: #263145;
-                                fg: #cbd5e1;
-                                clicked => {
-                                    if (!root.busy) {
-                                        root.apply-keep-resident();
-                                    }
-                                }
-                            }
-                            PillButton {
-                                label: "结束后台进程并继续";
-                                bg: #b45309;
-                                fg: #ffffff;
-                                clicked => {
-                                    if (!root.busy) {
-                                        root.apply-kill-resident();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if root.confirm-purge-open: Rectangle {
-                    border-radius: 8px;
-                    background: #2b121b;
-                    border-width: 1px;
-                    border-color: #be123c;
                     HorizontalLayout {
-                        padding: 10px;
-                        spacing: 10px;
-                        alignment: space-between;
-                        Text {
-                            text: "⚠ 将永久删除下方列出的备份，无法再从本地还原。";
-                            font-size: 11.5px;
-                            color: #fecdd3;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
+                        spacing: 7px;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
                             alignment: center;
-                            PillButton {
-                                label: "取消";
-                                bg: #334155;
-                                fg: #e2e8f0;
-                                clicked => { root.cancel-purge-vault(); }
+                            LinearIcon {
+                                name: "sliders";
+                                size: 15px;
+                                tint: GlassTheme.accent;
                             }
-                            PillButton {
-                                label: "确认永久清空";
-                                bg: #be123c;
-                                fg: #ffffff;
-                                clicked => {
-                                    if (!root.busy) {
-                                        root.confirm-purge-vault();
-                                    }
-                                }
+                        }
+
+                        Text {
+                            text: "快捷预设";
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: GlassTheme.ink-primary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+
+                        Text {
+                            text: "推荐和保守预设沿用 AI 与远程桌面的选择";
+                            font-size: 11px;
+                            color: GlassTheme.ink-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 7px;
+
+                            GlassButton {
+                                label: "推荐移除";
+                                variant: "primary";
+                                compact: true;
+                                disabled: root.busy || root.modal-open || root.partial-recovery-ready;
+                                clicked => { if (!root.busy && !root.modal-open && !root.partial-recovery-ready) { root.preset-recommended(); } }
+                            }
+
+                            GlassButton {
+                                label: "保守隐藏";
+                                variant: "glass";
+                                compact: true;
+                                disabled: root.busy || root.modal-open || root.partial-recovery-ready;
+                                clicked => { if (!root.busy && !root.modal-open && !root.partial-recovery-ready) { root.preset-hide(); } }
+                            }
+
+                            GlassButton {
+                                label: "全部保留";
+                                variant: "glass";
+                                compact: true;
+                                disabled: root.busy || root.modal-open || root.partial-recovery-ready;
+                                clicked => { if (!root.busy && !root.modal-open && !root.partial-recovery-ready) { root.preset-keep(); } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. 主工作台分层暗色磨砂玻璃内容区
+            GlassShell {
+                vertical-stretch: 1;
+                min-height: 0px;
+
+                // ======================================================
+                // TAB 0: 13 处界面精简
+                // ======================================================
+                if root.active-tab == 0: GlassScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-padding: 13px;
+
+                    if root.choices-loaded: GlassBanner {
+                        tone: (root.choices-guard-warning && !root.opt-lan-continuity-fix) ? "warning" : "info";
+                        icon: (root.choices-guard-warning && !root.opt-lan-continuity-fix) ? "alert" : "info";
+                        title: (root.choices-guard-warning && !root.opt-lan-continuity-fix)
+                            ? "已载入旧版选择（未应用）· 互联自愈当前为关闭，直接应用将移除现有登录守护"
+                            : "已载入旧版选择（尚未应用）";
+                        body: (root.choices-guard-warning && !root.opt-lan-continuity-fix)
+                            ? "如需保留已核实的登录守护，请先前往「后台与互联」重新开启双层互联修复，并逐项复核界面与后台 B2 项。"
+                            : "请逐项复核界面精简及「后台与互联」中的 B2 移除项后再点击应用。";
+                    }
+
+                    // 分组 1：主界面元素 (9 项)
+                    SectionHeader {
+                        title: "主界面元素";
+                        count: "9 项";
+                        subtitle: "隐藏 = A1 自适应重排 · 移除 = A2 源码与轮询剔除";
+                    }
+
+                    GlassCard {
+                        VerticalLayout {
+                            padding-top: 3px;
+                            padding-bottom: 3px;
+
+                            SettingOptionRow {
+                                title: "右上角「应用商店」按钮";
+                                desc: "移除模式同步停掉启动时的应用商店安装状态查询";
+                                value <=> root.ui-top-app-store;
+                            }
+                            SettingOptionRow {
+                                title: "右上角「换机助手」按钮";
+                                desc: "自动隐藏孤立分割线；两者都关闭时自动收起右侧按钮栏";
+                                value <=> root.ui-top-migrate;
+                            }
+                            SettingOptionRow {
+                                title: "左侧栏底部「反馈」导航";
+                                desc: "自动去掉「互联」下方悬空分割线，仅保留首页 / 工具 / 互联";
+                                value <=> root.ui-nav-feedback;
+                            }
+                            SettingOptionRow {
+                                title: "首页左上「换机助手」轮播卡片";
+                                desc: "移除模式彻底停掉 5s 轮播定时器与激活时间查询";
+                                value <=> root.ui-home-banner;
+                            }
+                            SettingOptionRow {
+                                title: "首页中上「垃圾清理 / 正在扫描」卡片";
+                                desc: "移除模式同步由 A3 阻断后台启动清理扫描与低空间提醒";
+                                value <=> root.ui-home-cleaner;
+                            }
+                            SettingOptionRow {
+                                title: "首页左下「开机加速」卡片";
+                                desc: "移除模式彻底停掉开机加速扫描，底行自动重排为对称大卡片";
+                                value <=> root.ui-home-boot-boost;
+                            }
+                            SettingOptionRow {
+                                title: "首页中下「驱动管理」卡片";
+                                desc: "移除模式彻底消除「从服务器获取信息失败」并停掉驱动订阅";
+                                value <=> root.ui-home-driver;
+                            }
+                            SettingOptionRow {
+                                title: "首页电池卡片内「性能模式」四按钮区";
+                                desc: "保留顶部电量与渐变进度条，自动收紧为优雅紧凑的顶部状态横幅";
+                                value <=> root.ui-home-perf-mode;
+                            }
+                            SettingOptionRow {
+                                title: "首页顶部「电池状态 / 电量进度」整张卡片";
+                                tag: "台式机适合移除";
+                                desc: "默认保留（笔记本实用）；台式机常显示 255% 电量，隐藏/移除后底行「小米互传 + 妙享桌面」自动铺满全页";
+                                show-divider: false;
+                                value <=> root.ui-home-battery;
+                            }
+                        }
+                    }
+
+                    // 分组 2：控制中心浮窗 (1 项)
+                    SectionHeader {
+                        title: "控制中心浮窗";
+                        count: "1 项";
+                        subtitle: "A3 WPF BAML 折叠 · 高度 568px → 468px 自动收紧";
+                    }
+
+                    GlassCard {
+                        VerticalLayout {
+                            padding-top: 3px;
+                            padding-bottom: 3px;
+
+                            SettingOptionRow {
+                                title: "控制中心「电池性能模式」整个卡片";
+                                desc: "隐藏 = BAML 折叠 + 高度收紧不留黑边；移除 = 额外通过 IL 桩彻底停用性能模式初始化";
+                                show-divider: false;
+                                value <=> root.ui-cc-perf-mode;
+                            }
+                        }
+                    }
+
+                    // 分组 3：工具页左侧导航入口 (3 项)
+                    SectionHeader {
+                        title: "工具页左侧导航入口";
+                        count: "3 项";
+                        subtitle: "隐藏 = A1 折叠空分组 · 移除 = A2 路由数组彻底剔除";
+                    }
+
+                    GlassCard {
+                        VerticalLayout {
+                            padding-top: 3px;
+                            padding-bottom: 3px;
+
+                            SettingOptionRow {
+                                title: "工具页「屏幕与显示」入口";
+                                desc: "隐藏/移除工具页左侧的屏幕与显示入口，避免残留空白分组间距";
+                                value <=> root.ui-tool-display;
+                            }
+                            SettingOptionRow {
+                                title: "工具页「电脑清理」入口";
+                                desc: "与开机加速同属一个分组；两者均关闭时自动折叠整个分组不留空行";
+                                value <=> root.ui-tool-cleaner;
+                            }
+                            SettingOptionRow {
+                                title: "工具页「开机加速」入口";
+                                desc: "若上次停留在该页，进入工具页时自动切换至「设备互联」避免停在失效页";
+                                show-divider: false;
+                                value <=> root.ui-tool-boot-boost;
                             }
                         }
                     }
                 }
 
-                Rectangle {
-                    vertical-stretch: 1;
-                    border-radius: 8px;
-                    background: #0b0f17;
-                    border-width: 1px;
-                    border-color: #1f2937;
-                    ScrollView {
-                        width: 100%;
-                        height: 100%;
+                // ======================================================
+                // TAB 1: B1 / B2 后台服务、插件与核心互联
+                // ======================================================
+                if root.active-tab == 1: GlassScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-padding: 13px;
+
+                    // 核心互联白名单 / 离线模式说明卡
+                    GlassBanner {
+                        tone: root.files-only ? "info" : "success";
+                        icon: root.files-only ? "info" : "shield";
+                        title: root.files-only ? "离线副本模式 · 仅处理目标副本中的插件与文件" : "核心互联白名单保护";
+                        body: root.files-only
+                            ? "跳过进程、系统服务、计划任务、注册表与互联修复。B1 重命名插件文件，B2 将文件移入目标目录保险箱。"
+                            : "妙享桌面 · 小米互传 · 跨端剪贴板（MiService / micont_service / XiaomiService / XiaomiHost / XiaomiClipboard 等）默认排除在清理列表之外，精简流程不会主动禁用或移除。";
+                    }
+
+                    // 跨版本升级锁定警告横幅
+                    if (!root.files-only && root.upgrade-required): GlassBanner {
+                        tone: "warning";
+                        icon: "alert";
+                        title: "检测到跨版本或来源待核验的共享保险箱";
+                        body: "已暂停系统服务修改与自愈操作，请先在「升级助手」核验并切换至新版独立保险箱。";
+
                         VerticalLayout {
-                            padding: 12px;
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            GlassButton {
+                                label: "前往升级助手";
+                                variant: "amber";
+                                compact: true;
+                                disabled: root.busy || root.modal-open;
+                                clicked => { if (!root.busy && !root.modal-open) { root.active-tab = 3; } }
+                            }
+                        }
+                    }
+
+                    // 驻留进程警告提示条
+                    if (!root.files-only && !root.upgrade-required && root.resident-warning != ""): GlassBanner {
+                        tone: "warning";
+                        icon: "alert";
+                        title: "目标目录仍有后台或托盘进程驻留";
+                        body: root.resident-warning;
+                    }
+
+                    // 本机核心互联体检与双层自愈卡片组
+                    if (!root.files-only): SectionHeader {
+                        title: "核心互联体检与双层自愈";
+                        subtitle: "保障开机、锁屏与网络切换后互联稳定在线";
+                    }
+
+                    if (!root.files-only): GlassCard {
+                        VerticalLayout {
+                            padding-top: 3px;
+                            padding-bottom: 3px;
+
+                            // micont_service 体检与修复
+                            if (!root.upgrade-required): Rectangle {
+                                min-height: 58px;
+                                background: root.micont-broken ? rgba(214, 134, 18, 0.13) : transparent;
+                                border-radius: 10px;
+
+                                VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        padding-top: 10px;
+                                        padding-bottom: 10px;
+                                        spacing: 10px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 0;
+                                            alignment: center;
+                                            LinearIcon {
+                                                name: root.micont-broken ? "alert" : "link";
+                                                size: 17px;
+                                                tint: root.micont-broken ? GlassTheme.warning-title : (root.micont-optimal ? GlassTheme.success-title : GlassTheme.accent);
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            spacing: 3px;
+
+                                            Text {
+                                                text: "核心互联服务体检 (micont_service)";
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                color: root.micont-broken ? GlassTheme.warning-title : GlassTheme.ink-primary;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: root.micont-status-text;
+                                                font-size: 11px;
+                                                color: root.micont-broken ? GlassTheme.warning-body : GlassTheme.ink-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 0;
+                                            alignment: center;
+                                            GlassButton {
+                                                label: root.micont-broken ? "一键修复互联服务" : (root.micont-optimal ? "重新校验修复" : "优化延迟与依赖");
+                                                variant: root.micont-broken ? "amber" : "glass";
+                                                compact: true;
+                                                disabled: root.busy || root.files-only;
+                                                clicked => { if (!root.busy && !root.files-only) { root.repair-micont-clicked(); } }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: transparent;
+                                        Rectangle {
+                                            x: 14px;
+                                            width: max(0px, parent.width - 28px);
+                                            height: 1px;
+                                            background: GlassTheme.divider;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 双层局域网互联自愈状态与快捷控制
+                            if (!root.upgrade-required): Rectangle {
+                                min-height: 54px;
+                                background: root.continuity-warning ? rgba(214, 134, 18, 0.11) : transparent;
+                                border-radius: 10px;
+
+                                VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        padding-top: 9px;
+                                        padding-bottom: 9px;
+                                        spacing: 10px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: "双层互联自愈状态";
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: root.continuity-warning ? GlassTheme.warning-title : GlassTheme.ink-primary;
+                                            }
+                                            Text {
+                                                text: root.continuity-status;
+                                                font-size: 11px;
+                                                color: root.continuity-warning ? GlassTheme.warning-body : GlassTheme.ink-secondary;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 0;
+                                            alignment: center;
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+
+                                                GlassButton {
+                                                    label: "启用双层自愈";
+                                                    variant: "glass";
+                                                    compact: true;
+                                                    disabled: root.busy || root.files-only;
+                                                    clicked => { if (!root.busy && !root.files-only) { root.continuity-apply-clicked(); } }
+                                                }
+
+                                                GlassButton {
+                                                    label: "撤销自愈";
+                                                    variant: "ghost";
+                                                    compact: true;
+                                                    disabled: root.busy || root.files-only;
+                                                    clicked => { if (!root.busy && !root.files-only) { root.continuity-revert-clicked(); } }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: transparent;
+                                        Rectangle {
+                                            x: 14px;
+                                            width: max(0px, parent.width - 28px);
+                                            height: 1px;
+                                            background: GlassTheme.divider;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 随应用启用的双层修复开关
+                            BooleanSettingRow {
+                                title: "随应用启用双层局域网互联修复（防开机/锁屏失联）";
+                                desc: "协同服务 delayed-auto 依赖链 + 登录桌面 15s 自动自检恢复任务（不复活已禁用服务）";
+                                show-divider: false;
+                                value <=> root.opt-lan-continuity-fix;
+                            }
+                        }
+                    }
+
+                    // 10 组后台服务与插件控制
+                    SectionHeader {
+                        title: root.files-only ? "插件与副本文件控制" : "后台服务与插件控制";
+                        count: "10 组";
+                        subtitle: "B1 禁用或重命名 · B2 移除并归档至保险箱";
+                    }
+
+                    GlassCard {
+                        VerticalLayout {
+                            padding-top: 3px;
+                            padding-bottom: 3px;
+
+                            SettingOptionRow {
+                                title: "垃圾清理 & 开机加速插件套件";
+                                desc: "Plugins 下的 PluginJunkCleaner / CleanerEngine / PluginSystemBoost / bootacc";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-cleaner-boost;
+                            }
+                            SettingOptionRow {
+                                title: "网络防护内核驱动 (netfilter2)";
+                                desc: root.files-only ? "PluginNetProtect.dll / Plugins\\netfilter2" : "netfilter2 服务与插件文件（保留驱动包）";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-net-protect;
+                            }
+                            SettingOptionRow {
+                                title: "小米应用商店 / 腾讯应用宝 / 换机助手";
+                                desc: "XaAppStore.exe / PcyybAssistant.exe / AndrowsInstaller.exe / MiMigrateCSharp.dll";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-app-store;
+                            }
+                            SettingOptionRow {
+                                title: "辅助修复插件与开机宿主计划任务";
+                                desc: root.files-only ? "PluginAppRepair / AppRecovery / ECLog" : "\\XiaomiPCHostTask 计划任务 + PluginAppRepair / AppRecovery / ECLog";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-aux-plugins;
+                            }
+                            SettingOptionRow {
+                                title: "音频流转 / 妙播服务";
+                                desc: "MiPlayCastService / MAFSvr / MiPCAudio.exe 及虚拟音频驱动（保留静态导入 DLL）";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-audio-cast;
+                            }
+                            SettingOptionRow {
+                                title: "跨设备虚拟相机与远程串流服务";
+                                desc: "MiDistributedCameraBroker / mistreamservice.exe 及虚拟相机驱动";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-camera-stream;
+                            }
+                            SettingOptionRow {
+                                title: "应用接力与分布式文件虚拟盘 / SMB 共享";
+                                desc: "handoff_service (handoff_svc.exe) / dist_service / DistributedService / SambaServer（保留核心互联 SDK）";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-dist-handoff;
+                            }
+                            SettingOptionRow {
+                                title: "桌面快捷键 / 亮度音量 OSD 提示";
+                                tag: root.osd-quiet-active ? "静默兼容保留" : "默认 B2 移除";
+                                desc: "B2 同时移除「工具 → OSD 设置」及其通知开关逻辑，B1 保留设置页；如需静默兼容保留请在「后台优化」开启，切换回 B1/B2 自动取消静默";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-osd;
+                                changed(v) => {
+                                    if (v != 0) {
+                                        root.opt-osd-quiet = false;
+                                        root.prev-osd-mode-before-quiet = v;
+                                    }
+                                }
+                            }
+                            SettingOptionRow {
+                                title: "防复活与去自动更新 (A3 + FixServiceTool)";
+                                desc: "A3 IL 阻断自动更新覆盖补丁 + 拦截/移除 FixServiceTool 自检重装";
+                                opt1: "B1 禁用";
+                                opt2: "B2 移除";
+                                value <=> root.svc-anti-resurrect;
+                            }
+                            SettingOptionRow {
+                                title: "当前版本安装包清理";
+                                desc: "B2 可移出 MiService2_Setup.exe 和运行库安装包。旧版本目录需在命令行单独选择。";
+                                opt1: "B1 跳过";
+                                opt2: "B2 清理";
+                                show-divider: false;
+                                value <=> root.svc-disk-cleanup;
+                            }
+                        }
+                    }
+                }
+
+                // ======================================================
+                // TAB 2: 操作日志与保险箱管理
+                // ======================================================
+                if root.active-tab == 2: VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    // 顶部保险箱概览与清空入口卡
+                    GlassCard {
+                        min-height: 54px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                LinearIcon {
+                                    name: "archive";
+                                    size: 18px;
+                                    tint: GlassTheme.accent;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: root.confirm-purge-open
+                                        ? "清空保险箱待确认"
+                                        : (root.confirm-resident-open ? "驻留进程处理待确认" : "执行日志与本地保险箱");
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: GlassTheme.ink-primary;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.confirm-purge-open
+                                        ? "请在弹窗中核对来源版本、路径与文件清单"
+                                        : (root.confirm-resident-open ? "建议先从系统托盘退出小米电脑管家后再执行 B2 文件或服务移除" : "当前保险箱共记录 " + root.vaulted-items-count + " 项已归档文件或目录");
+                                    font-size: 11px;
+                                    color: GlassTheme.ink-secondary;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            if (!root.modal-open && root.target-ready && !root.upgrade-required): VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                GlassButton {
+                                    label: "预览清空保险箱";
+                                    icon: "trash";
+                                    variant: "rose-soft";
+                                    compact: true;
+                                    disabled: root.busy || root.partial-recovery-ready;
+                                    clicked => {
+                                        if (!root.busy && !root.partial-recovery-ready) {
+                                            root.purge-vault-clicked();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 保险箱异常提示横幅
+                    if (root.vault-warning != "" && !root.modal-open): GlassBanner {
+                        tone: "warning";
+                        icon: "alert";
+                        title: "保险箱状态需要核对";
+                        body: root.vault-warning;
+                    }
+
+                    // 暗色磨砂日志视口
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 14px;
+                        background: GlassTheme.console-bg;
+                        border-width: 1px;
+                        border-color: GlassTheme.console-border;
+                        clip: true;
+
+                        GlassScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-padding: 14px;
+
                             Text {
-                                text: root.confirm-purge-open ? root.purge-preview : (root.confirm-resident-open ? root.resident-prompt : (root.vault-warning == "" ? root.log-text : "⚠ " + root.vault-warning + "\n\n" + root.log-text));
+                                text: root.confirm-purge-open
+                                    ? root.purge-preview
+                                    : (root.confirm-resident-open
+                                        ? root.resident-prompt
+                                        : (root.log-text == ""
+                                            ? "暂无执行日志。选择目标目录并执行检查、应用或还原操作后，这里将记录完整细节。"
+                                            : root.log-text));
                                 font-size: 12px;
-                                color: #cbd5e1;
+                                color: root.log-text == "" && !root.modal-open ? GlassTheme.ink-muted : GlassTheme.ink-primary;
                                 wrap: char-wrap;
                             }
                         }
                     }
                 }
+
+                // ======================================================
+                // TAB 3: 升级助手（涵盖 6.0.0.39 / 6.0.2.30 → 6.0.2.47）
+                // ======================================================
+                if root.active-tab == 3: VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    // 升级助手顶部操作卡
+                    GlassCard {
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+                            spacing: 7px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    alignment: center;
+                                    Text {
+                                        text: "管家升级迁移助手";
+                                        font-size: 14.5px;
+                                        font-weight: 700;
+                                        color: GlassTheme.ink-primary;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        if root.upgrade-report != "" && !root.busy: GlassButton {
+                                            label: root.upgrade-copied ? "已复制" : "复制报告";
+                                            icon: root.upgrade-copied ? "check" : "copy";
+                                            variant: "glass";
+                                            compact: true;
+                                            clicked => { root.copy-upgrade-report(); }
+                                        }
+
+                                        if root.target-ready && !root.busy: GlassButton {
+                                            label: root.upgrade-report == "" ? "开始检查" : "重新检查";
+                                            icon: "upgrade";
+                                            variant: "primary";
+                                            compact: true;
+                                            clicked => { root.check-upgrade(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: start;
+                                GlassBadge {
+                                    text: "迁移路径：6.0.0.39 / 6.0.2.30 → 6.0.2.47";
+                                    tone: root.upgrade-required ? "warning" : "info";
+                                    show-dot: true;
+                                }
+                            }
+
+                            Text {
+                                text: root.upgrade-required
+                                    ? "检测到旧版或待核验保险箱。请先执行检查，再确认安全切换方式。"
+                                    : "升级前保存快照并还原；安装新版后重新选目录，核验原件并载入旧选择。";
+                                font-size: 11.5px;
+                                color: root.upgrade-required ? GlassTheme.warning-title : GlassTheme.ink-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 升级检查报告 / 引导视口
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 14px;
+                        background: root.upgrade-blocked ? GlassTheme.warning-bg : GlassTheme.console-bg;
+                        border-width: 1px;
+                        border-color: root.upgrade-blocked ? GlassTheme.warning-border : GlassTheme.console-border;
+                        clip: true;
+
+                        GlassScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-padding: 14px;
+
+                            if root.upgrade-report == "": VerticalLayout {
+                                spacing: 10px;
+
+                                Text {
+                                    text: "检查仅读取当前目标目录与本地备份（本机模式额外核对服务、计划任务与登录守护），适用于 6.0.0.39 / 6.0.2.30 升级至 6.0.2.47：";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: GlassTheme.ink-primary;
+                                    wrap: word-wrap;
+                                }
+
+                                GlassCard {
+                                    HorizontalLayout {
+                                        padding: 11px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 0;
+                                            alignment: center;
+                                            GlassBadge { text: "01 升级前"; tone: "info"; }
+                                        }
+                                        Text {
+                                            text: "保存当前选择快照后，前往「日志与保险箱」执行还原。确认还原完成，再自行安装官方新版。";
+                                            font-size: 11.5px;
+                                            color: GlassTheme.ink-secondary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                GlassCard {
+                                    HorizontalLayout {
+                                        padding: 11px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 0;
+                                            alignment: center;
+                                            GlassBadge { text: "02 覆盖后"; tone: "warning"; }
+                                        }
+                                        Text {
+                                            text: "原地保留旧保险箱，核对新版原件并按版本隔离备份；如存在已核实的旧 B1 残留可一并确认解除。";
+                                            font-size: 11.5px;
+                                            color: GlassTheme.ink-secondary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                GlassCard {
+                                    HorizontalLayout {
+                                        padding: 11px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 0;
+                                            alignment: center;
+                                            GlassBadge { text: "03 恢复选择"; tone: "success"; }
+                                        }
+                                        Text {
+                                            text: "载入快照仅恢复界面和后台选项，不会自动修改文件或服务。请逐项复核 B2 移除项与互联自愈开关后再应用。";
+                                            font-size: 11.5px;
+                                            color: GlassTheme.ink-secondary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.upgrade-report != "": Text {
+                                text: root.upgrade-report;
+                                font-size: 12.5px;
+                                color: root.upgrade-blocked ? GlassTheme.warning-title : GlassTheme.ink-primary;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+
+                    // 升级确认执行条（覆盖 4 种 upgrade-action 状态）
+                    if root.upgrade-token != "" && root.upgrade-action > 0 && !root.busy: GlassBanner {
+                        tone: root.upgrade-action == 4 ? "warning" : "info";
+                        icon: root.upgrade-action == 4 ? "alert" : "upgrade";
+                        title:
+                            root.upgrade-action == 1 ? "准备保存升级前快照" :
+                            root.upgrade-action == 2 ? "旧版已完整还原，可启用新版独立保险箱" :
+                            root.upgrade-action == 4 ? "需清理已核实的旧 B1 残留并切换保险箱" :
+                            "准备归档旧保险箱并启用新版目录";
+                        body:
+                            root.upgrade-action == 1 ? "仅保存当前配置快照，还原与官方安装包执行需另行操作。" :
+                            root.upgrade-action == 2 ? "旧版已确认还原完毕，将直接启用当前版本的独立保险箱。" :
+                            root.upgrade-action == 4 ? "将先归档旧保险箱，再仅解除已核实的旧 B1 拦截/禁用态后启用新版保险箱。" :
+                            "旧保险箱原地保留归档，切换保险箱不会直接应用精简修改。";
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            GlassButton {
+                                label:
+                                    root.upgrade-action == 1 ? "确认保存升级前快照" :
+                                    root.upgrade-action == 2 ? "确认启用新版保险箱" :
+                                    root.upgrade-action == 4 ? "确认清理旧 B1 残留并切换" :
+                                    "确认归档并启用新版保险箱";
+                                variant: root.upgrade-action == 4 ? "amber" : "primary";
+                                compact: true;
+                                clicked => {
+                                    root.prev-osd-mode-before-quiet = 0;
+                                    root.confirm-upgrade();
+                                }
+                            }
+                        }
+                    }
+
+                    // 快照选择器条
+                    if root.upgrade-profiles.length > 0 && !root.busy: GlassCard {
+                        min-height: 48px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                GlassBadge {
+                                    text: (root.safe-profile-index + 1) + "/" + root.upgrade-profiles.length;
+                                    tone: "info";
+                                }
+                            }
+
+                            Text {
+                                text: root.upgrade-profiles[root.safe-profile-index].label;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                vertical-alignment: center;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: GlassTheme.ink-primary;
+                                overflow: elide;
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    if root.upgrade-profiles.length > 1: GlassButton {
+                                        label: "切换快照";
+                                        variant: "glass";
+                                        compact: true;
+                                        clicked => {
+                                            root.upgrade-index = root.safe-profile-index + 1 < root.upgrade-profiles.length
+                                                ? root.safe-profile-index + 1
+                                                : 0;
+                                        }
+                                    }
+
+                                    GlassButton {
+                                        label: "载入选择并复核";
+                                        variant: "primary";
+                                        compact: true;
+                                        clicked => {
+                                            root.prev-osd-mode-before-quiet = 0;
+                                            root.load-snapshot(root.upgrade-profiles[root.safe-profile-index].key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ======================================================
+                // TAB 4: 后台优化（7 项后台减负、OSD 兼容联动、单次回收与只读运行复查）
+                // 单一外层 GlassScrollView，绝无嵌套滚动抢鼠标
+                // ======================================================
+                if root.active-tab == 4: GlassScrollView {
+                    width: 100%;
+                    height: 100%;
+                    content-padding: 12px;
+                    content-spacing: 9px;
+
+                    // 1) 状态与门禁提示卡（跨版本升级锁 / 修复确认期 / 核心互联保留与离线范围）
+                    if root.upgrade-required: GlassBanner {
+                        tone: "warning";
+                        icon: "alert";
+                        title: "检测到跨版本或来源待核验的共享保险箱";
+                        body: "已暂停后台优化开关、内存回收与运行状态复查，请先在「升级助手」核验并切换至新版独立保险箱。";
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            GlassButton {
+                                label: "前往升级助手";
+                                variant: "amber";
+                                compact: true;
+                                disabled: root.busy || root.modal-open;
+                                clicked => { if (!root.busy && !root.modal-open) { root.active-tab = 3; } }
+                            }
+                        }
+                    }
+
+                    if (!root.upgrade-required && root.partial-recovery-ready): GlassBanner {
+                        tone: "warning";
+                        icon: "alert";
+                        title: "当前处于修复预览确认期";
+                        body: "已暂停后台优化开关、内存回收与运行状态复查。请先核对日志并点击右下角「确认修复」，或点击「刷新状态」取消。";
+                    }
+
+                    if (!root.upgrade-required && !root.partial-recovery-ready): GlassBanner {
+                        tone: root.files-only ? "info" : "success";
+                        icon: root.files-only ? "info" : "shield";
+                        title: root.files-only ? "离线副本模式 · 仅支持文件项优化" : "四个核心服务受保护";
+                        body: root.files-only
+                            ? "插件宿主与手势文件支持离线隔离；独立服务、OSD 静默兼容、内存回收与运行复查需选择本机安装目录。"
+                            : "保留 MiService、MiDeviceService、XiaomiService、micont_service 及互传、妙享、跨端剪贴板的核心文件。";
+                    }
+
+                    if (!root.upgrade-required && !root.partial-recovery-ready && root.vault-warning != ""): GlassBanner {
+                        tone: "warning";
+                        icon: "alert";
+                        title: "保险箱状态需要核对";
+                        body: root.vault-warning;
+                    }
+
+                    // 2) 持久化优化开关组（5 项，随底部应用/还原持久化）
+                    SectionHeader {
+                        title: "后台优化开关";
+                        count: "5 项";
+                        subtitle: "随「应用 / 还原」生效 · 全部保留会重置五项开关";
+                    }
+
+                    GlassCard {
+                        VerticalLayout {
+                            padding-top: 2px;
+                            padding-bottom: 2px;
+
+                            // 停用插件宿主 XiaomiPcHost
+                            BooleanSettingRow {
+                                title: "停用插件宿主";
+                                tag: root.files-only ? "支持离线" : "连带停用手势";
+                                tag-tone: "warning";
+                                desc: "可恢复隔离 XiaomiPcHost.exe 以阻止拉起，会连带停用手势等托管插件（区别于核心宿主 XiaomiHost）。";
+                                opt0: "保留";
+                                opt1: "停用";
+                                compact: true;
+                                toggle-width: 148px;
+                                show-divider: true;
+                                disabled: root.opt-file-locked;
+                                value <=> root.opt-host-off;
+                            }
+
+                            // 仅停用手势插件
+                            BooleanSettingRow {
+                                title: "仅停用手势插件";
+                                tag: root.opt-host-off ? "随宿主停用" : (root.files-only ? "支持离线" : "保留宿主");
+                                tag-tone: root.opt-host-off ? "neutral" : "info";
+                                desc: "单独隔离 PluginGesture.dll 手势插件，保留 XiaomiPcHost 其余宿主功能。";
+                                opt0: "保留";
+                                opt1: "停用";
+                                compact: true;
+                                toggle-width: 148px;
+                                show-divider: true;
+                                disabled: root.opt-file-locked;
+                                value <=> root.opt-gesture-off;
+                            }
+
+                            // 停用远程桌面服务
+                            BooleanSettingRow {
+                                title: "停用远程桌面服务";
+                                tag: root.files-only ? "离线不可用" : "仅本机";
+                                tag-tone: root.files-only ? "neutral" : "info";
+                                desc: "停用 MiRemoteDeskService：暂停远程桌面，保留服务原设置以便还原。用到远程控制时请保留。";
+                                opt0: "保留";
+                                opt1: "停用";
+                                compact: true;
+                                toggle-width: 148px;
+                                show-divider: true;
+                                disabled: root.opt-service-locked;
+                                value <=> root.opt-remote-off;
+                            }
+
+                            // 停用小米 AI 服务
+                            BooleanSettingRow {
+                                title: "停用小米 AI 服务";
+                                tag: root.files-only ? "离线不可用" : "影响小爱";
+                                tag-tone: root.files-only ? "neutral" : "warning";
+                                desc: "停用小米 AIService：会影响小爱同学及本地 AI。AIBroker 可能要重新登录后才会退出。";
+                                opt0: "保留";
+                                opt1: "停用";
+                                compact: true;
+                                toggle-width: 148px;
+                                show-divider: true;
+                                disabled: root.opt-service-locked;
+                                value <=> root.opt-ai-off;
+                            }
+
+                            // OSD 静默兼容（独立可逆开关：开启时置 svc-osd=0，退出回到原 OSD 选择；改回 B1/B2 自动取消静默）
+                            BooleanSettingRow {
+                                title: "OSD 静默兼容";
+                                tag:
+                                    root.files-only ? "离线不可用" :
+                                    !root.osd-quiet-supported ? "当前不可用" :
+                                    root.osd-quiet-active ? "已开启静默" :
+                                    root.svc-osd == 0 ? "当前普通保留" :
+                                    root.svc-osd == 1 ? "当前 B1" :
+                                    "可开启";
+                                tag-tone:
+                                    root.files-only ? "neutral" :
+                                    !root.osd-quiet-supported ? "warning" :
+                                    root.osd-quiet-active ? "success" :
+                                    "info";
+                                desc: "保留或恢复原厂 OSD，关闭当前用户的常规按键提示，减少缺失轮询。多一个常驻进程，低电量等独立提醒仍可能显示。";
+                                hint: root.osd-quiet-hint != ""
+                                    ? ("依据：" + root.osd-quiet-hint)
+                                    : (root.files-only
+                                        ? "依据：离线副本不支持本机 OSD 静默兼容与服务核验。"
+                                        : (root.osd-quiet-supported
+                                            ? "依据：开启时自动置 OSD 为保留；关闭恢复原 OSD 选择；改回 B1/B2 自动取消静默。"
+                                            : "依据：未核验到本机原厂 OSD 文件或可还原备份，当前不可用。"));
+                                hint-tone: (!root.files-only && !root.osd-quiet-supported) ? "warning" : "muted";
+                                opt0: "关闭";
+                                opt1: "开启静默";
+                                compact: true;
+                                toggle-width: 148px;
+                                show-divider: false;
+                                controlled: true;
+                                disabled: !root.osd-quiet-supported || root.opt-service-locked;
+                                value: root.osd-quiet-active;
+                                changed(enable) => {
+                                    if (enable) {
+                                        if (!root.osd-quiet-active) {
+                                            root.prev-osd-mode-before-quiet = root.svc-osd;
+                                        }
+                                        root.opt-osd-quiet = true;
+                                        root.svc-osd = 0;
+                                    } else {
+                                        if (root.osd-quiet-active) {
+                                            root.opt-osd-quiet = false;
+                                            root.svc-osd = root.prev-osd-mode-before-quiet;
+                                        } else if (root.opt-osd-quiet) {
+                                            root.opt-osd-quiet = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3) 一次性 WebView2 回收 & 精简后运行状态复查（统一单层滚动无嵌套）
+                    SectionHeader {
+                        title: "内存回收与状态复查";
+                        count: "2 项";
+                        subtitle: "仅本机手动触发 · 回收为一次性 · 报告为只读";
+                    }
+
+                    GlassCard {
+                        VerticalLayout {
+                            padding-top: 2px;
+                            padding-bottom: 12px;
+
+                            // 一次性 WebView2 工作集回收
+                            Rectangle {
+                                min-height: 54px;
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 9px;
+                                    padding-bottom: 9px;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        LinearIcon {
+                                            name: "trim";
+                                            size: 16px;
+                                            tint: root.runtime-action-locked ? GlassTheme.ink-muted : GlassTheme.accent;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        spacing: 3px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            Text {
+                                                text: "WebView2 内存回收";
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                color: root.runtime-action-locked ? GlassTheme.ink-secondary : GlassTheme.ink-primary;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 0;
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 18px;
+                                                    border-radius: 6px;
+                                                    background: root.files-only ? GlassTheme.neutral-bg : GlassTheme.accent-soft;
+                                                    border-width: 1px;
+                                                    border-color: root.files-only ? GlassTheme.neutral-border : GlassTheme.accent-soft-border;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        Text {
+                                                            text: root.files-only ? "离线不可用" : "一次性 · 不杀进程";
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            color: root.files-only ? GlassTheme.ink-secondary : GlassTheme.accent-deep;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "仅对已隐藏的管家 WebView2 子进程执行一次工作集回收，内存可能回升，绝不结束进程。";
+                                            font-size: 11px;
+                                            color: root.runtime-action-locked ? GlassTheme.ink-muted : GlassTheme.ink-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        GlassButton {
+                                            label: "单次回收";
+                                            icon: "trim";
+                                            variant: "glass";
+                                            compact: true;
+                                            disabled: root.runtime-action-locked;
+                                            clicked => {
+                                                if (!root.runtime-action-locked) {
+                                                    root.trim-webview();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 组内柔和分割线
+                            Rectangle {
+                                height: 1px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 14px;
+                                    width: max(0px, parent.width - 28px);
+                                    height: 1px;
+                                    background: GlassTheme.divider;
+                                }
+                            }
+
+                            // 精简后运行状态复查标题与扫描触发行
+                            Rectangle {
+                                min-height: 52px;
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 9px;
+                                    padding-bottom: 8px;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        LinearIcon {
+                                            name: "scan";
+                                            size: 16px;
+                                            tint: root.runtime-action-locked ? GlassTheme.ink-muted : GlassTheme.accent;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        spacing: 3px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            Text {
+                                                text: "运行状态复查";
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                color: root.runtime-action-locked ? GlassTheme.ink-secondary : GlassTheme.ink-primary;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 0;
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 18px;
+                                                    border-radius: 6px;
+                                                    background: root.files-only ? GlassTheme.neutral-bg : GlassTheme.success-bg;
+                                                    border-width: 1px;
+                                                    border-color: root.files-only ? GlassTheme.neutral-border : GlassTheme.success-border;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        Text {
+                                                            text: root.files-only ? "离线不可用" : "只读报告";
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            color: root.files-only ? GlassTheme.ink-secondary : GlassTheme.success-title;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "只读扫描管家与 WebView2 进程、四个核心服务、OSD 监控日志及独立服务归属，不修改系统设置。";
+                                            font-size: 11px;
+                                            color: root.runtime-action-locked ? GlassTheme.ink-muted : GlassTheme.ink-secondary;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        GlassButton {
+                                            label: root.runtime-report == "" ? "复查状态" : "重新复查";
+                                            icon: "scan";
+                                            variant: "primary";
+                                            compact: true;
+                                            disabled: root.runtime-action-locked;
+                                            clicked => {
+                                                if (!root.runtime-action-locked) {
+                                                    root.inspect-runtime();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 完整自动伸展报告视口（随外层单页流畅滚动，零嵌套滚轮冲突，长路径字符自动换行）
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    min-height: 92px;
+                                    border-radius: 11px;
+                                    background: GlassTheme.console-bg;
+                                    border-width: 1px;
+                                    border-color: GlassTheme.console-border;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+
+                                        Text {
+                                            text: root.runtime-report != ""
+                                                ? root.runtime-report
+                                                : (root.files-only
+                                                    ? "离线副本不支持本机进程与服务只读复查。如需扫描实时状态或执行单次 WebView2 回收，请选择本机安装目录。"
+                                                    : (!root.target-ready
+                                                        ? "请先选择有效的本机安装目录，再点击「复查状态」进行只读扫描。"
+                                                        : "尚未执行复查。点击右侧「复查状态」可只读汇总进程与私有工作集、四个核心服务、OSD 监控日志与独立服务归属；上方「单次回收」结果也会显示于此。"));
+                                            font-size: 11.5px;
+                                            color: root.runtime-report == "" ? GlassTheme.ink-muted : GlassTheme.ink-primary;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. 底部浮动操作玻璃 Dock（按钮严格右对齐 + 垂直居中）
+            GlassShell {
+                min-height: 54px;
+
+                HorizontalLayout {
+                    padding-left: 15px;
+                    padding-right: 14px;
+                    padding-top: 9px;
+                    padding-bottom: 9px;
+                    spacing: 10px;
+
+                    // 左侧状态说明与警示灯
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background:
+                                    root.busy ? GlassTheme.accent :
+                                    (root.partial-recovery-ready || root.vault-warning != "" || root.upgrade-required || (root.choices-loaded && root.choices-guard-warning && !root.opt-lan-continuity-fix))
+                                        ? GlassTheme.warning-dot :
+                                    !root.target-ready ? GlassTheme.ink-muted :
+                                    GlassTheme.success-dot;
+                            }
+                        }
+
+                        Text {
+                            text: root.busy ? "正在处理，请稍候（执行期间已暂停关闭窗口）..." :
+                                 !root.target-ready ? "请选择管家安装目录或独立版本副本。" :
+                                 root.confirm-purge-open ? "确认永久清空前可在弹窗中滚动核对完整清单。" :
+                                 root.confirm-resident-open ? "请在弹窗中选择：从托盘退出后重试、直接继续，或仅结束下方列出的目标目录进程。" :
+                                 root.upgrade-required ? "旧版记录已隔离显示，请先在升级助手中核对。" :
+                                 root.active-tab == 3 ? "升级助手不会自动启动官方安装程序或直接应用精简。" :
+                                 root.partial-recovery-ready ? "请核对日志中的修复清单。刷新状态可取消。" :
+                                 (root.choices-loaded && root.choices-guard-warning && !root.opt-lan-continuity-fix) ? "已载入旧版选择（未应用）。互联自愈当前关闭，直接应用将移除现有登录守护。" :
+                                 root.choices-loaded ? "已载入旧版选择（未应用），请复核界面与后台 B2 项。" :
+                                 root.vault-warning != "" ? "保险箱需要核对，请前往「日志与保险箱」查看详情。" :
+                                 (root.active-tab == 4 && root.files-only) ? "离线模式仅支持宿主与手势文件；独立服务、OSD 静默兼容、回收与复查需本机模式。" :
+                                 root.active-tab == 4 ? "五项后台优化开关随「应用到本机 / 还原修改」持久化；回收与复查需手动触发。" :
+                                 root.files-only ? "离线模式仅修改副本文件，不变更本机系统服务与注册表。" :
+                                 "本机模式可应用界面精简、后台服务策略与互联自愈。";
+                            font-size: 11.5px;
+                            color: (root.partial-recovery-ready || root.vault-warning != "" || root.upgrade-required || (root.choices-loaded && root.choices-guard-warning && !root.opt-lan-continuity-fix))
+                                ? GlassTheme.warning-title
+                                : GlassTheme.ink-secondary;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // 右侧主执行操作按钮组
+                    if (root.target-ready && !root.modal-open && !root.upgrade-required && root.active-tab != 3): VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 9px;
+
+                            GlassButton {
+                                label:
+                                    root.partial-recovery-ready ? "确认修复" :
+                                    root.partial-recovery-available ? "预览修复" :
+                                    (root.files-only ? "还原副本文件" : "还原修改");
+                                icon: (root.partial-recovery-ready || root.partial-recovery-available) ? "shield" : "restore";
+                                variant:
+                                    root.partial-recovery-ready ? "amber" :
+                                    root.partial-recovery-available ? "glass" :
+                                    "rose-soft";
+                                disabled: root.busy;
+                                clicked => {
+                                    if (!root.busy) {
+                                        root.prev-osd-mode-before-quiet = 0;
+                                        root.revert-clicked();
+                                    }
+                                }
+                            }
+
+                            GlassButton {
+                                label: root.files-only ? "应用到副本" : "应用到本机";
+                                icon: "check";
+                                variant: "primary";
+                                disabled: root.busy || root.partial-recovery-ready;
+                                clicked => {
+                                    if (!root.busy && !root.partial-recovery-ready) {
+                                        root.prev-osd-mode-before-quiet = 0;
+                                        root.apply-clicked();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ================================================================
+    // 顶层暗色液态玻璃确认弹窗（驻留进程确认 / 清空保险箱确认）
+    // 完整保留交互门禁与可滚动明细，弹窗期间依然允许顶部拖动与三窗体控件
+    // ================================================================
+    if root.modal-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: GlassTheme.scrim;
+
+        // 拦截底层业务点击，保证确认期间严格门禁
+        TouchArea { }
+
+        // 顶部窄条保留拖动与双击最大化/还原能力，不影响业务锁门禁
+        WindowMoveArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 48px;
+            TouchArea {
+                double-clicked => { root.maximized = !root.maximized; }
             }
         }
 
-        // 底部主操作栏
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: space-between;
+        // 居中浮动暗色磨砂玻璃弹窗本体
+        Rectangle {
+            property <length> dialog-w: min(592px, parent.width - 40px);
+            property <length> dialog-h: min(468px, parent.height - 64px);
 
-            Text {
-                text: root.busy ? "正在处理，请稍候..." :
-                     !root.target-ready ? "请选择管家安装目录或独立的版本副本。" :
-                     root.confirm-purge-open ? "确认前可滚动查看完整清单。" :
-                     root.confirm-resident-open ? "请选择：从托盘退出后重试、直接继续，或结束驻留进程。" :
-                     root.upgrade-required ? "旧版记录已隔离显示，请先在升级助手中核对。" :
-                     root.active-tab == 3 ? "升级助手不会自动启动官方安装程序或直接应用精简。" :
-                     (root.choices-loaded && root.choices-guard-warning && !root.opt-lan-continuity-fix) ? "已载入旧版选择（未应用）。互联自愈当前关闭，直接应用将移除现有登录守护。" :
-                     root.choices-loaded ? "已载入旧版选择，尚未应用。请核对界面和后台 B2 项。" :
-                     root.vault-warning != "" ? "保险箱需要核对，请查看执行日志。" :
-                     root.files-only ? "离线模式仅修改副本文件，不变更系统设置。" :
-                     "本机模式可修改系统服务、任务和注册表。";
-                font-size: 11.5px;
-                color: root.vault-warning != "" ? #fbbf24 : #94a3b8;
-                vertical-alignment: center;
+            x: (parent.width - dialog-w) / 2;
+            y: (parent.height - dialog-h) / 2;
+            width: dialog-w;
+            height: dialog-h;
+            background: transparent;
+
+            Image {
+                x: -14px;
+                y: -10px;
+                width: parent.width + 28px;
+                height: parent.height + 28px;
+                source: GlassTheme.modal-glass;
+                image-fit: fill;
             }
 
-            if (root.target-ready && !root.confirm-purge-open && !root.confirm-resident-open && !root.upgrade-required && root.active-tab != 3): HorizontalLayout {
-                spacing: 10px;
-                PillButton {
-                    label: root.files-only ? "还原副本文件" : "还原修改";
-                    bg: #3b232a;
-                    fg: #fecdd3;
-                    clicked => { if (!root.busy) { root.revert-clicked(); } }
+            // 弹窗 A：驻留进程确认（适用于 B2 文件或服务移除，明确仅结束下方列出的目标目录进程）
+            if root.confirm-resident-open: VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                GlassBanner {
+                    tone: "warning";
+                    icon: "alert";
+                    title: "检测到目标目录内仍有相关进程在运行";
+                    body: "建议先从系统托盘退出小米电脑管家。继续前将检查文件占用，确认结束进程只作用于目标目录中的相关程序。";
                 }
-                PillButton {
-                    label: root.files-only ? "应用到副本" : "应用到本机";
-                    bg: #2563eb;
-                    fg: #ffffff;
-                    clicked => { if (!root.busy) { root.apply-clicked(); } }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 13px;
+                    background: GlassTheme.console-bg;
+                    border-width: 1px;
+                    border-color: GlassTheme.console-border;
+                    clip: true;
+
+                    GlassScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-padding: 13px;
+
+                        Text {
+                            text: root.resident-prompt;
+                            font-size: 12px;
+                            color: GlassTheme.ink-primary;
+                            wrap: char-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    GlassButton {
+                        label: "取消（先从托盘退出）";
+                        variant: "glass";
+                        clicked => { root.cancel-resident-apply(); }
+                    }
+
+                    GlassButton {
+                        label: "直接继续";
+                        variant: "ghost";
+                        disabled: root.busy;
+                        clicked => {
+                            if (!root.busy) {
+                                root.apply-keep-resident();
+                            }
+                        }
+                    }
+
+                    GlassButton {
+                        label: "结束所列进程并继续";
+                        variant: "amber";
+                        disabled: root.busy;
+                        clicked => {
+                            if (!root.busy) {
+                                root.apply-kill-resident();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 弹窗 B：清空保险箱永久删除确认
+            if (!root.confirm-resident-open && root.confirm-purge-open): VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                GlassBanner {
+                    tone: "danger";
+                    icon: "trash";
+                    title: "确认永久清空保险箱备份";
+                    body: "将永久删除下方清单中列出的所有文件与备份记录，操作完成后将无法再从本地保险箱还原。请滚动核对来源版本、路径与明细。";
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 13px;
+                    background: GlassTheme.console-bg;
+                    border-width: 1px;
+                    border-color: GlassTheme.console-border;
+                    clip: true;
+
+                    GlassScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-padding: 13px;
+
+                        Text {
+                            text: root.purge-preview;
+                            font-size: 12px;
+                            color: GlassTheme.ink-primary;
+                            wrap: char-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    GlassButton {
+                        label: "取消";
+                        variant: "glass";
+                        clicked => { root.cancel-purge-vault(); }
+                    }
+
+                    GlassButton {
+                        label: "确认永久清空";
+                        icon: "trash";
+                        variant: "danger";
+                        disabled: root.busy;
+                        clicked => {
+                            if (!root.busy) {
+                                root.confirm-purge-vault();
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // ================================================================
+    // 顶层一体化右上角窗口三控件（始终精准贴合顶区右上角，弹窗期间亦可用，busy 期间锁定关闭）
+    // 精确坐标：outer padding 12px + header right padding 12px = 24px；outer 12px + top 8px = 20px
+    // ================================================================
+    WindowControls {
+        x: parent.width - self.width - 24px;
+        y: 20px;
+        maximized: root.maximized;
+        close-disabled: root.busy;
+        minimize-clicked => { root.minimized = true; }
+        toggle-maximize-clicked => { root.maximized = !root.maximized; }
+        close-clicked => {
+            if (!root.busy) {
+                root.close();
+            }
+        }
+    }
+
+    // 无框窗体极细冷色高光外边框（未最大化时勾勒暗色玻璃轮廓，不拦截任何鼠标事件）
+    if !root.maximized: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        border-width: 1px;
+        border-color: GlassTheme.window-border;
     }
 }

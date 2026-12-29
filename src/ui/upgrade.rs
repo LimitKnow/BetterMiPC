@@ -130,6 +130,8 @@ fn start(win: &AppWindow, dir: Option<PathBuf>, request: Request) {
     if !win.get_target_ready()
         || win.get_busy()
         || win.get_confirm_purge_open()
+        || win.get_confirm_resident_open()
+        || win.get_partial_recovery_ready()
         || win.get_active_tab() != TAB
     {
         return;

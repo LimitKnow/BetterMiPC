@@ -657,7 +657,7 @@ pub(crate) fn isolated_vault_for(version_dir: &Path) -> PathBuf {
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| super::process::is_supported_version(s))
-        .unwrap_or(super::process::VERSION_60230);
+        .unwrap_or(super::process::VERSION_60247);
     version_dir
         .parent()
         .unwrap_or(version_dir)
@@ -668,7 +668,7 @@ pub(crate) fn isolated_vault_for(version_dir: &Path) -> PathBuf {
 pub fn vault_root_for(version_dir: &Path) -> PathBuf {
     if let Some(ver) = version_dir.file_name().and_then(|s| s.to_str())
         && super::process::is_supported_version(ver)
-        && ver != "6.0.0.39"
+        && ver != super::process::VERSION_60039
     {
         let isolated = isolated_vault_for(version_dir);
         if !matches!(fs::symlink_metadata(&isolated), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -702,7 +702,7 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// 判断两个文件字节内容是否完全一致（分块流式读取，避免大文件占满内存）。
-fn files_byte_equal(a: &Path, b: &Path) -> Result<bool> {
+pub(crate) fn files_byte_equal(a: &Path, b: &Path) -> Result<bool> {
     let meta_a = fs::symlink_metadata(a)?;
     let meta_b = fs::symlink_metadata(b)?;
     if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
@@ -856,9 +856,228 @@ fn copy_dir_via_staging(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE = 17
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(windows))]
+    {
+        // EXDEV = 18
+        err.raw_os_error() == Some(18)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn move_same_volume_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_w = to_wide_null(src.as_os_str());
+    let dst_w = to_wide_null(dst.as_os_str());
+    // dw_flags = 0：严格同卷原子移动，既不允许跨卷复制（无 MOVEFILE_COPY_ALLOWED），也不允许覆盖已存在目标。
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn move_same_volume_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target already exists",
+        ));
+    }
+    fs::rename(src, dst)
+}
+
+/// 以零写入、零删除的只读探针检测目标文件/目录当前是否可安全移动或替换。
+/// Windows 下通过 `CreateFileW` 请求 `DELETE`（及非只读文件的 `FILE_WRITE_DATA`）并立即关闭句柄，
+/// 可提前捕获类似 SQLite（仅共享读写、不共享删除）或已映射 DLL/EXE 的占用，不修改文件内容或时间戳。
+#[cfg(windows)]
+fn probe_single_entry_unlocked(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_READONLY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_DATA, OPEN_EXISTING,
+    };
+
+    const DELETE_RIGHT: u32 = 0x0001_0000;
+    let wide = to_wide_null(path.as_os_str());
+    let (desired_access, flags) = if is_dir {
+        (
+            DELETE_RIGHT,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    } else {
+        let meta = fs::symlink_metadata(path)?;
+        let access = if meta.file_attributes() & FILE_ATTRIBUTE_READONLY == 0 {
+            DELETE_RIGHT | FILE_WRITE_DATA
+        } else {
+            DELETE_RIGHT
+        };
+        (access, FILE_FLAG_OPEN_REPARSE_POINT)
+    };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn probe_single_entry_unlocked(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn collect_locked_in_tree(
+    path: &Path,
+    display_rel: &str,
+    out: &mut Vec<(String, String)>,
+    limit: usize,
+) -> Result<()> {
+    if out.len() >= limit || !path.try_exists()? {
+        return Ok(());
+    }
+    ensure_no_reparse_point(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        if let Err(err) = probe_single_entry_unlocked(path, true) {
+            out.push((display_rel.to_string(), format!("{err}")));
+            if out.len() >= limit {
+                return Ok(());
+            }
+        }
+        let mut children: Vec<_> = fs::read_dir(path)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            if out.len() >= limit {
+                break;
+            }
+            let name = child
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let child_rel = if display_rel.is_empty() {
+                name
+            } else {
+                format!("{display_rel}\\{name}")
+            };
+            collect_locked_in_tree(&child, &child_rel, out, limit)?;
+        }
+    } else if meta.is_file()
+        && let Err(err) = probe_single_entry_unlocked(path, false)
+    {
+        out.push((display_rel.to_string(), err.to_string()));
+    }
+    Ok(())
+}
+
+/// 递归检测单个文件或目录树是否无进程占用（拒绝重解析点，零修改）。
+pub fn check_path_unlocked_for_move(path: &Path) -> Result<()> {
+    let mut locked = Vec::new();
+    let label = path.display().to_string();
+    collect_locked_in_tree(path, &label, &mut locked, 1)?;
+    if let Some((target, reason)) = locked.into_iter().next() {
+        bail!("目标文件或目录正被占用，无法安全移动/替换: {target} ({reason})");
+    }
+    Ok(())
+}
+
+/// 批量检测 `base` 下的相对路径（含子目录内所有文件）是否存在文件/目录占用，返回 `(相对路径, 错误原因)`。
+pub fn check_paths_unlocked_for_move(
+    base: &Path,
+    rel_paths: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut locked = Vec::new();
+    for rel in rel_paths {
+        let norm = rel.replace('/', "\\");
+        if !seen.insert(norm.to_ascii_lowercase()) {
+            continue;
+        }
+        let full = safe_join_under(base, &norm)?;
+        collect_locked_in_tree(&full, &norm, &mut locked, 12)?;
+        if locked.len() >= 12 {
+            break;
+        }
+    }
+    Ok(locked)
+}
+
+/// 先探测整棵目录树无占用，再在同卷将其原子移出原索引树到受控受保护的暂存目录（不覆盖、不跨卷复制），
+/// 移出成功后再执行物理清理；若发生占用或权限拒绝则原目录保持 100% 完整，绝不删半。
+pub(crate) fn atomic_evict_dir_via_vault_staging(
+    vault_root: &Path,
+    target_dir: &Path,
+) -> Result<()> {
+    ensure_no_reparse_point(vault_root)?;
+    ensure_no_reparse_point(target_dir)?;
+    check_path_unlocked_for_move(target_dir)?;
+
+    let staging_root = vault_root.join("_recovery_staging");
+    ensure_trusted_vault_dir(&staging_root)?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dir");
+    let staged = staging_root.join(format!("{dir_name}.{}.{seq}", std::process::id()));
+    ensure_no_reparse_point(&staged)?;
+    if staged.try_exists()? {
+        bail!("暂存清理目录已存在，拒绝覆盖: {}", staged.display());
+    }
+
+    if let Err(err) = move_same_volume_no_replace(target_dir, &staged) {
+        let _ = fs::remove_dir(&staging_root);
+        return Err(err).with_context(|| {
+            format!(
+                "同卷原子移出待去重备份目录失败（备份目录内文件可能正被占用，原备份与现用文件均保持完整未删半）: {} -> {}",
+                target_dir.display(),
+                staged.display()
+            )
+        });
+    }
+
+    // 至此原索引树中的目录已原子移出；清理受控暂存副本并回收空暂存根。
+    let rm_res = fs::remove_dir_all(&staged)
+        .with_context(|| format!("清理已移出索引的暂存副本失败: {}", staged.display()));
+    let _ = fs::remove_dir(&staging_root);
+    rm_res
+}
+
 /// 将目标文件或目录安全移动到隔离保险箱：
-/// - 若保险箱目标尚不存在：先尝试同卷 rename；失败时通过独立暂存+全字节完整性校验落盘后才删除源；
-/// - 若保险箱目标已存在：仅当双方结构与内容完全一致时才清理源，否则保留双方不动并报错，绝不丢文件。
+/// - 若保险箱目标尚不存在：优先执行同卷原子移动（不覆盖、不跨卷复制）；
+///   遇到同卷占用/权限错误（如 os error 32 / 5）立即中止，绝不降级为“复制后删除”造成半删与未登记残留；
+///   仅在系统明确报告跨卷错误（`ERROR_NOT_SAME_DEVICE` / `EXDEV`）时才先校验无占用再经独立暂存+全字节校验移动。
+/// - 若保险箱目标已存在：仅当双方结构与内容完全一致且源无占用时才清理源，否则保留双方不动并报错，绝不丢文件。
 pub fn move_to_vault(src: &Path, vault_dst: &Path) -> Result<bool> {
     if !src.exists() {
         return Ok(false);
@@ -878,12 +1097,28 @@ pub fn move_to_vault(src: &Path, vault_dst: &Path) -> Result<bool> {
                 vault_dst.display()
             );
         }
-    } else if fs::rename(src, vault_dst).is_ok() {
-        return Ok(true);
-    } else if src.is_dir() {
-        copy_dir_via_staging(src, vault_dst)?;
+        check_path_unlocked_for_move(src)?;
     } else {
-        copy_file_via_staging(src, vault_dst)?;
+        match move_same_volume_no_replace(src, vault_dst) {
+            Ok(()) => return Ok(true),
+            Err(err) if is_cross_device_error(&err) => {
+                check_path_unlocked_for_move(src)?;
+                if src.is_dir() {
+                    copy_dir_via_staging(src, vault_dst)?;
+                } else {
+                    copy_file_via_staging(src, vault_dst)?;
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "同卷原子移入保险箱失败（文件或目录可能正被占用或无权限，源目录与保险箱均未做部分删改）: {} -> {}",
+                        src.display(),
+                        vault_dst.display()
+                    )
+                });
+            }
+        }
     }
 
     if src.is_dir() {
@@ -918,13 +1153,26 @@ pub fn restore_from_vault(vault_src: &Path, dst: &Path) -> Result<bool> {
                 vault_src.display()
             );
         }
-        if fs::rename(vault_src, dst).is_ok() {
-            reset_dacl_to_inherit_recursive(dst)?;
-            return Ok(true);
+        match move_same_volume_no_replace(vault_src, dst) {
+            Ok(()) => {
+                reset_dacl_to_inherit_recursive(dst)?;
+                return Ok(true);
+            }
+            Err(err) if is_cross_device_error(&err) => {
+                copy_file_via_staging(vault_src, dst)?;
+                fs::remove_file(vault_src)?;
+                return Ok(true);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "同卷原子还原文件失败（文件可能正被占用或无权限）: {} -> {}",
+                        vault_src.display(),
+                        dst.display()
+                    )
+                });
+            }
         }
-        copy_file_via_staging(vault_src, dst)?;
-        fs::remove_file(vault_src)?;
-        return Ok(true);
     }
 
     // 目录还原：禁止直接删除已有不同内容的目标目录。
@@ -939,13 +1187,24 @@ pub fn restore_from_vault(vault_src: &Path, dst: &Path) -> Result<bool> {
             vault_src.display()
         );
     }
-    if fs::rename(vault_src, dst).is_ok() {
-        reset_dacl_to_inherit_recursive(dst)?;
-        return Ok(true);
+    match move_same_volume_no_replace(vault_src, dst) {
+        Ok(()) => {
+            reset_dacl_to_inherit_recursive(dst)?;
+            Ok(true)
+        }
+        Err(err) if is_cross_device_error(&err) => {
+            copy_dir_via_staging(vault_src, dst)?;
+            fs::remove_dir_all(vault_src)?;
+            Ok(true)
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "同卷原子还原目录失败（目录或文件可能正被占用或无权限）: {} -> {}",
+                vault_src.display(),
+                dst.display()
+            )
+        }),
     }
-    copy_dir_via_staging(vault_src, dst)?;
-    fs::remove_dir_all(vault_src)?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -1360,6 +1619,137 @@ mod tests {
             assert_eq!(ctrl & SE_DACL_PROTECTED, exp_ctrl & SE_DACL_PROTECTED);
             assert_eq!(sddl, *exp_sddl, "还原后 ACL 应与同级新创建对象一致");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_to_vault_and_lock_probe_fail_atomically_on_real_locked_dir_child() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("locked_move_atomic");
+        let ver = dir.join("6.0.2.47");
+        let src_data = ver.join(r"Plugins\data");
+        let vault_data = dir.join(r"_bettermipc_vault\files\Plugins\data");
+        fs::create_dir_all(&src_data).unwrap();
+        let files = [
+            ("bc40176faf25412aba25222375892f17", &b""[..]),
+            ("rubbish.dat", &b"dat-bytes"[..]),
+            ("rubbish.db", &b"sqlite-db-bytes"[..]),
+            ("rubbish_template.db", &b"template-bytes"[..]),
+        ];
+        for (name, bytes) in files {
+            fs::write(src_data.join(name), bytes).unwrap();
+        }
+
+        // 1. 模拟 SQLite 共享读写、禁止删除句柄（FILE_SHARE_READ | FILE_SHARE_WRITE = 3）
+        let lock_rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(1 | 2)
+            .open(src_data.join("rubbish.db"))
+            .unwrap();
+
+        let locked = check_paths_unlocked_for_move(&ver, &[r"Plugins\data".to_string()]).unwrap();
+        assert!(
+            locked
+                .iter()
+                .any(|(p, _)| p.eq_ignore_ascii_case(r"Plugins\data\rubbish.db")),
+            "占用探针必须捕获目录内被 SQLite 式句柄锁定的子文件: {locked:?}"
+        );
+
+        let err = move_to_vault(&src_data, &vault_data).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("同卷原子移入保险箱失败"),
+            "同卷占用失败绝不可降级为复制再删除: {err:#}"
+        );
+        assert!(!vault_data.exists(), "同卷原子移入失败后保险箱侧必须零残留");
+        for (name, bytes) in files {
+            assert_eq!(
+                fs::read(src_data.join(name)).unwrap(),
+                bytes,
+                "源目录文件 {name} 必须 100% 保持完整未删半"
+            );
+        }
+        drop(lock_rw);
+
+        // 2. 独占句柄（share_mode = 0）同样必须在探针与原子移入处被拦截
+        let lock_excl = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(src_data.join("rubbish.db"))
+            .unwrap();
+        assert!(
+            !check_paths_unlocked_for_move(&ver, &[r"Plugins\data".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(move_to_vault(&src_data, &vault_data).is_err());
+        assert!(!vault_data.exists());
+        drop(lock_excl);
+
+        // 3. 释放句柄后探针通过且原子移入成功
+        assert!(
+            check_paths_unlocked_for_move(&ver, &[r"Plugins\data".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(move_to_vault(&src_data, &vault_data).unwrap());
+        assert!(!src_data.exists());
+        for (name, bytes) in files {
+            assert_eq!(fs::read(vault_data.join(name)).unwrap(), bytes);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_evict_dir_via_vault_staging_fails_atomically_when_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("locked_evict_staging");
+        let vault = dir.join("_bettermipc_vault");
+        let vault_data = vault.join(r"files\Plugins\data");
+        fs::create_dir_all(&vault_data).unwrap();
+        let files = [
+            ("bc40176faf25412aba25222375892f17", &b""[..]),
+            ("rubbish.dat", &b"dat-bytes"[..]),
+            ("rubbish.db", &b"sqlite-db-bytes"[..]),
+            ("rubbish_template.db", &b"template-bytes"[..]),
+        ];
+        for (name, bytes) in files {
+            fs::write(vault_data.join(name), bytes).unwrap();
+        }
+
+        let lock_rw = OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(vault_data.join("rubbish.db"))
+            .unwrap();
+
+        let err = atomic_evict_dir_via_vault_staging(&vault, &vault_data).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("正被占用"),
+            "保险箱重复目录被占用时必须提前拒绝: {err:#}"
+        );
+        for (name, bytes) in files {
+            assert_eq!(
+                fs::read(vault_data.join(name)).unwrap(),
+                bytes,
+                "去重失败时保险箱内原备份 {name} 绝不可被删半"
+            );
+        }
+        assert!(
+            !vault.join("_recovery_staging").exists(),
+            "未进入移出阶段前不应残留暂存目录"
+        );
+        drop(lock_rw);
+
+        atomic_evict_dir_via_vault_staging(&vault, &vault_data).unwrap();
+        assert!(!vault_data.exists());
+        assert!(!vault.join("_recovery_staging").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

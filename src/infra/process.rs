@@ -11,11 +11,56 @@ use anyhow::bail;
 #[cfg(windows)]
 mod identity;
 
+pub const VERSION_60039: &str = "6.0.0.39";
 pub const VERSION_60230: &str = "6.0.2.30";
-pub const SUPPORTED_VERSIONS: [&str; 2] = ["6.0.0.39", VERSION_60230];
+pub const VERSION_60247: &str = "6.0.2.47";
+pub const SUPPORTED_VERSIONS: [&str; 3] = [VERSION_60039, VERSION_60230, VERSION_60247];
+
+/// 绝对禁止终止的核心互联与系统宿主进程（即使被误传入 names 也一律跳过）。
+pub const NEVER_KILL_PROCESSES: &[&str] = &[
+    "XiaomiHost.exe",
+    "XiaomiClipboard.exe",
+    "MiScreenShare.exe",
+    "micont_service.exe",
+    "XiaomiService.exe",
+    "MiDeviceService.exe",
+    "MiService.exe",
+];
+
+pub fn is_never_kill_process(name: &str) -> bool {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    NEVER_KILL_PROCESSES.iter().any(|protected| {
+        let p_stem = Path::new(protected)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(protected);
+        name.eq_ignore_ascii_case(protected) || stem.eq_ignore_ascii_case(p_stem)
+    })
+}
 
 pub fn is_supported_version(version: &str) -> bool {
     SUPPORTED_VERSIONS.contains(&version)
+}
+
+/// 返回所有严格早于 `version` 的受支持旧版本（按版本从旧到新）。
+pub fn older_supported_versions(version: &str) -> Vec<&'static str> {
+    let Some(cur) = parse_version(version) else {
+        return Vec::new();
+    };
+    SUPPORTED_VERSIONS
+        .iter()
+        .copied()
+        .filter(|v| parse_version(v).is_some_and(|n| n < cur))
+        .collect()
+}
+
+pub fn is_upgrade_pair(from: &str, to: &str) -> bool {
+    is_supported_version(from)
+        && is_supported_version(to)
+        && parse_version(from) < parse_version(to)
 }
 
 pub fn find_install_root() -> Option<PathBuf> {
@@ -59,6 +104,41 @@ pub(crate) fn verify_publisher(p: &Path) -> Result<()> {
     {
         let _ = p;
         bail!("需要在 Windows 上确认程序发布者签名")
+    }
+}
+
+pub(crate) fn verify_ai_service_publisher(p: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        identity::verify_ai_service_binary_publisher(p)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        bail!("需要在 Windows 上确认 AIService 发布者签名")
+    }
+}
+
+pub(crate) fn file_version(p: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        identity::version(p)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        bail!("需要在 Windows 上读取文件版本")
+    }
+}
+
+pub(crate) fn registered_ai_service_install() -> Option<(PathBuf, Option<String>)> {
+    #[cfg(windows)]
+    {
+        identity::registered_ai_service_install()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -233,19 +313,30 @@ pub fn list_running_in_dir(_dir: &Path, _names: &[&str]) -> Result<Vec<String>> 
 }
 
 /// 仅对已核验位于目标目录内的指定驻留进程执行终止（用于用户明确确认后的服务/文件解锁）。
+/// 绝不终止核心受保护进程（`NEVER_KILL_PROCESSES`）或目录外进程，并携带 `SYNCHRONIZE` 权限等待退出并复检。
 #[cfg(windows)]
 pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
 
-    if names.is_empty() || !dir.is_dir() {
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+    const STILL_ACTIVE: u32 = 259;
+
+    let allowed_names: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| !is_never_kill_process(name))
+        .collect();
+    if allowed_names.is_empty() || !dir.is_dir() {
         return Ok(Vec::new());
     }
     let base = fs::canonicalize(dir)?;
-    let candidates = matching_processes_in_dir(&base, names);
+    let candidates = matching_processes_in_dir(&base, &allowed_names);
     let self_pid = std::process::id();
     let mut terminated = std::collections::BTreeSet::new();
 
@@ -255,7 +346,7 @@ pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
         }
         let handle = unsafe {
             OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
                 0,
                 pid,
             )
@@ -281,7 +372,7 @@ pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
             let Ok(canon) = fs::canonicalize(&image_path) else {
                 return Ok(None);
             };
-            if !canon.starts_with(&base) || !matches_exe_name(&canon, names) {
+            if !canon.starts_with(&base) || !matches_exe_name(&canon, &allowed_names) {
                 return Ok(None);
             }
             let exe_name = canon
@@ -289,6 +380,9 @@ pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_string();
+            if is_never_kill_process(&exe_name) {
+                return Ok(None);
+            }
             if unsafe { TerminateProcess(handle, 1) } == 0 {
                 let err = std::io::Error::last_os_error();
                 if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
@@ -296,7 +390,29 @@ pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
                 }
                 return Err(err).with_context(|| format!("结束进程 {exe_name} (PID={pid}) 失败"));
             }
-            let _ = unsafe { WaitForSingleObject(handle, 2000) };
+            let wait = unsafe { WaitForSingleObject(handle, 5000) };
+            match wait {
+                WAIT_OBJECT_0 => {
+                    let mut code: u32 = 0;
+                    if unsafe { GetExitCodeProcess(handle, &mut code) } != 0 && code == STILL_ACTIVE
+                    {
+                        bail!(
+                            "结束进程 {exe_name} (PID={pid}) 后退出码仍为 STILL_ACTIVE，句柄可能尚未释放"
+                        );
+                    }
+                }
+                WAIT_TIMEOUT => {
+                    bail!("结束进程 {exe_name} (PID={pid}) 超时（5 秒内未退出），句柄可能尚未释放");
+                }
+                WAIT_FAILED => {
+                    let err = std::io::Error::last_os_error();
+                    return Err(err)
+                        .with_context(|| format!("等待进程 {exe_name} (PID={pid}) 退出失败"));
+                }
+                other => {
+                    bail!("等待进程 {exe_name} (PID={pid}) 退出返回异常状态 (0x{other:x})");
+                }
+            }
             Ok(Some(exe_name))
         })();
 
@@ -306,6 +422,35 @@ pub fn terminate_in_dir(dir: &Path, names: &[&str]) -> Result<Vec<String>> {
         if let Some(exe_name) = res? {
             terminated.insert(exe_name);
         }
+    }
+
+    // 终止后复检目标目录内是否仍有同名驻留进程存活（防止被立即拉起或内核句柄尚未释放）。
+    let mut still_running = Vec::new();
+    for attempt in 0..5 {
+        let remaining: std::collections::BTreeSet<String> =
+            matching_processes_in_dir(&base, &allowed_names)
+                .into_iter()
+                .filter(|(pid, exe)| *pid != self_pid && !is_never_kill_process(exe))
+                .map(|(_, exe)| exe)
+                .collect();
+        if remaining.is_empty() {
+            still_running.clear();
+            break;
+        }
+        still_running = remaining.into_iter().collect();
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    if !still_running.is_empty() {
+        bail!(
+            "已发出结束请求，但目标目录内以下进程仍在运行（可能被立即拉起或挂起）：{}",
+            still_running.join(", ")
+        );
+    }
+
+    if !terminated.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
     Ok(terminated.into_iter().collect())
@@ -422,15 +567,20 @@ mod tests {
     }
     #[test]
     fn support_is_exact_and_independent_of_directory_syntax() {
-        for version in ["6.0.0.39", "6.0.2.30"] {
+        for version in ["6.0.0.39", "6.0.2.30", "6.0.2.47"] {
             assert!(is_supported_version(version));
         }
         for version in [
             "6.0.2.29",
             "6.0.2.31",
+            "6.0.2.46",
+            "6.0.2.48",
             "06.0.2.30",
             "6.0.2.030",
             "6.0.2.30 ",
+            "06.0.2.47",
+            "6.0.2.047",
+            "6.0.2.47 ",
             "6.0.0.40",
             "6.0",
             "",
@@ -438,6 +588,18 @@ mod tests {
             assert!(!is_supported_version(version), "{version}");
         }
         assert!(parse_version("6.0.2.31").is_some());
+        assert!(older_supported_versions("6.0.0.39").is_empty());
+        assert_eq!(older_supported_versions("6.0.2.30"), vec!["6.0.0.39"]);
+        assert_eq!(
+            older_supported_versions("6.0.2.47"),
+            vec!["6.0.0.39", "6.0.2.30"]
+        );
+        assert!(is_upgrade_pair("6.0.0.39", "6.0.2.30"));
+        assert!(is_upgrade_pair("6.0.0.39", "6.0.2.47"));
+        assert!(is_upgrade_pair("6.0.2.30", "6.0.2.47"));
+        assert!(!is_upgrade_pair("6.0.2.47", "6.0.2.30"));
+        assert!(!is_upgrade_pair("6.0.2.30", "6.0.2.30"));
+        assert!(!is_upgrade_pair("6.0.2.47", "6.0.2.48"));
     }
 
     #[test]
@@ -461,5 +623,118 @@ mod tests {
     fn registered_install_identity() {
         let (dir, _) = resolve_version_dir(None).unwrap();
         require_install(&dir, true).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn _sleep_helper_for_process_tests() {
+        if std::env::var_os("BETTERMIPC_TEST_SLEEP_CHILD").is_none() {
+            return;
+        }
+        use std::io::Write;
+        println!("READY");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_in_dir_waits_with_synchronize_re_verifies_and_respects_guards() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        fn spawn_helper(exe: &Path) -> ChildGuard {
+            let mut child = Command::new(exe)
+                .args([
+                    "--exact",
+                    "infra::process::tests::_sleep_helper_for_process_tests",
+                    "--nocapture",
+                ])
+                .env("BETTERMIPC_TEST_SLEEP_CHILD", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("拉起测试子进程失败");
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "测试子进程在就绪前意外退出");
+                if line.trim() == "READY" {
+                    break;
+                }
+            }
+            ChildGuard(Some(child))
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("bettermipc_proc_term_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target_dir = root.join("6.0.2.47");
+        let outside_dir = root.join("other");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let target_killable = target_dir.join("XiaomiPcHost.exe");
+        let target_protected = target_dir.join("XiaomiHost.exe");
+        let outside_killable = outside_dir.join("XiaomiPcHost.exe");
+        fs::copy(&self_exe, &target_killable).unwrap();
+        fs::copy(&self_exe, &target_protected).unwrap();
+        fs::copy(&self_exe, &outside_killable).unwrap();
+
+        let mut g_target = spawn_helper(&target_killable);
+        let mut g_protected = spawn_helper(&target_protected);
+        let mut g_outside = spawn_helper(&outside_killable);
+
+        assert_eq!(
+            list_running_in_dir(&target_dir, &["XiaomiPcHost.exe"]).unwrap(),
+            vec!["XiaomiPcHost.exe".to_string()]
+        );
+
+        let killed = terminate_in_dir(&target_dir, &["XiaomiPcHost.exe", "XiaomiHost.exe"])
+            .expect("带 SYNCHRONIZE 权限的 terminate_in_dir 应成功等待并复检退出");
+        assert_eq!(killed, vec!["XiaomiPcHost.exe".to_string()]);
+        assert!(
+            list_running_in_dir(&target_dir, &["XiaomiPcHost.exe"])
+                .unwrap()
+                .is_empty(),
+            "目标目录内 XiaomiPcHost.exe 必须已彻底退出"
+        );
+        assert!(
+            g_target.0.as_mut().unwrap().try_wait().unwrap().is_some(),
+            "terminate_in_dir 返回前应已等待目标进程退出"
+        );
+        assert!(
+            g_protected
+                .0
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "受保护核心进程 XiaomiHost.exe 绝不可被终止"
+        );
+        assert!(
+            g_outside.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "目标目录外的同名进程绝不可被终止"
+        );
+
+        drop(g_target);
+        drop(g_protected);
+        drop(g_outside);
+        let _ = fs::remove_dir_all(&root);
     }
 }

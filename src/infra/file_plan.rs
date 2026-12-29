@@ -23,6 +23,25 @@ pub(crate) enum Layer {
     A3,
 }
 
+const INDEX_HTML_LEN: usize = 1044;
+const INDEX_HTML_SHA256: &str = "b1c7552280de31bbb48762b59c84ec203e0652f02c8baf64cf573ec76ee7fff4";
+const DLL_60230_LEN: usize = 28_749_912;
+const DLL_60230_SHA256: &str = "1df923a88164c761f3a7f3a2fe109fc9832eba8426b7afbaa34075c274e3ed62";
+const DLL_60247_LEN: usize = 28_784_728;
+const DLL_60247_SHA256: &str = "9d2abe6cd577fa4ad17823ea9a77881fc405cc3a8d14b4ff7183e818a9cd18b5";
+
+fn is_index_html_known(bytes: &[u8]) -> bool {
+    bytes.len() == INDEX_HTML_LEN && Stamp::of(bytes).sha256 == INDEX_HTML_SHA256
+}
+
+fn is_dll_60230(bytes: &[u8]) -> bool {
+    bytes.len() == DLL_60230_LEN && Stamp::of(bytes).sha256 == DLL_60230_SHA256
+}
+
+fn is_dll_60247(bytes: &[u8]) -> bool {
+    bytes.len() == DLL_60247_LEN && Stamp::of(bytes).sha256 == DLL_60247_SHA256
+}
+
 impl Layer {
     fn path(self) -> &'static str {
         match self {
@@ -40,24 +59,26 @@ impl Layer {
         }
     }
 
-    // 只有应用补丁时要求与已验证的 6.0.2.30 样本一致。撤销仍以写前记录为准。
+    // 只有应用补丁时要求受支持版本且与已验证的 6.0.2.30 / 6.0.2.47 样本一致，并阻断未知版本与跨版本混用。撤销仍以写前记录为准。
     fn check_baseline(self, version: &str, original: &[u8]) -> Result<()> {
-        let new_version = version == super::process::VERSION_60230;
-        let known = match self {
-            // 两版 index.html 相同。旧版继续按原有结构特征检查，兼容历史副本。
-            Self::A1 if new_version => {
-                Stamp::of(original).sha256
-                    == "b1c7552280de31bbb48762b59c84ec203e0652f02c8baf64cf573ec76ee7fff4"
+        ensure!(
+            super::process::is_supported_version(version),
+            "不支持的小米电脑管家版本目录 {version}（仅支持 {}），已停止应用 {} 补丁",
+            super::process::SUPPORTED_VERSIONS.join(" / "),
+            self.path()
+        );
+        let known = match (self, version) {
+            // 三版 index.html 一致；6.0.2.30 / 6.0.2.47 强制校验精确摘要，6.0.0.39 保留原有结构校验兼容历史副本。
+            (Self::A1, super::process::VERSION_60230 | super::process::VERSION_60247) => {
+                is_index_html_known(original)
             }
-            Self::A2 if new_version || version == "6.0.0.39" => {
-                web_a2::is_v60230(original) == new_version
-            }
-            Self::A3 if new_version || (version == "6.0.0.39" && original.len() == 28_749_912) => {
-                let new_dll = Stamp::of(original).sha256
-                    == "1df923a88164c761f3a7f3a2fe109fc9832eba8426b7afbaa34075c274e3ed62";
-                new_dll == new_version
-            }
-            _ => true,
+            (Self::A2, super::process::VERSION_60230) => web_a2::is_v60230(original),
+            (Self::A2, super::process::VERSION_60247) => web_a2::is_v60247(original),
+            (Self::A2, _) => !web_a2::is_v60230(original) && !web_a2::is_v60247(original),
+            (Self::A3, super::process::VERSION_60230) => is_dll_60230(original),
+            (Self::A3, super::process::VERSION_60247) => is_dll_60247(original),
+            (Self::A3, _) => !is_dll_60230(original) && !is_dll_60247(original),
+            (Self::A1, _) => true,
         };
         ensure!(
             known,
@@ -461,6 +482,19 @@ impl FilePlan {
             }
         }
         self.save_journal()
+    }
+
+    pub(crate) fn existing_target_rel_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for change in &self.changes {
+            if change.before.is_some() && change.before != change.after {
+                paths.push(change.name.to_owned());
+            }
+        }
+        if self.raw.is_some() && !self.changes.is_empty() {
+            paths.push(JOURNAL.to_owned());
+        }
+        paths
     }
 
     pub(crate) fn commit(mut self) -> Result<Vec<String>> {

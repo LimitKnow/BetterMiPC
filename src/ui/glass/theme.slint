@@ -1,0 +1,89 @@
+// Original Dark Liquid Glass design tokens & embedded 9-slice optical surfaces
+// Deep graphite-blue palette with cool diffused illumination & high-contrast dark typography
+
+export global GlassTheme {
+    // Core Xiaomi HyperOS dark accent & crisp high-contrast dark-mode ink scale
+    out property <color> accent: #4c96ff;
+    out property <color> accent-hover: #6aa8ff;
+    out property <color> accent-deep: #99c5ff;
+    out property <color> accent-soft: rgba(76, 150, 255, 0.18);
+    out property <color> accent-soft-border: rgba(142, 192, 255, 0.28);
+
+    out property <color> ink-primary: #eef4ff;
+    out property <color> ink-secondary: #a8bad4;
+    out property <color> ink-muted: #7589a8;
+    out property <color> ink-on-accent: #ffffff;
+
+    // Subtle dark glass hairlines & recessed smoked surfaces (no harsh borders, no bright white)
+    out property <color> divider: rgba(168, 200, 248, 0.11);
+    out property <color> row-hover: rgba(124, 174, 255, 0.085);
+    out property <color> track-bg: rgba(9, 15, 27, 0.54);
+    out property <color> track-border: rgba(182, 212, 255, 0.14);
+    out property <color> console-bg: rgba(9, 14, 25, 0.52);
+    out property <color> console-border: rgba(178, 208, 255, 0.14);
+    out property <color> glass-rim-soft: rgba(192, 218, 255, 0.17);
+    out property <color> sub-card-bg: rgba(18, 27, 45, 0.56);
+
+    // Semantic smoked glass tints (translucent, high contrast, zero neon glare)
+    out property <color> info-bg: rgba(48, 108, 212, 0.22);
+    out property <color> info-border: rgba(132, 184, 255, 0.24);
+    out property <color> info-accent: #4c96ff;
+    out property <color> info-title: #bfe0ff;
+    out property <color> info-body: #9ac0e8;
+
+    out property <color> success-bg: rgba(24, 146, 82, 0.19);
+    out property <color> success-border: rgba(102, 224, 156, 0.24);
+    out property <color> success-accent: #2ad168;
+    out property <color> success-title: #96f2bb;
+    out property <color> success-body: #84d6a8;
+    out property <color> success-dot: #2ad168;
+
+    out property <color> warning-bg: rgba(214, 134, 18, 0.20);
+    out property <color> warning-border: rgba(248, 188, 92, 0.26);
+    out property <color> warning-accent: #f6a623;
+    out property <color> warning-title: #ffd788;
+    out property <color> warning-body: #e6c17e;
+    out property <color> warning-dot: #f6a623;
+
+    out property <color> danger-bg: rgba(216, 48, 74, 0.21);
+    out property <color> danger-border: rgba(252, 134, 154, 0.28);
+    out property <color> danger-accent: #f25268;
+    out property <color> danger-title: #ffb8c5;
+    out property <color> danger-body: #ea9dac;
+    out property <color> danger-dot: #f25268;
+
+    out property <color> neutral-bg: rgba(154, 184, 232, 0.12);
+    out property <color> neutral-border: rgba(186, 212, 252, 0.16);
+
+    // Frameless window chrome tokens
+    out property <color> window-border: rgba(176, 208, 255, 0.16);
+    out property <color> chrome-dock-bg: rgba(12, 19, 34, 0.44);
+    out property <color> chrome-dock-border: rgba(190, 218, 255, 0.15);
+    out property <color> chrome-hover: rgba(192, 218, 255, 0.14);
+    out property <color> chrome-press: rgba(192, 218, 255, 0.22);
+    out property <color> chrome-close-rest: rgba(232, 62, 82, 0.18);
+    out property <color> chrome-close-hover: #e53945;
+    out property <color> chrome-close-press: #c22634;
+
+    out property <color> scrim: rgba(5, 9, 18, 0.64);
+    out property <color> scrollbar-thumb: rgba(154, 188, 240, 0.26);
+    out property <color> scrollbar-thumb-hover: rgba(96, 162, 255, 0.56);
+
+    // Embedded original optical Dark Liquid Glass textures (9-slice: top right bottom left)
+    out property <image> ambient-bg: @image-url("ambient-bg.png");
+    out property <image> panel-shell: @image-url("panel-shell.png", nine-slice(28 30 34 30));
+    out property <image> panel-sidebar: @image-url("panel-sidebar.png", nine-slice(28 30 34 30));
+    out property <image> card-glass: @image-url("card-glass.png", nine-slice(21 23 25 23));
+    out property <image> pill-nav-active: @image-url("pill-nav-active.png", nine-slice(18 20 22 20));
+    out property <image> thumb-white: @image-url("thumb-white.png", nine-slice(13 14 15 14));
+    out property <image> thumb-azure: @image-url("thumb-azure.png", nine-slice(13 14 15 14));
+    out property <image> thumb-primary: @image-url("thumb-primary.png", nine-slice(13 14 15 14));
+    out property <image> btn-glass: @image-url("btn-glass.png", nine-slice(15 17 18 17));
+    out property <image> btn-glass-hover: @image-url("btn-glass-hover.png", nine-slice(15 17 18 17));
+    out property <image> btn-primary: @image-url("btn-primary.png", nine-slice(15 17 19 17));
+    out property <image> btn-primary-hover: @image-url("btn-primary-hover.png", nine-slice(15 17 19 17));
+    out property <image> btn-amber: @image-url("btn-amber.png", nine-slice(15 17 19 17));
+    out property <image> btn-danger: @image-url("btn-danger.png", nine-slice(15 17 19 17));
+    out property <image> btn-rose-soft: @image-url("btn-rose-soft.png", nine-slice(15 17 18 17));
+    out property <image> modal-glass: @image-url("modal-glass.png", nine-slice(32 36 40 36));
+}

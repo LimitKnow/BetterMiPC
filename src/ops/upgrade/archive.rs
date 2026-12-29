@@ -25,6 +25,7 @@ pub(super) struct Snapshot {
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub id: String,
+    pub source_version: String,
     pub before_install: bool,
     pub created_at: String,
     pub summary: String,
@@ -38,7 +39,7 @@ impl Profile {
             "覆盖后"
         };
         let short = self.id.get(..12).unwrap_or(&self.id);
-        let mut parts = vec![format!("{OLD} · {phase}")];
+        let mut parts = vec![format!("{} · {phase}", self.source_version)];
         if !self.created_at.is_empty() {
             parts.push(self.created_at.clone());
         }
@@ -192,7 +193,12 @@ fn summarize_config(cfg: &SlimmerConfig) -> String {
     .into_iter()
     .filter(|m| m.is_active())
     .count();
-    format!("界面{ui_active}项 · 后台{svc_active}组")
+    let opt_active = cfg.background_opt.active_count();
+    if opt_active > 0 {
+        format!("界面{ui_active}项 · 后台{svc_active}组 · 优化{opt_active}项")
+    } else {
+        format!("界面{ui_active}项 · 后台{svc_active}组")
+    }
 }
 
 fn parse_migrated_config(path: &Path, vault: &str, offline: bool) -> Result<SlimmerConfig> {
@@ -216,13 +222,26 @@ fn parse_migrated_config(path: &Path, vault: &str, offline: bool) -> Result<Slim
     }
     let old: SlimmerConfig = serde_json::from_value(raw)?;
     ensure!(old.files_only == offline, "不能跨在线/离线模式迁移");
-    // 只传递白名单选项。互联自愈与旧版本清理均须另行确认。
+    // 只传递白名单选项。互联自愈、后台优化新开关（宿主/手势/远程桌面/AI/OSD静默等待）与旧版本清理均不自动迁移，须另行确认。
     Ok(SlimmerConfig {
         ui: old.ui,
         services: old.services,
+        background_opt: crate::config::BackgroundOptConfig::all_keep(),
         lan_continuity_fix: false,
         files_only: offline,
     })
+}
+
+fn is_allowed_vault_name(vault: &str, source: &str) -> bool {
+    if matches!(
+        vault,
+        backup::VAULT_DIR_NAME | backup::LEGACY_VAULT_DIR_NAME
+    ) {
+        return true;
+    }
+    process::is_supported_version(source)
+        && source != process::VERSION_60039
+        && vault == format!("{}_{source}", backup::VAULT_DIR_NAME)
 }
 
 impl Snapshot {
@@ -237,13 +256,21 @@ impl Snapshot {
         let root = source_dir.parent().context("缺少安装根")?;
         let mut items = BTreeMap::new();
         let mut data_bytes = 0u64;
-        let vault = backup::shared_vault_for(source_dir);
+        let vault = if source_tag == UNKNOWN_SOURCE {
+            backup::shared_vault_for(source_dir)
+        } else {
+            backup::vault_root_for(source_dir)
+        };
         let vault = if vault.try_exists()? {
             let name = vault
                 .file_name()
                 .and_then(|v| v.to_str())
                 .context("保险箱名无效")?;
             ensure!(vault.is_dir(), "旧保险箱路径异常");
+            ensure!(
+                is_allowed_vault_name(name, source_tag),
+                "旧保险箱名称与来源版本不符：{name}"
+            );
             let (digest, size) = services::measure_backup(&vault)?;
             data_bytes = size;
             items.insert(name.to_owned(), digest);
@@ -251,12 +278,17 @@ impl Snapshot {
         } else {
             None
         };
-        for item in extras {
-            let rel = format!("{OLD}/{item}");
-            let path = backup::safe_join_under(root, &rel)?;
-            let (digest, size) = services::measure_backup(&path)?;
-            data_bytes = data_bytes.checked_add(size).context("归档大小超出范围")?;
-            ensure!(items.insert(rel, digest).is_none(), "归档中有重复路径");
+        let known_source = process::is_supported_version(source_tag);
+        if known_source {
+            for item in extras {
+                let rel = format!("{source_tag}/{item}");
+                let path = backup::safe_join_under(root, &rel)?;
+                let (digest, size) = services::measure_backup(&path)?;
+                data_bytes = data_bytes.checked_add(size).context("归档大小超出范围")?;
+                ensure!(items.insert(rel, digest).is_none(), "归档中有重复路径");
+            }
+        } else {
+            ensure!(extras.is_empty(), "未知来源快照不得包含版本目录文件");
         }
         Ok(Self {
             schema: 1,
@@ -265,7 +297,7 @@ impl Snapshot {
             before_install,
             root_id: root_id(source_dir)?,
             vault,
-            has_config: has_config && source_tag == OLD,
+            has_config: has_config && known_source,
             data_bytes,
             items,
         })
@@ -289,16 +321,13 @@ impl Snapshot {
         );
         if let Some(vault) = &self.vault {
             ensure!(
-                matches!(
-                    vault.as_str(),
-                    backup::VAULT_DIR_NAME | backup::LEGACY_VAULT_DIR_NAME
-                ) && self.items.contains_key(vault),
+                is_allowed_vault_name(vault, &self.source) && self.items.contains_key(vault),
                 "归档的保险箱索引异常"
             );
         } else {
             ensure!(!self.has_config, "归档缺少配置所在的保险箱");
         }
-        if self.source != OLD {
+        if !process::is_supported_version(&self.source) {
             ensure!(!self.has_config, "未知来源快照禁止包含可迁移配置");
         }
         Ok(())
@@ -405,51 +434,112 @@ pub(super) fn unknown_source_tag() -> &'static str {
 }
 
 pub(super) fn profiles(dir: &Path, offline: bool, notes: &mut Vec<String>) -> Result<Vec<Profile>> {
-    let shelf = history_for(dir, OLD)?;
-    if !shelf.try_exists()? {
-        return Ok(Vec::new());
-    }
+    let current = version(dir)?;
     let mut found = Vec::new();
-    for entry in fs::read_dir(&shelf)? {
-        let entry = entry?;
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if !valid_id(&id) {
-            if id.starts_with(".pending-") {
-                notes.push("有未发布的暂存目录，已跳过并保留。".into());
-            }
+    for src in process::older_supported_versions(current).into_iter().rev() {
+        let shelf = history_for(dir, src)?;
+        if !shelf.try_exists()? {
             continue;
         }
-        match Snapshot::read_from(dir, &id, offline, OLD) {
-            Ok((snapshot, path)) if snapshot.has_config => {
-                let modified = entry.metadata()?.modified()?;
-                let summary = snapshot
-                    .vault
-                    .as_deref()
-                    .and_then(|v| parse_migrated_config(&path, v, offline).ok())
-                    .map(|cfg| summarize_config(&cfg))
-                    .unwrap_or_default();
-                found.push((
-                    modified,
-                    Profile {
-                        id,
-                        before_install: snapshot.before_install,
-                        created_at: format_local_time(modified),
-                        summary,
-                    },
-                ));
+        for entry in fs::read_dir(&shelf)? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !valid_id(&id) {
+                if id.starts_with(".pending-") {
+                    notes.push("有未发布的暂存目录，已跳过并保留。".into());
+                }
+                continue;
             }
-            Ok(_) => (),
-            Err(err) => notes.push(format!("跳过快照 {} · {err:#}", &id[..12])),
+            match Snapshot::read_from(dir, &id, offline, src) {
+                Ok((snapshot, path)) if snapshot.has_config => {
+                    let modified = entry.metadata()?.modified()?;
+                    let summary = snapshot
+                        .vault
+                        .as_deref()
+                        .and_then(|v| parse_migrated_config(&path, v, offline).ok())
+                        .map(|cfg| summarize_config(&cfg))
+                        .unwrap_or_default();
+                    found.push((
+                        modified,
+                        Profile {
+                            id,
+                            source_version: src.to_owned(),
+                            before_install: snapshot.before_install,
+                            created_at: format_local_time(modified),
+                            summary,
+                        },
+                    ));
+                }
+                Ok(_) => (),
+                Err(err) => notes.push(format!("跳过快照 {} · {err:#}", &id[..12])),
+            }
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                process::parse_version(&b.1.source_version)
+                    .cmp(&process::parse_version(&a.1.source_version))
+            })
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
     Ok(found.into_iter().map(|(_, profile)| profile).collect())
 }
 
 pub(super) fn choices(dir: &Path, id: &str, offline: bool) -> Result<SlimmerConfig> {
-    let (snapshot, path) = Snapshot::read_from(dir, id, offline, OLD)?;
-    snapshot.verify(&path)?;
-    ensure!(snapshot.has_config, "此快照没有保存的选择");
-    let vault = snapshot.vault.context("缺少归档保险箱")?;
-    parse_migrated_config(&path, &vault, offline)
+    checked_id(id)?;
+    let current = version(dir)?;
+    for src in process::older_supported_versions(current).into_iter().rev() {
+        let candidate = backup::safe_join_under(&history_for(dir, src)?, id)?;
+        if candidate.try_exists()? {
+            let (snapshot, path) = Snapshot::read_from(dir, id, offline, src)?;
+            snapshot.verify(&path)?;
+            ensure!(snapshot.has_config, "此快照没有保存的选择");
+            let vault = snapshot.vault.context("缺少归档保险箱")?;
+            return parse_migrated_config(&path, &vault, offline);
+        }
+    }
+    anyhow::bail!("未找到可迁移的旧版快照，请重新检查")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_migrated_config_resets_all_background_opt_switches_and_lan_fix() {
+        let root = std::env::temp_dir().join(format!(
+            "bettermipc_archive_migrate_bgopt_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let vault_dir = root.join(backup::VAULT_DIR_NAME);
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let mut old = SlimmerConfig::recommended_remove();
+        old.files_only = false;
+        old.lan_continuity_fix = true;
+        old.background_opt = crate::config::BackgroundOptConfig {
+            disable_pchost: true,
+            disable_gesture: true,
+            disable_remote_desk: true,
+            disable_ai_service: true,
+            osd_quiet: true,
+        };
+        old.save_to_file(&vault_dir.join(crate::ops::APPLIED_CONFIG_NAME))
+            .unwrap();
+
+        let migrated = parse_migrated_config(&root, backup::VAULT_DIR_NAME, false).unwrap();
+        assert_eq!(migrated.ui, old.ui);
+        assert_eq!(migrated.services, old.services);
+        assert!(!migrated.lan_continuity_fix);
+        assert_eq!(
+            migrated.background_opt,
+            crate::config::BackgroundOptConfig::all_keep(),
+            "跨版本迁移绝不可自动开启任何后台优化新开关"
+        );
+        assert!(parse_migrated_config(&root, backup::VAULT_DIR_NAME, true).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -1,8 +1,9 @@
-//! 小米电脑管家 6.0.0.39 → 6.0.2.30。检查、归档、载入选择与应用是相互独立的操作。
+//! 小米电脑管家跨版本升级助手（6.0.0.39 / 6.0.2.30 → 6.0.2.47，兼容 6.0.0.39 → 6.0.2.30）。
+//! 检查、归档、载入选择与应用是相互独立的操作。
 use super::{lock_scope, read_saved_config, resolve_operation_dir};
 use crate::config::SlimmerConfig;
 use crate::infra::{backup, file_plan, process};
-use crate::patches::{continuity, services};
+use crate::patches::{background_opt, continuity, services};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,14 +15,11 @@ mod owner;
 pub use archive::Profile;
 pub(super) use owner::{check_current, record_current};
 
-const OLD: &str = "6.0.0.39";
-const NEW: &str = process::VERSION_60230;
-
 fn version(dir: &Path) -> Result<&str> {
     dir.file_name()
         .and_then(|name| name.to_str())
         .filter(|s| process::is_supported_version(s))
-        .context("升级助手仅适用于 6.0.0.39 → 6.0.2.30，请直接选择版本目录")
+        .context("升级助手仅适用于受支持版本（6.0.0.39 / 6.0.2.30 / 6.0.2.47），请直接选择版本目录")
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -38,9 +36,10 @@ fn valid_id(id: &str) -> bool {
 pub(super) fn foreign_source(
     dir: &Path,
     state: Option<&services::ServicePruneState>,
+    opt_state: Option<&background_opt::BackgroundOptState>,
 ) -> Result<Option<String>> {
-    let source = owner::source(dir, state, None)?;
-    if source.is_none() && owner::unattributed(dir, state)? {
+    let source = owner::source(dir, state, opt_state, None)?;
+    if source.is_none() && owner::unattributed(dir, state, opt_state)? {
         return Ok(Some("来源未知".into()));
     }
     Ok(source.filter(|src| !dir.file_name().is_some_and(|name| name == src.as_str())))
@@ -95,7 +94,7 @@ impl Review {
         }
         if !self.profiles.is_empty() {
             lines.push(
-                "可载入旧版界面与后台选择。请逐项复核，尤其是 B2 移除；互联自愈默认关闭。".into(),
+                "可载入旧版界面与后台选择。请逐项复核，尤其是 B2 移除；互联自愈与后台优化新开关默认关闭。".into(),
             );
         }
         lines.join("\n")
@@ -104,6 +103,8 @@ impl Review {
 
 struct Plan {
     review: Review,
+    source_dir: PathBuf,
+    stale_versions: Vec<&'static str>,
     snapshot: Option<archive::Snapshot>,
     guard: Option<String>,
     b1_residues: Vec<services::B1Residue>,
@@ -121,7 +122,7 @@ fn locked<T>(
     f(&dir)
 }
 
-fn shared_vault_has_only_owner(vault: &Path) -> Result<bool> {
+fn vault_has_only_owner(vault: &Path) -> Result<bool> {
     fn visit(dir: &Path, is_root: bool) -> Result<bool> {
         if !dir.try_exists()? {
             return Ok(true);
@@ -148,27 +149,34 @@ fn shared_vault_has_only_owner(vault: &Path) -> Result<bool> {
 fn build(dir: &Path, offline: bool) -> Result<Plan> {
     let current = version(dir)?;
     let root = dir.parent().context("无法确定安装根")?;
-    let state = services::load_state_checked(dir)?.unwrap_or_default();
-    let source = owner::source(dir, Some(&state), Some(offline))?;
+    let current_state = services::load_state_checked(dir)?.unwrap_or_default();
+    let current_opt_state = background_opt::load_state_checked(dir)?.unwrap_or_default();
+    let source = owner::source(
+        dir,
+        Some(&current_state),
+        Some(&current_opt_state),
+        Some(offline),
+    )?;
     let crossing = source.as_deref().is_some_and(|v| v != current);
-    let unattributed =
-        current == NEW && source.is_none() && owner::unattributed(dir, Some(&state))?;
-    ensure!(
-        !crossing || (source.as_deref() == Some(OLD) && current == NEW),
-        "仅支持从 {OLD} 升级到 {NEW}，拒绝反向或未知版本的迁移"
-    );
-    let source_dir = if crossing {
-        root.join(OLD)
+    let unattributed = current != process::VERSION_60039
+        && source.is_none()
+        && owner::unattributed(dir, Some(&current_state), Some(&current_opt_state))?;
+    if crossing {
+        let src = source.as_deref().unwrap_or_default();
+        ensure!(
+            process::is_upgrade_pair(src, current),
+            "仅支持向更高受支持版本升级（6.0.0.39 / 6.0.2.30 → 6.0.2.47，或 6.0.0.39 → 6.0.2.30），拒绝反向或未知版本的迁移"
+        );
+    }
+    let source_dir = if let Some(src) = source.as_deref().filter(|v| *v != current) {
+        root.join(src)
     } else {
         dir.to_path_buf()
     };
     backup::ensure_no_reparse_point(&source_dir)?;
-    let vault = backup::vault_root_for(dir);
-    ensure!(
-        backup::vault_root_for(&source_dir) == vault,
-        "旧版与当前目标的保险箱归属不一致"
-    );
-    if vault == backup::shared_vault_for(dir) {
+    let current_vault = backup::vault_root_for(dir);
+    let source_vault = backup::vault_root_for(&source_dir);
+    if source_vault == backup::shared_vault_for(&source_dir) {
         let modern = backup::safe_join_under(root, backup::VAULT_DIR_NAME)?;
         let legacy = backup::safe_join_under(root, backup::LEGACY_VAULT_DIR_NAME)?;
         ensure!(
@@ -176,13 +184,37 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
             "同时发现两套共享保险箱，请先核对来源"
         );
     }
+    let state = if source_vault == current_vault {
+        current_state
+    } else {
+        services::load_state_checked(&source_dir)?.unwrap_or_default()
+    };
+    let opt_state = if source_vault == current_vault {
+        current_opt_state
+    } else {
+        background_opt::load_state_checked(&source_dir)?.unwrap_or_default()
+    };
     let raw_saved = read_saved_config(&source_dir)?;
     ensure!(
         raw_saved.as_ref().is_none_or(|c| c.files_only == offline),
         "保存配置的在线/离线范围与本次目标不同，拒绝迁移"
     );
     let saved = if unattributed { None } else { raw_saved };
-    let before = current == OLD;
+    let stale_versions = process::older_supported_versions(current);
+    let can_prepare_current = current != process::VERSION_60247;
+    let current_has_active = if current == process::VERSION_60039 {
+        true
+    } else if can_prepare_current && !crossing && !unattributed {
+        saved.is_some()
+            || !state.is_empty()
+            || !opt_state.is_empty()
+            || !continuity::load_state_checked(dir)?.is_empty()
+            || file_plan::has_verified_current_journal(dir)?
+    } else {
+        false
+    };
+    let before = !crossing && !unattributed && can_prepare_current && current_has_active;
+
     let mut audit = services::UpgradeAudit::default();
     let scope = if offline {
         "离线副本"
@@ -192,24 +224,40 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
     audit
         .notes
         .push(format!("{current} · {scope} · {}", dir.display()));
+    if source_vault != current_vault {
+        audit
+            .notes
+            .push(format!("来源保险箱 · {}", source_vault.display()));
+    }
     audit
         .notes
-        .push(format!("当前保险箱 · {}", vault.display()));
+        .push(format!("当前保险箱 · {}", current_vault.display()));
     let mut profiles = Vec::new();
     let mut snapshot = None;
     let mut action = None;
     let guard = (|| -> Result<Option<String>> {
         services::check_upgrade_records(&source_dir, &state, offline)?;
+        background_opt::check_upgrade_records(&source_dir, &opt_state, offline)?;
         if offline {
             audit
                 .notes
                 .push("未查询系统服务、计划任务或进程拦截设置。".into());
         } else {
-            services::inspect_upgrade_system(&state, !before, &mut audit)?;
+            services::inspect_upgrade_system(&state, !before, &stale_versions, &mut audit)?;
+            background_opt::inspect_upgrade_services(
+                &opt_state,
+                !before,
+                &stale_versions,
+                &mut audit,
+            )?;
         }
         let guard = continuity::inspect_upgrade(&source_dir, offline, &mut audit)?;
         if before || crossing || unattributed {
-            let (mut extras, partial_note) = file_plan::upgrade_files(&source_dir, false, !before)?;
+            let (mut extras, partial_note) = if unattributed {
+                (Vec::new(), None)
+            } else {
+                file_plan::upgrade_files(&source_dir, false, !before)?
+            };
             if let Some(note) = partial_note {
                 audit.notes.push(note);
             }
@@ -219,6 +267,7 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
                 }
                 if saved.is_none()
                     && !state.has_any_persisted_data()
+                    && !opt_state.has_any_persisted_data()
                     && extras.is_empty()
                     && continuity::load_state_checked(dir)?.is_empty()
                 {
@@ -234,39 +283,58 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
                         "共享保险箱未记录来源版本，无法自动导入旧版配置。确认后将按只读证据归档原保险箱（原地保留）并启用新版独立保险箱。".into(),
                     );
                 } else {
+                    let src_ver = source.as_deref().unwrap_or_default();
                     let clean_reverted = saved.is_none()
                         && !state.has_any_persisted_data()
+                        && !opt_state.has_any_persisted_data()
                         && extras.is_empty()
                         && continuity::load_state_checked(&source_dir)?.is_empty()
                         && audit.b1_residues.is_empty()
                         && audit.blockers.is_empty()
-                        && shared_vault_has_only_owner(&vault)?;
+                        && vault_has_only_owner(&source_vault)?;
                     if clean_reverted {
                         audit.notes.push(format!(
-                            "旧版 {OLD} 已完整还原，新版三份原件已核验。可直接启用新版独立保险箱（保留旧保险箱记录，不生成重复空快照）。"
+                            "旧版 {src_ver} 已完整还原，新版三份原件已核验。可直接启用新版独立保险箱（保留旧保险箱记录，不生成重复空快照）。"
                         ));
                         action = Some(Action::SwitchVault);
                         return Ok(guard);
                     }
                     audit.notes.push(format!(
-                        "检测到覆盖升级 {OLD} → {NEW}，新版三份原件已核验。"
+                        "检测到覆盖升级 {src_ver} → {current}，新版三份原件已核验。"
                     ));
                     if !source_dir.try_exists()? {
                         audit
                             .notes
                             .push("原版本目录已消失，仅能保存现存保险箱，无法补回旧原件。".into());
                     }
-                    audit.notes.push(
-                        "保留共享保险箱，启用新版独立目录。不导入旧服务、任务 XML 或文件。".into(),
-                    );
+                    if source_vault == backup::shared_vault_for(&source_dir) {
+                        audit.notes.push(
+                            "保留共享保险箱，启用新版独立目录。不导入旧服务、任务 XML 或文件。"
+                                .into(),
+                        );
+                    } else {
+                        audit.notes.push(format!(
+                            "保留旧版独立保险箱（{}），启用新版独立目录。不导入旧服务、任务 XML 或文件。",
+                            source_vault
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or_default()
+                        ));
+                    }
                 }
             }
             if !unattributed {
-                for rel in &state.renamed_disabled_files {
+                for rel in state
+                    .renamed_disabled_files
+                    .iter()
+                    .chain(opt_state.disabled_plugins.iter())
+                {
                     let name = format!("{rel}.disabled");
                     let path = backup::safe_join_under(&source_dir, &name)?;
                     if path.is_file() {
-                        extras.push(name);
+                        if !extras.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+                            extras.push(name);
+                        }
                     } else if before {
                         anyhow::bail!("缺少原版停用文件：{name}");
                     } else {
@@ -278,7 +346,7 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
             }
             audit.notes.push(format!(
                 "后台记录 {} 项，旧目录备份及辅助文件 {} 项，{}。",
-                state.total_items(),
+                state.total_items() + opt_state.total_items(),
                 extras.len(),
                 if saved.is_some() {
                     "有已保存的选择"
@@ -299,8 +367,10 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
             }
             let source_tag = if unattributed {
                 archive::unknown_source_tag()
+            } else if crossing {
+                source.as_deref().unwrap_or(current)
             } else {
-                OLD
+                current
             };
             let snap = archive::Snapshot::collect_with_source(
                 &source_dir,
@@ -335,7 +405,7 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
                 Action::Isolate
             });
             snapshot = Some(snap);
-        } else if saved.is_some() || !state.is_empty() {
+        } else if saved.is_some() || !state.is_empty() || !opt_state.is_empty() {
             audit
                 .notes
                 .push("新版已有配置或活动记录。如需重新迁移，请先在新版还原并复查。".into());
@@ -386,6 +456,8 @@ fn build(dir: &Path, offline: bool) -> Result<Plan> {
             profiles,
             has_guard_receipt,
         },
+        source_dir,
+        stale_versions,
         snapshot,
         guard,
         b1_residues: audit.b1_residues,
@@ -507,11 +579,22 @@ fn execute_plan(dir: &Path, files_only: bool, action: Action, plan: Plan) -> Res
             ensure!(path.is_dir(), "快照发布后缺失");
             logs.push(format!("已核验快照 · {}", path.display()));
             logs.push(format!("快照编号 · {id}"));
-            logs.extend(services::cleanup_upgrade_b1_residues(&plan.b1_residues)?);
-            let state = services::load_state_checked(dir)?.unwrap_or_default();
+            logs.extend(services::cleanup_upgrade_b1_residues(
+                &plan.b1_residues,
+                &plan.stale_versions,
+            )?);
+            let state = services::load_state_checked(&plan.source_dir)?.unwrap_or_default();
+            let opt_state =
+                background_opt::load_state_checked(&plan.source_dir)?.unwrap_or_default();
             let mut recheck = services::UpgradeAudit::default();
-            services::inspect_upgrade_system(&state, true, &mut recheck)?;
-            let fresh_guard = continuity::inspect_upgrade(dir, false, &mut recheck)?;
+            services::inspect_upgrade_system(&state, true, &plan.stale_versions, &mut recheck)?;
+            background_opt::inspect_upgrade_services(
+                &opt_state,
+                true,
+                &plan.stale_versions,
+                &mut recheck,
+            )?;
+            let fresh_guard = continuity::inspect_upgrade(&plan.source_dir, false, &mut recheck)?;
             ensure!(
                 recheck.blockers.is_empty() && recheck.b1_residues.is_empty(),
                 "清理后系统复核仍存在未解除项或阻塞，已保留旧保险箱：\n{}",
@@ -528,7 +611,11 @@ fn execute_plan(dir: &Path, files_only: bool, action: Action, plan: Plan) -> Res
 /// 返回选项，不写入已应用配置。新版实际应用仍走正常的预检与备份流程。
 pub fn load_choices(target: Option<&Path>, files_only: bool, id: &str) -> Result<SlimmerConfig> {
     locked(target, files_only, |dir| {
-        ensure!(version(dir)? == NEW, "只能在 {NEW} 上载入旧版选择");
+        let current = version(dir)?;
+        ensure!(
+            !process::older_supported_versions(current).is_empty(),
+            "只能在 6.0.2.30 或 6.0.2.47 上载入旧版选择"
+        );
         let review = build(dir, files_only)?.review;
         ensure!(
             review.profiles.iter().any(|p| p.id == id),

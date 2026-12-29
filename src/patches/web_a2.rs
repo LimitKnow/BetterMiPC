@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 mod v60230;
+mod v60247;
 
 pub const MAIN_JS_REL: &str = "dist/static/js/main.js";
 
@@ -117,7 +118,7 @@ const A2_REMOVAL_SIGNATURES: &[&[u8]] = &[
 
 pub(crate) fn lost_signature(current: &[u8], baseline: &[u8]) -> bool {
     // 新版只在原版脚本上执行删除和缩短，识别候选后仍须完整重放并逐字节核对。
-    if is_v60230(baseline) {
+    if is_v60230(baseline) || is_v60247(baseline) {
         return current.len() < baseline.len();
     }
     A2_REMOVAL_SIGNATURES.iter().any(|sig| {
@@ -138,8 +139,14 @@ pub(crate) fn is_v60230(data: &[u8]) -> bool {
     data.len() == 3_217_727 && format!("{:x}", Sha256::digest(data)) == v60230::SHA256
 }
 
+pub(crate) fn is_v60247(data: &[u8]) -> bool {
+    data.len() == v60247::LEN && format!("{:x}", Sha256::digest(data)) == v60247::SHA256
+}
+
 pub(crate) fn patch_with_osd(data: &mut Vec<u8>, ui: &UiConfig, osd: bool) -> Result<Vec<String>> {
-    let mut logs = if is_v60230(data) {
+    let mut logs = if is_v60247(data) {
+        v60247::render(data, ui, osd)?
+    } else if is_v60230(data) {
         v60230::render(data, ui, osd)?
     } else {
         let logs = patch_v60039(data, ui)?;

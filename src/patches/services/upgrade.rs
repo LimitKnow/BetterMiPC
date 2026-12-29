@@ -5,13 +5,17 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-const OLD_VERSION: &str = "6.0.0.39";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) enum B1Residue {
     Service {
         name: String,
         orig_start_mode: String,
+    },
+    OptService {
+        name: String,
+        orig_start_mode: String,
+        orig_delayed_autostart: Option<u32>,
+        verified_binary_path: String,
     },
     Task {
         name: String,
@@ -31,15 +35,19 @@ pub(crate) struct UpgradeAudit {
     pub evidence: Vec<[u8; 32]>,
 }
 
-fn points_to_version(command: &str, old_ver: &str) -> bool {
-    let needle = format!("\\{old_ver}\\");
-    command.replace('/', "\\").contains(&needle)
+fn points_to_any_version<'a>(command: &str, old_versions: &[&'a str]) -> Option<&'a str> {
+    let norm = command.replace('/', "\\");
+    old_versions.iter().copied().find(|old_ver| {
+        let needle = format!("\\{old_ver}\\");
+        norm.contains(&needle)
+    })
 }
 
 fn check_service_registration(
     exec: &dyn SystemExecutor,
     name: &str,
     after: bool,
+    stale_versions: &[&str],
     audit: &mut UpgradeAudit,
 ) -> Result<bool> {
     let mut blocked = false;
@@ -52,12 +60,12 @@ fn check_service_registration(
         }
         let image = exec.query_service_image(name)?;
         if after
-            && image
+            && let Some(old_ver) = image
                 .as_deref()
-                .is_some_and(|cmd| points_to_version(cmd, OLD_VERSION))
+                .and_then(|cmd| points_to_any_version(cmd, stale_versions))
         {
             audit.blockers.push(format!(
-                "{name} 仍引用 {OLD_VERSION} 的程序，请先通过官方安装程序修复"
+                "{name} 仍引用 {old_ver} 的程序，请先通过官方安装程序修复"
             ));
             blocked = true;
         }
@@ -74,20 +82,24 @@ fn check_service_registration(
     Ok(blocked)
 }
 
-fn task_points_to_version(raw_xml: &[u8], old_ver: &str) -> Result<bool> {
+fn task_points_to_version<'a>(raw_xml: &[u8], old_versions: &[&'a str]) -> Result<Option<&'a str>> {
     let normalized = normalize_task_xml_to_utf16le(raw_xml)?;
     let xml = decode_utf16_bom(&normalized)?.context("计划任务 XML 编码无效")?;
     let doc = roxmltree::Document::parse(&xml).context("计划任务定义不可读")?;
-    Ok(doc.descendants().any(|node| {
-        node.is_element()
+    for node in doc.descendants() {
+        if node.is_element()
             && matches!(
                 node.tag_name().name(),
                 "Command" | "Arguments" | "WorkingDirectory"
             )
-            && node
+            && let Some(old_ver) = node
                 .text()
-                .is_some_and(|text| points_to_version(text, old_ver))
-    }))
+                .and_then(|text| points_to_any_version(text, old_versions))
+        {
+            return Ok(Some(old_ver));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn check_upgrade_records(
@@ -183,14 +195,16 @@ pub(crate) fn check_upgrade_records(
 pub(crate) fn inspect_upgrade_system(
     st: &ServicePruneState,
     after: bool,
+    stale_versions: &[&str],
     audit: &mut UpgradeAudit,
 ) -> Result<()> {
-    inspect_with(st, after, audit, &RealSystemExecutor)
+    inspect_with(st, after, stale_versions, audit, &RealSystemExecutor)
 }
 
 pub(super) fn inspect_with(
     st: &ServicePruneState,
     after: bool,
+    stale_versions: &[&str],
     audit: &mut UpgradeAudit,
     exec: &dyn SystemExecutor,
 ) -> Result<()> {
@@ -215,7 +229,7 @@ pub(super) fn inspect_with(
         .flat_map(|g| g.win_services.iter().copied())
         .collect();
     for &name in crate::config::PROTECTED_SERVICES {
-        check_service_registration(exec, name, after, audit)?;
+        check_service_registration(exec, name, after, stale_versions, audit)?;
     }
     for svc in names {
         let deleted = st.deleted_services.iter().any(|s| s == svc);
@@ -225,7 +239,8 @@ pub(super) fn inspect_with(
                 start_mode,
                 was_running,
             } => {
-                let reg_blocked = check_service_registration(exec, svc, after, audit)?;
+                let reg_blocked =
+                    check_service_registration(exec, svc, after, stale_versions, audit)?;
                 let mut suffix = String::new();
                 if after
                     && let Some(orig_mode) = disabled_orig
@@ -289,11 +304,12 @@ pub(super) fn inspect_with(
             TaskQuery::Error(err) => bail!("无法核对任务 {task}：{err}"),
             TaskQuery::Exists { raw_xml } => {
                 audit.evidence.push(Sha256::digest(&raw_xml).into());
-                let stale_path = task_points_to_version(&raw_xml, OLD_VERSION)?;
-                if after && stale_path {
+                let stale_ver = task_points_to_version(&raw_xml, stale_versions)?;
+                let stale_path = stale_ver.is_some();
+                if after && let Some(old_ver) = stale_ver {
                     audit
                         .blockers
-                        .push(format!("{task} 仍引用旧版目录，请先核对任务"));
+                        .push(format!("{task} 仍引用旧版目录 ({old_ver})，请先核对任务"));
                 }
                 let disabled =
                     task_xml_indicates_disabled(&raw_xml).context("无法辨识任务启用状态")?;
@@ -358,12 +374,16 @@ pub(super) fn inspect_with(
     Ok(())
 }
 
-pub(crate) fn cleanup_upgrade_b1_residues(residues: &[B1Residue]) -> Result<Vec<String>> {
-    cleanup_b1_with(residues, &RealSystemExecutor)
+pub(crate) fn cleanup_upgrade_b1_residues(
+    residues: &[B1Residue],
+    stale_versions: &[&str],
+) -> Result<Vec<String>> {
+    cleanup_b1_with(residues, stale_versions, &RealSystemExecutor)
 }
 
 pub(super) fn cleanup_b1_with(
     residues: &[B1Residue],
+    stale_versions: &[&str],
     exec: &dyn SystemExecutor,
 ) -> Result<Vec<String>> {
     let mut logs = Vec::new();
@@ -419,14 +439,26 @@ pub(super) fn cleanup_b1_with(
                     "✓ [清理旧 B1] 已恢复服务 {name} 启动类型为 {orig_start_mode}"
                 ));
             }
+            B1Residue::OptService {
+                name,
+                orig_start_mode,
+                orig_delayed_autostart,
+                verified_binary_path,
+            } => {
+                logs.push(crate::patches::background_opt::cleanup_upgrade_opt_service(
+                    name,
+                    orig_start_mode,
+                    *orig_delayed_autostart,
+                    verified_binary_path,
+                )?);
+            }
             B1Residue::Task { name } => {
                 validate_safe_task_name(name)?;
                 match query_task_xml(exec, name) {
                     TaskQuery::Exists { raw_xml } => {
-                        ensure!(
-                            !task_points_to_version(&raw_xml, OLD_VERSION)?,
-                            "计划任务 {name} 仍引用 {OLD_VERSION}，拒绝自动启用"
-                        );
+                        if let Some(old_ver) = task_points_to_version(&raw_xml, stale_versions)? {
+                            bail!("计划任务 {name} 仍引用 {old_ver}，拒绝自动启用");
+                        }
                         if task_xml_indicates_disabled(&raw_xml) == Some(false) {
                             continue;
                         }

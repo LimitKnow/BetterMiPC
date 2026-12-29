@@ -35,12 +35,14 @@ fn upgrade_rejects_stale_service_paths_tasks_and_pending_registry_flags() {
     let command = br"<Task><Actions><Exec><Command>D:\Mi\6.0.0.39\XiaomiPcHost.exe</Command></Exec></Actions></Task>";
     env.tasks.insert(r"\XiaomiPCHostTask".into(), (command.to_vec(), false));
     let exec = SimExecutor::new(env);
+    let stale = ["6.0.0.39"];
     let mut before = UpgradeAudit::default();
-    upgrade::inspect_with(&ServicePruneState::default(), false, &mut before, &exec).unwrap();
+    upgrade::inspect_with(&ServicePruneState::default(), false, &stale, &mut before, &exec)
+        .unwrap();
     assert_eq!(before.blockers.len(), 1);
     assert!(before.blockers[0].contains("dist_service"));
     let mut audit = UpgradeAudit::default();
-    upgrade::inspect_with(&ServicePruneState::default(), true, &mut audit, &exec).unwrap();
+    upgrade::inspect_with(&ServicePruneState::default(), true, &stale, &mut audit, &exec).unwrap();
     for name in [
         "micont_service",
         "XiaomiService",
@@ -56,6 +58,53 @@ fn upgrade_rejects_stale_service_paths_tasks_and_pending_registry_flags() {
     }
     assert!(!audit.blockers.iter().any(|s| s.contains("handoff_service")));
     assert!(!audit.notes.join("\n").contains(r"D:\Mi"));
+
+    // 升级到 6.0.2.47 时，同时阻断仍指向 6.0.2.30 的服务与计划任务路径
+    let mut env47 = SimEnv::default();
+    env47
+        .services
+        .insert("micont_service".into(), ("auto".into(), true, false));
+    env47.service_images.insert(
+        "micont_service".into(),
+        r#""D:\Mi\6.0.2.30\MiSmartShare\micont_service.exe" --service"#.into(),
+    );
+    let cmd30 = br"<Task><Actions><Exec><Command>D:\Mi\6.0.2.30\XiaomiPcHost.exe</Command></Exec></Actions></Task>";
+    env47
+        .tasks
+        .insert(r"\XiaomiPCHostTask".into(), (cmd30.to_vec(), true));
+    let exec47 = SimExecutor::new(env47);
+    let stale47 = ["6.0.0.39", "6.0.2.30"];
+    let mut audit47 = UpgradeAudit::default();
+    upgrade::inspect_with(
+        &ServicePruneState::default(),
+        true,
+        &stale47,
+        &mut audit47,
+        &exec47,
+    )
+    .unwrap();
+    assert!(
+        audit47
+            .blockers
+            .iter()
+            .any(|s| s.contains("micont_service") && s.contains("6.0.2.30"))
+    );
+    assert!(
+        audit47
+            .blockers
+            .iter()
+            .any(|s| s.contains("XiaomiPCHostTask") && s.contains("6.0.2.30"))
+    );
+    assert!(
+        upgrade::cleanup_b1_with(
+            &[upgrade::B1Residue::Task {
+                name: r"\XiaomiPCHostTask".into()
+            }],
+            &stale47,
+            &exec47
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -84,12 +133,13 @@ fn upgrade_probes_distinguish_recreated_and_disabled_services_without_writes() {
     state.ifeo_blocked_exes.push("XaAppStore.exe".into());
     state.disabled_tasks.push(task.into());
 
+    let stale = ["6.0.0.39", "6.0.2.30"];
     let mut before = UpgradeAudit::default();
-    upgrade::inspect_with(&state, false, &mut before, &exec).unwrap();
+    upgrade::inspect_with(&state, false, &stale, &mut before, &exec).unwrap();
     assert!(before.blockers.is_empty() && before.b1_residues.is_empty());
 
     let mut after = UpgradeAudit::default();
-    upgrade::inspect_with(&state, true, &mut after, &exec).unwrap();
+    upgrade::inspect_with(&state, true, &stale, &mut after, &exec).unwrap();
     assert!(after.blockers.is_empty(), "{:?}", after.blockers);
     assert_eq!(after.b1_residues.len(), 3);
     assert!(
@@ -104,10 +154,10 @@ fn upgrade_probes_distinguish_recreated_and_disabled_services_without_writes() {
     )));
 
     // 验证受控清理旧 B1 残留端到端生效且二次核验无残余
-    let clean_logs = upgrade::cleanup_b1_with(&after.b1_residues, &exec).unwrap();
+    let clean_logs = upgrade::cleanup_b1_with(&after.b1_residues, &stale, &exec).unwrap();
     assert_eq!(clean_logs.len(), 3);
     let mut recheck = UpgradeAudit::default();
-    upgrade::inspect_with(&state, true, &mut recheck, &exec).unwrap();
+    upgrade::inspect_with(&state, true, &stale, &mut recheck, &exec).unwrap();
     assert!(recheck.blockers.is_empty() && recheck.b1_residues.is_empty());
 
     // 若 IFEO 存在外部修改，则阻断而非自动覆盖
@@ -116,19 +166,21 @@ fn upgrade_probes_distinguish_recreated_and_disabled_services_without_writes() {
         .ifeo
         .insert("XaAppStore.exe".into(), r"C:\third_party\dbg.exe".into());
     let mut tampered = UpgradeAudit::default();
-    upgrade::inspect_with(&state, true, &mut tampered, &exec).unwrap();
+    upgrade::inspect_with(&state, true, &stale, &mut tampered, &exec).unwrap();
     assert!(
         tampered
             .blockers
             .iter()
             .any(|s| s.contains("XaAppStore.exe") && s.contains("外部变更"))
     );
-    assert!(upgrade::cleanup_b1_with(&after.b1_residues, &exec).is_err());
+    assert!(upgrade::cleanup_b1_with(&after.b1_residues, &stale, &exec).is_err());
 
     let mut env = exec.env.borrow_mut();
     env.fail_query_svc_denied.insert("dist_service".into());
     drop(env);
-    assert!(upgrade::inspect_with(&state, true, &mut UpgradeAudit::default(), &exec).is_err());
+    assert!(
+        upgrade::inspect_with(&state, true, &stale, &mut UpgradeAudit::default(), &exec).is_err()
+    );
 }
 
 impl Drop for AuditVersion {
@@ -843,4 +895,79 @@ fn preflight_system_blocks_pending_delete_and_poisoned_reg_without_side_effects(
     assert!(exec3.calls().iter().all(|(t, a)| {
         *t == SystemTool::Sc && matches!(a.first().map(String::as_str), Some("qc" | "query"))
     }));
+}
+
+#[test]
+fn move_to_vault_failure_preserves_wal_when_vault_dst_exists_and_clears_when_atomic_lock_fails() {
+    // 场景 A：保险箱侧已有冲突目标导致 move_to_vault 失败 -> 必须保留 PendingOp::MoveToVault 写前日志
+    {
+        let fixture = AuditVersion(make_temp_version_dir("audit_wal_preserve"));
+        let ver = &fixture.0;
+        let vault = backup::vault_root_for(ver);
+        fs::create_dir_all(ver.join(r"Plugins\data")).unwrap();
+        fs::write(ver.join(r"Plugins\data\rubbish.db"), b"live-v2").unwrap();
+        fs::create_dir_all(vault.join(r"files\Plugins\data")).unwrap();
+        fs::write(vault.join(r"files\Plugins\data\rubbish.db"), b"vault-v1").unwrap();
+
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.cleaner_boost = ServiceMode::RemoveB2;
+        let exec = SimExecutor::new(SimEnv::default());
+        let err = apply_with_io(ver, &[], &cfg, true, &exec, &DiskStateStore).unwrap_err();
+        assert!(format!("{err:#}").contains("移出组件"));
+
+        let st = load_state(ver);
+        assert!(
+            st.pending_ops.iter().any(|op| matches!(
+                op,
+                PendingOp::MoveToVault {
+                    rel_path,
+                    is_old_version: false
+                } if rel_path.eq_ignore_ascii_case(r"Plugins\data")
+            )),
+            "保险箱侧存在未确认目标时绝不可清除 PendingOp::MoveToVault: {:?}",
+            st.pending_ops
+        );
+        assert_eq!(fs::read(ver.join(r"Plugins\data\rubbish.db")).unwrap(), b"live-v2");
+        assert_eq!(
+            fs::read(vault.join(r"files\Plugins\data\rubbish.db")).unwrap(),
+            b"vault-v1"
+        );
+    }
+
+    // 场景 B：真实 Windows 句柄占用源文件导致同卷原子移入失败且 vdst 不存在 -> 干净清除 WAL 且零残留
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fixture = AuditVersion(make_temp_version_dir("audit_wal_atomic_clean"));
+        let ver = &fixture.0;
+        let vault = backup::vault_root_for(ver);
+        fs::create_dir_all(ver.join(r"Plugins\data")).unwrap();
+        fs::write(ver.join(r"Plugins\data\bc40176faf25412aba25222375892f17"), b"").unwrap();
+        fs::write(ver.join(r"Plugins\data\rubbish.db"), b"live-locked").unwrap();
+
+        let lock_rw = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(1 | 2)
+            .open(ver.join(r"Plugins\data\rubbish.db"))
+            .unwrap();
+
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.cleaner_boost = ServiceMode::RemoveB2;
+        let exec = SimExecutor::new(SimEnv::default());
+        let err = apply_with_io(ver, &[], &cfg, true, &exec, &DiskStateStore).unwrap_err();
+        assert!(format!("{err:#}").contains("Plugins\\data"));
+        drop(lock_rw);
+
+        assert!(!vault.join(r"files\Plugins\data").exists());
+        assert!(ver.join(r"Plugins\data\bc40176faf25412aba25222375892f17").is_file());
+        assert!(ver.join(r"Plugins\data\rubbish.db").is_file());
+        let st = load_state(ver);
+        assert!(
+            st.pending_ops.is_empty(),
+            "确认 vdst 不存在时应安全清除 PendingOp::MoveToVault: {:?}",
+            st.pending_ops
+        );
+    }
 }
