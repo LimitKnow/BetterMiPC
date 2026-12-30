@@ -69,6 +69,13 @@ impl OperationLock {
         Self::acquire_key("BetterMiPC_ContinuityLogonGuard".to_owned(), true)
     }
 
+    /// 供运行时回收（手动/自动）使用的严格非阻塞互斥锁：
+    /// 不降级绕过 `Global\` 的权限拒绝（若高权限 Apply/Revert 正在持有 `Global\` 锁，低权限必须视为忙碌）。
+    pub fn acquire_for_runtime_strict(version_dir: &Path) -> Result<Self> {
+        ensure_live_target(version_dir)?;
+        Self::acquire_key(lock_key_for(version_dir), true)
+    }
+
     fn acquire_key(key: String, system: bool) -> Result<Self> {
         {
             let mut set = in_process_locks().lock().unwrap();

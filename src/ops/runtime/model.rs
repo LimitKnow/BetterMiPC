@@ -4,7 +4,9 @@
 //! 使路径核验、父子链与 PID 复用防线、可见窗口门禁、歧义阻断、分组汇总及日志解析
 //! 均可在本机夹具测试中完整覆盖，无需触碰真实进程或系统设置。
 
-use super::osd_log::{LocalTimestamp, OsdLogFreshness, OsdLogStatus, format_relative_age};
+use super::osd_log::{
+    LocalTimestamp, OsdLogFreshness, OsdLogStatus, OsdMonitorLatestSignal, format_relative_age,
+};
 use crate::config::{ServiceConfig, ServiceMode, SlimmerConfig};
 use crate::infra::process::NEVER_KILL_PROCESSES;
 use anyhow::Result;
@@ -500,8 +502,24 @@ pub(super) struct WindowSnapshot {
     pub is_iconic: bool,
     pub has_owner: bool,
     pub is_tool_window: bool,
+    pub ex_style: u32,
+    pub class_name: String,
     pub title_len: usize,
     pub rect_wh: Option<(i32, i32)>,
+}
+
+pub(super) const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+pub(super) const MAIN_WINDOW_CLASS_PREFIX: &str = "HwndWrapper[XiaomiPCManager";
+pub(super) const MAIN_WINDOW_MIN_WIDTH: i32 = 600;
+pub(super) const MAIN_WINDOW_MIN_HEIGHT: i32 = 400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct WindowVisibilitySummary {
+    /// 是否存在真正出现过的管家主窗口（用于武装“显示 -> 稳定隐藏”状态转换）。
+    pub has_arming_main: bool,
+    /// 是否存在任何阻断回收的可见窗口（主窗、最小化窗、控制中心/可见浮窗、可见辅助弹窗等）。
+    pub has_blocking_visible: bool,
+    pub blocking_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,6 +541,7 @@ impl TrimOsError {
 
 /// 绑定到已打开进程句柄的二次核实与工作集回收原语。
 pub(super) trait ProcessHandle {
+    fn is_alive(&self) -> Result<bool, TrimOsError>;
     fn query_create_time_100ns(&self) -> Result<u64, TrimOsError>;
     fn query_image_path(&self) -> Result<PathBuf, TrimOsError>;
     fn query_parent_pid(&self) -> Result<u32, TrimOsError>;
@@ -726,9 +745,16 @@ pub(super) fn is_core_or_protected_exe_name(name_or_path: &str) -> bool {
         .any(|p| p.eq_ignore_ascii_case(base))
 }
 
-/// 严格校验 Edge WebView2 镜像路径：必须是 `msedgewebview2.exe`，且位于标准 Microsoft EdgeWebView
-/// 运行时目录或已登记管家版本目录内，拒绝伪造的任意目录同名进程与任何受保护进程。
+/// 严格校验 Edge WebView2 镜像路径：必须是 `msedgewebview2.exe`，且位于标准系统级
+/// `Program Files[(x86)]\Microsoft\EdgeWebView\Application\` 或已登记管家版本目录内，
+/// 拒绝 `..` 目录穿越、任意临时目录伪造路径、独立 Edge (`msedge.exe`) 与任何受保护进程。
 pub(super) fn is_legitimate_webview2_path(path: &Path, registered_dir: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
     let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -738,8 +764,17 @@ pub(super) fn is_legitimate_webview2_path(path: &Path, registered_dir: &Path) ->
     if is_core_or_protected_exe_name(file_name) {
         return false;
     }
+    if path_is_under_ci(path, registered_dir) {
+        return true;
+    }
     let norm_lower = normalize_win_path(path).to_lowercase();
-    norm_lower.contains(r"\microsoft\edgewebview\") || path_is_under_ci(path, registered_dir)
+    let bytes = norm_lower.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && (norm_lower[3..].starts_with(r"program files (x86)\microsoft\edgewebview\application\")
+            || norm_lower[3..].starts_with(r"program files\microsoft\edgewebview\application\"))
 }
 
 /// 判定某顶层窗口是否构成阻断回收的“可见窗口”。
@@ -757,6 +792,46 @@ pub(super) fn is_blocking_visible_window(w: &WindowSnapshot) -> bool {
         // 仅放行 0x0 且无标题、非最小化的工具/附属隐藏辅助窗口
         Some(_) => !(w.is_tool_window || w.has_owner),
     }
+}
+
+/// 判定某顶层窗口是否为可“武装”自动回收周期的真实管家主窗口：
+/// 仅认非最小化可见、无属主、非工具窗、类名以 `HwndWrapper[XiaomiPCManager` 开头、
+/// 尺寸达到主界面门槛（>= 600×400）且具备 `WS_EX_APPWINDOW` 或非空标题的主窗口。
+/// 实机常见的 136×39 同类辅助窗、Cicero 与 0×0 窗口以及控制中心浮窗均不会误武装自动回收。
+pub(super) fn is_arming_main_window(w: &WindowSnapshot) -> bool {
+    if !w.is_visible || w.is_iconic || w.is_tool_window || w.has_owner {
+        return false;
+    }
+    let class_ok = w
+        .class_name
+        .get(..MAIN_WINDOW_CLASS_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MAIN_WINDOW_CLASS_PREFIX));
+    if !class_ok {
+        return false;
+    }
+    let size_ok = matches!(
+        w.rect_wh,
+        Some((width, height))
+            if width >= MAIN_WINDOW_MIN_WIDTH && height >= MAIN_WINDOW_MIN_HEIGHT
+    );
+    if !size_ok {
+        return false;
+    }
+    (w.ex_style & WS_EX_APPWINDOW) != 0 || w.title_len > 0
+}
+
+pub(super) fn summarize_windows(wins: &[WindowSnapshot]) -> WindowVisibilitySummary {
+    let mut summary = WindowVisibilitySummary::default();
+    for w in wins {
+        if is_arming_main_window(w) {
+            summary.has_arming_main = true;
+        }
+        if is_blocking_visible_window(w) {
+            summary.has_blocking_visible = true;
+            summary.blocking_count += 1;
+        }
+    }
+    summary
 }
 
 /// 进程链节点（用于展示父子链以及二次核实）。
@@ -804,7 +879,7 @@ pub(super) fn trace_webview2_ancestry(
     let registered_main_exe = registered_dir.join(MAIN_APP_EXE);
 
     // 1. 先核验叶节点自身时间与路径，避免把路径不可读或伪造路径的进程当成可信候选。
-    let Some(leaf_ct) = proc_entry.create_time_100ns else {
+    let Some(leaf_ct) = proc_entry.create_time_100ns.filter(|&ct| ct > 0) else {
         return WebView2Ancestry::Ambiguous {
             reason: "WebView2 启动时间不可用，无法排除 PID 复用".to_string(),
             chain_preview: format!("{}({})", proc_entry.name, proc_entry.pid),
@@ -887,7 +962,7 @@ pub(super) fn trace_webview2_ancestry(
             };
         };
 
-        let Some(parent_ct) = parent.create_time_100ns else {
+        let Some(parent_ct) = parent.create_time_100ns.filter(|&ct| ct > 0) else {
             if !parent.name.eq_ignore_ascii_case(MAIN_APP_EXE)
                 && !parent.name.eq_ignore_ascii_case(WEBVIEW2_EXE)
             {
@@ -2014,9 +2089,43 @@ pub(super) fn run_inspect(target: &RegisteredTarget, os: &dyn RuntimeOs) -> Resu
             osd_disk_files.join("、")
         ));
     }
+    let registered_osd_utility_exe = target.canonical_dir.join("OSDUtility.exe");
+    let osd_utility_current_ver_alive = osd_running_procs.iter().any(|p| {
+        p.name.eq_ignore_ascii_case("OSDUtility.exe")
+            && self_session.is_some_and(|sess| p.session_id == Some(sess))
+            && matches!(
+                &p.exe_path,
+                PathState::Known(path) if paths_equal_ci(path, &registered_osd_utility_exe)
+            )
+    });
+    let osd_utility_other_session = osd_running_procs.iter().any(|p| {
+        p.name.eq_ignore_ascii_case("OSDUtility.exe")
+            && self_session.is_some_and(|sess| p.session_id.is_some_and(|ps| ps != sess))
+            && matches!(
+                &p.exe_path,
+                PathState::Known(path) if paths_equal_ci(path, &registered_osd_utility_exe)
+            )
+    });
+    let osd_utility_other_or_unverified = osd_running_procs.iter().any(|p| {
+        p.name.eq_ignore_ascii_case("OSDUtility.exe")
+            && (!matches!(
+                &p.exe_path,
+                PathState::Known(path) if paths_equal_ci(path, &registered_osd_utility_exe)
+            ) || self_session.is_none()
+                || p.session_id.is_none())
+    });
+    let osd_launcher_alive = osd_running_procs
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case("OSDLauncher.exe"));
     format_osd_log_section(
         &osd_log_status,
-        !osd_running_procs.is_empty(),
+        OsdLiveProcessFacts {
+            utility_current_ver_alive: osd_utility_current_ver_alive,
+            utility_other_session: osd_utility_other_session,
+            utility_other_or_unverified: osd_utility_other_or_unverified,
+            launcher_alive: osd_launcher_alive,
+            service_start_known: mi_device_service_start.is_some(),
+        },
         &mut lines,
         &mut unknown_notes,
     );
@@ -2181,9 +2290,18 @@ pub(super) fn run_inspect(target: &RegisteredTarget, os: &dyn RuntimeOs) -> Resu
     Ok(lines.join("\n"))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OsdLiveProcessFacts {
+    utility_current_ver_alive: bool,
+    utility_other_session: bool,
+    utility_other_or_unverified: bool,
+    launcher_alive: bool,
+    service_start_known: bool,
+}
+
 fn format_osd_log_section(
     status: &OsdLogStatus,
-    osd_running: bool,
+    live: OsdLiveProcessFacts,
     lines: &mut Vec<String>,
     unknown_notes: &mut Vec<String>,
 ) {
@@ -2244,41 +2362,146 @@ fn format_osd_log_section(
                 (None, _) => "无有效时间戳命中".to_string(),
             };
 
-            let freshness_label = match a.freshness {
-                OsdLogFreshness::ActiveRecent => {
-                    if osd_running {
-                        "近期活跃触发（近 10 分钟内有记录，需复核当前 OSD 进程是否反复重启）"
+            let latest_wait_desc =
+                match (a.latest_wait_infinite_ts, a.latest_wait_infinite_age_secs) {
+                    (Some(ts), Some(age)) => {
+                        format!("{}（{}）", ts.format_ymd_hms(), format_relative_age(age))
+                    }
+                    (Some(ts), None) => ts.format_ymd_hms(),
+                    (None, _) => "无有效时间戳命中".to_string(),
+                };
+
+            let freshness_label = match a.latest_signal {
+                OsdMonitorLatestSignal::WaitInfiniteCurrentRun => {
+                    if live.utility_current_ver_alive {
+                        "本轮日志曾进入 MonitorOSDUtility wait INFINITE（其后未见缺失或退出记录），且当前会话存在登记版本根目录 OSDUtility.exe（不直接断言当前线程仍阻塞，前序缺失未再重复）".to_string()
+                    } else if live.utility_other_session {
+                        "日志曾记录 MonitorOSDUtility wait INFINITE，但 OSDUtility.exe 位于其他 Windows 会话而非当前会话（不可视为当前会话持续等待或已停止轮询）".to_string()
+                    } else if live.launcher_alive {
+                        "日志曾记录 MonitorOSDUtility wait INFINITE，但当前仅见 OSDLauncher.exe、未见本会话登记版本根目录 OSDUtility.exe（不可视为持续等待或已停止轮询）".to_string()
+                    } else if live.utility_other_or_unverified {
+                        "日志曾记录 MonitorOSDUtility wait INFINITE，但运行中的 OSDUtility.exe 不属于登记版本根目录或会话/路径不可核实（不可视为当前版本持续等待）".to_string()
                     } else {
-                        "近期活跃触发（近 10 分钟内持续写入，且当前无 OSD 进程运行）"
+                        "日志曾记录 MonitorOSDUtility wait INFINITE，但当前未检测到本会话登记版本根目录 OSDUtility.exe 存活（不可视为持续等待或已停止轮询）".to_string()
                     }
                 }
-                OsdLogFreshness::RecentSilent => "24 小时内曾触发，近 10 分钟已静默",
-                OsdLogFreshness::StaleOldLog => {
-                    if a.earlier_than_current_service_start {
-                        "旧日志 / 历史记录（最新命中早于当前 MiDeviceService 启动时间）"
+                OsdMonitorLatestSignal::MonitorExitedCurrentRun => {
+                    "日志中存在更晚的 MonitorOSDUtility Exit! 记录，已推翻先前的 wait INFINITE 状态（不可视为仍处于等待态或已停止轮询）".to_string()
+                }
+                OsdMonitorLatestSignal::WaitInfiniteHistoricalOrUnverified => {
+                    if a.wait_earlier_than_service_start {
+                        "旧日志 / 历史记录（MonitorOSDUtility wait INFINITE 早于当前 MiDeviceService 启动时间，不可视为本轮持续等待或已停轮询）".to_string()
+                    } else if !live.service_start_known {
+                        unknown_notes.push(
+                            "无法获取当前 MiDeviceService 启动时间，无法核实 wait INFINITE 是否属于本轮服务".to_string(),
+                        );
+                        "未核实（缺少当前 MiDeviceService 启动时间，不能仅凭日志断定本轮处于持续等待）".to_string()
                     } else {
-                        "旧日志 / 历史记录（超过 24 小时未再出现或日志文件本身已陈旧）"
+                        "历史或待核实的 wait INFINITE 记录（不可视为当前持续等待）".to_string()
                     }
                 }
-                OsdLogFreshness::NoHitsFreshLog => {
-                    "日志较新（24 小时内有更新），扫描范围内未见 OSD 缺失告警"
-                }
-                OsdLogFreshness::TimestampUncertain => {
+                OsdMonitorLatestSignal::TimestampUncertain => {
                     unknown_notes.push(
-                        "MiDeviceService 日志时间戳缺失或存在时钟超前偏移，时效无法确认"
-                            .to_string(),
+                        "MiDeviceService 日志存在缺失时间戳或时钟超前记录，无法确认最新 OSD 监听状态".to_string(),
                     );
-                    "时效存疑（存在缺少有效时间戳或超前于本机时钟的记录）"
+                    "时效存疑（存在缺少有效时间戳或超前于本机时钟的记录，不可视为持续等待或已停轮询）".to_string()
                 }
+                OsdMonitorLatestSignal::MissingCurrentRun
+                | OsdMonitorLatestSignal::MissingHistorical
+                | OsdMonitorLatestSignal::None => match a.freshness {
+                    OsdLogFreshness::ActiveRecent => {
+                        if a.recent_10m_hits <= 1 {
+                            if live.utility_current_ver_alive {
+                                "近 10 分钟仅出现 1 次单条缺失（暂未重复，当前版本 OSDUtility.exe 在运行，尚不足以判定持续轮询）".to_string()
+                            } else if live.launcher_alive {
+                                "近 10 分钟仅出现 1 次单条缺失（暂未重复；当前仅见 OSDLauncher.exe，未见当前版本 OSDUtility.exe，尚不足以判定持续轮询）".to_string()
+                            } else {
+                                "近 10 分钟仅出现 1 次单条缺失（暂未重复，且当前无当前版本 OSDUtility.exe 运行，尚不足以判定持续轮询）".to_string()
+                            }
+                        } else if live.utility_current_ver_alive {
+                            format!(
+                                "近期重复缺失触发（近 10 分钟重复 {} 次，且其后未见有效 wait INFINITE；当前版本 OSDUtility.exe 存活，需复核是否反复重启）",
+                                a.recent_10m_hits
+                            )
+                        } else if live.launcher_alive {
+                            format!(
+                                "近期重复缺失触发（近 10 分钟重复 {} 次，且其后未见有效 wait INFINITE；当前仅见 OSDLauncher.exe，未见当前版本 OSDUtility.exe）",
+                                a.recent_10m_hits
+                            )
+                        } else {
+                            format!(
+                                "近期重复缺失触发（近 10 分钟重复 {} 次，且其后未见有效 wait INFINITE，当前无当前版本 OSDUtility.exe 运行）",
+                                a.recent_10m_hits
+                            )
+                        }
+                    }
+                    OsdLogFreshness::RecentSilent => {
+                        "24 小时内曾触发缺失，近 10 分钟未见新记录（未见重复）".to_string()
+                    }
+                    OsdLogFreshness::StaleOldLog => {
+                        if a.earlier_than_current_service_start {
+                            "旧日志 / 历史记录（最新缺失早于当前 MiDeviceService 启动时间）".to_string()
+                        } else {
+                            "旧日志 / 历史记录（超过 24 小时未再出现或日志文件本身已陈旧）".to_string()
+                        }
+                    }
+                    OsdLogFreshness::NoHitsFreshLog => {
+                        "日志较新（24 小时内有更新），扫描范围内未见 OSD 缺失告警".to_string()
+                    }
+                    OsdLogFreshness::TimestampUncertain => {
+                        unknown_notes.push(
+                            "MiDeviceService 日志时间戳缺失或存在时钟超前偏移，时效无法确认"
+                                .to_string(),
+                        );
+                        "时效存疑（存在缺少有效时间戳或超前于本机时钟的记录）".to_string()
+                    }
+                },
             };
 
             lines.push(format!(
                 "  - OSD is not running! 统计: 近 10 分钟 {} 次 | 近 1 小时 {} 次 | 近 24 小时 {} 次 | 扫描窗口累计 {} 次",
                 a.recent_10m_hits, a.recent_1h_hits, a.recent_24h_hits, a.total_osd_hits
             ));
-            if a.total_osd_hits > 0 {
+            if a.total_wait_infinite_hits > 0 {
+                let wait_scope = if a.wait_earlier_than_service_start {
+                    "早于当前服务启动（历史记录）"
+                } else if !live.service_start_known {
+                    "当前服务启动时间未知（待核实）"
+                } else if a.latest_signal == OsdMonitorLatestSignal::WaitInfiniteCurrentRun {
+                    "本轮服务期且晚于前序缺失与退出记录"
+                } else if a.latest_signal == OsdMonitorLatestSignal::MonitorExitedCurrentRun {
+                    "已被更晚的 MonitorOSDUtility Exit! 推翻"
+                } else {
+                    "已被后续缺失记录或异常覆盖"
+                };
                 lines.push(format!(
-                    "  - 最新命中与时效: {latest_desc} | 判定: {freshness_label}"
+                    "  - MonitorOSDUtility wait INFINITE 统计: 累计 {} 次 | 最新: {latest_wait_desc}（{wait_scope}）",
+                    a.total_wait_infinite_hits
+                ));
+            }
+            if a.total_wait_exit_hits > 0 {
+                let latest_exit_desc = match (a.latest_wait_exit_ts, a.latest_wait_exit_age_secs) {
+                    (Some(ts), Some(age)) => {
+                        format!("{}（{}）", ts.format_ymd_hms(), format_relative_age(age))
+                    }
+                    (Some(ts), None) => ts.format_ymd_hms(),
+                    (None, _) => "无有效时间戳命中".to_string(),
+                };
+                lines.push(format!(
+                    "  - MonitorOSDUtility Exit! 统计: 累计 {} 次 | 最新: {latest_exit_desc}",
+                    a.total_wait_exit_hits
+                ));
+            }
+            if a.total_osd_hits > 0 {
+                let repeat_note = if a.recent_10m_hits >= 2 {
+                    format!("近 10 分钟有重复（{} 次）", a.recent_10m_hits)
+                } else if a.recent_10m_hits == 1 {
+                    "近 10 分钟单次（暂未重复）".to_string()
+                } else {
+                    "近 10 分钟无新增".to_string()
+                };
+                lines.push(format!(
+                    "  - 最新命中与时效: {latest_desc} | {repeat_note} | 判定: {freshness_label}"
                 ));
             } else {
                 let any_ts = a
@@ -2289,10 +2512,13 @@ fn format_osd_log_section(
                     "  - 日志最新记录时间: {any_ts} | 判定: {freshness_label}"
                 ));
             }
-            if a.hits_without_valid_ts > 0 || a.future_skew_hits > 0 {
+            let total_no_ts =
+                a.hits_without_valid_ts + a.wait_without_valid_ts + a.wait_exit_without_valid_ts;
+            let total_future =
+                a.future_skew_hits + a.wait_future_skew_hits + a.wait_exit_future_skew_hits;
+            if total_no_ts > 0 || total_future > 0 {
                 lines.push(format!(
-                    "  - ⚠ 时间戳异常命中: 无有效时间戳 {} 次，超前本机时钟 {} 次",
-                    a.hits_without_valid_ts, a.future_skew_hits
+                    "  - ⚠ 时间戳异常命中: 无有效时间戳 {total_no_ts} 次，超前本机时钟 {total_future} 次"
                 ));
             }
         }
@@ -2332,8 +2558,169 @@ struct TrimErrorRecord {
     reason: String,
 }
 
+/// 当前会话内已通过路径、启动时间与唯一性校验的管家主进程身份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BoundMainRoot {
+    pub pid: u32,
+    pub create_time_100ns: u64,
+    pub session_id: u32,
+    pub exe_path: PathBuf,
+}
+
+/// 在当前会话内查找唯一、已核验路径与启动时间的已登记版 `XiaomiPCManager.exe`；
+/// 0 个、多主进程或存在路径不可读同名主进程均严格拒绝。
+pub(super) fn find_unique_bound_main_root(
+    target: &RegisteredTarget,
+    os: &dyn RuntimeOs,
+) -> Result<BoundMainRoot> {
+    let self_session = os.current_session_id()?;
+    let snap = os.snapshot_processes()?;
+    let registered_main_exe = target.canonical_dir.join(MAIN_APP_EXE);
+
+    let mut verified_same: Vec<&ProcessEntry> = Vec::new();
+    let mut verified_other_session = 0usize;
+    let mut other_dir = 0usize;
+    let mut blocking_ambiguous: Vec<&ProcessEntry> = Vec::new();
+
+    for p in &snap.processes {
+        if !p.name.eq_ignore_ascii_case(MAIN_APP_EXE) {
+            continue;
+        }
+        match &p.exe_path {
+            PathState::Known(path) if paths_equal_ci(path, &registered_main_exe) => {
+                if p.create_time_100ns.filter(|&ct| ct > 0).is_none() || p.session_id.is_none() {
+                    if p.session_id.is_none() || p.session_id == Some(self_session) {
+                        blocking_ambiguous.push(p);
+                    }
+                } else if p.session_id == Some(self_session) {
+                    verified_same.push(p);
+                } else {
+                    verified_other_session += 1;
+                }
+            }
+            PathState::Known(_) => other_dir += 1,
+            PathState::AccessDenied | PathState::Unavailable => {
+                if p.session_id.is_none() || p.session_id == Some(self_session) {
+                    blocking_ambiguous.push(p);
+                }
+            }
+        }
+    }
+
+    if !blocking_ambiguous.is_empty() {
+        let pids: Vec<String> = blocking_ambiguous
+            .iter()
+            .map(|p| format!("PID={} ({})", p.pid, format_path_state(&p.exe_path)))
+            .collect();
+        anyhow::bail!(
+            "当前会话检测到无法核实身份的同名 XiaomiPCManager.exe（{}），为防归属歧义已拒绝绑定",
+            pids.join("、")
+        );
+    }
+
+    if verified_same.is_empty() {
+        let mut extra = Vec::new();
+        if verified_other_session > 0 {
+            extra.push(format!(
+                "其他会话存在 {verified_other_session} 个已登记主程序"
+            ));
+        }
+        if other_dir > 0 {
+            extra.push(format!("其他目录存在 {other_dir} 个同名主程序"));
+        }
+        let suffix = if extra.is_empty() {
+            String::new()
+        } else {
+            format!("（{}，已跳过）", extra.join("；"))
+        };
+        anyhow::bail!(
+            "当前会话 S{self_session} 未检测到运行中的已登记版 XiaomiPCManager.exe{suffix}。请先启动小米电脑管家后再开启自动回收（按需绑定，不设后台轮询）"
+        );
+    }
+
+    if verified_same.len() > 1 {
+        let pids: Vec<String> = verified_same
+            .iter()
+            .map(|p| format!("PID={}", p.pid))
+            .collect();
+        anyhow::bail!(
+            "当前会话 S{self_session} 检测到 {} 个已登记版 XiaomiPCManager.exe 主进程（{}），为防多主进程归属歧义已拒绝绑定",
+            verified_same.len(),
+            pids.join("、")
+        );
+    }
+
+    let root = verified_same[0];
+    let create_time_100ns = root
+        .create_time_100ns
+        .filter(|&ct| ct > 0)
+        .ok_or_else(|| anyhow::anyhow!("管家主进程启动时间不可用"))?;
+    let exe_path = match &root.exe_path {
+        PathState::Known(p) => p.clone(),
+        _ => anyhow::bail!("管家主进程路径不可用"),
+    };
+
+    Ok(BoundMainRoot {
+        pid: root.pid,
+        create_time_100ns,
+        session_id: self_session,
+        exe_path,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrimInvocationMode {
+    ManualOnce,
+    AutoOnHide {
+        bound_root_pid: u32,
+        bound_root_create_time_100ns: u64,
+        stable_hidden_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrimCancelReason {
+    StopRequested,
+    BoundProcessExited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrimOutcomeKind {
+    Trimmed,
+    NoCandidates,
+    BlockedVisibleWindow,
+    BlockedAmbiguousOrMultiMain,
+    BlockedEnumError,
+    CancelledByStop,
+    BoundRootExited,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TrimExecutionOutcome {
+    pub report: String,
+    pub kind: TrimOutcomeKind,
+    pub trimmed_count: usize,
+    pub pws_before_bytes: u64,
+    pub pws_after_bytes: u64,
+    pub pws_paired: usize,
+    pub bound_root_exited: bool,
+    pub cancelled_by_stop: bool,
+    pub short_summary: String,
+}
+
 /// 执行手动一次性安全 WebView2 工作集回收（严格门禁 + 二次句柄绑定核实）。
 pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) -> Result<String> {
+    run_trim_webview_detailed(target, os, TrimInvocationMode::ManualOnce, &|| None)
+        .map(|out| out.report)
+}
+
+/// 执行手动或自动 WebView2 工作集回收（统一复用路径/身份/父子/时间/可见/多主进程/取消门禁）。
+pub(super) fn run_trim_webview_detailed(
+    target: &RegisteredTarget,
+    os: &dyn RuntimeOs,
+    mode: TrimInvocationMode,
+    cancel_check: &dyn Fn() -> Option<TrimCancelReason>,
+) -> Result<TrimExecutionOutcome> {
     let now_local = os.now_local();
     let self_session = os.current_session_id()?;
     let snap = os.snapshot_processes()?;
@@ -2351,7 +2738,7 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
         }
         match &p.exe_path {
             PathState::Known(path) if paths_equal_ci(path, &registered_main_exe) => {
-                if p.create_time_100ns.is_none() || p.session_id.is_none() {
+                if p.create_time_100ns.filter(|&ct| ct > 0).is_none() || p.session_id.is_none() {
                     ambiguous_roots.push(p);
                 } else if p.session_id == Some(self_session) {
                     verified_roots_same_session.push(p);
@@ -2370,8 +2757,29 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
     let mut excluded_other_apps = 0usize;
     let mut excluded_orphans = 0usize;
 
+    let (title_line, boundary_line) = match mode {
+        TrimInvocationMode::ManualOnce => (
+            "═══ BetterMiPC 手动 WebView2 工作集回收报告（一次性） ═══".to_string(),
+            format!(
+                "口径与边界说明: {}；本次为手动一次性 EmptyWorkingSet（自动回收需在后台优化页单独开启），不保证固定长期收益（系统按需换回页属正常行为），绝不触碰其他应用与核心互联服务。",
+                snap.metric_note
+            ),
+        ),
+        TrimInvocationMode::AutoOnHide {
+            bound_root_pid,
+            stable_hidden_secs,
+            ..
+        } => (
+            "═══ BetterMiPC 自动 WebView2 工作集回收报告（主窗退托盘稳定隐藏触发） ═══".to_string(),
+            format!(
+                "口径与边界说明: {}；本次由主窗显示转稳定隐藏 {stable_hidden_secs} 秒后自动执行单次 EmptyWorkingSet（仅绑定当前会话唯一主程序 PID={bound_root_pid}，重开立即取消，管家退出自动结束，不装自启/服务/任务），不保证固定长期收益，绝不触碰其他应用与核心互联服务。",
+                snap.metric_note
+            ),
+        ),
+    };
+
     let mut header_lines = vec![
-        "═══ BetterMiPC 手动 WebView2 工作集回收报告（一次性） ═══".to_string(),
+        title_line,
         format!(
             "已登记版本: {} | 目标路径: {}",
             target.version, target.display_dir
@@ -2386,11 +2794,38 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                 "标准用户（未提权）"
             }
         ),
-        format!(
-            "口径与边界说明: {}；仅执行手动一次性 EmptyWorkingSet，不设后台监控，不保证固定长期收益（系统按需换回页属正常行为），绝不触碰其他应用与核心互联服务。",
-            snap.metric_note
-        ),
+        boundary_line,
     ];
+
+    // 门禁 0：入口即响应外部停止或主进程退出取消信号。
+    if let Some(reason) = cancel_check() {
+        let (kind, msg, exited, stopped) = match reason {
+            TrimCancelReason::StopRequested => (
+                TrimOutcomeKind::CancelledByStop,
+                "收到停止指令，已取消本次回收",
+                false,
+                true,
+            ),
+            TrimCancelReason::BoundProcessExited => (
+                TrimOutcomeKind::BoundRootExited,
+                "绑定的管家主进程已退出，已中止本次回收",
+                true,
+                false,
+            ),
+        };
+        header_lines.push(format!("门禁结果: 已中止回收 —— {msg}。"));
+        return Ok(TrimExecutionOutcome {
+            report: header_lines.join("\n"),
+            kind,
+            trimmed_count: 0,
+            pws_before_bytes: 0,
+            pws_after_bytes: 0,
+            pws_paired: 0,
+            bound_root_exited: exited,
+            cancelled_by_stop: stopped,
+            short_summary: msg.to_string(),
+        });
+    }
 
     // 门禁 1：检查是否存在同会话或未知会话的歧义同名主程序。
     let blocking_ambiguous_roots: Vec<&ProcessEntry> = ambiguous_roots
@@ -2407,10 +2842,20 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
             "门禁结果: 已跳过全部回收 —— 检测到无法核实身份的同名 XiaomiPCManager.exe（{}），为防归属歧义已拒绝执行。",
             pids.join("、")
         ));
-        return Ok(header_lines.join("\n"));
+        return Ok(TrimExecutionOutcome {
+            report: header_lines.join("\n"),
+            kind: TrimOutcomeKind::BlockedAmbiguousOrMultiMain,
+            trimmed_count: 0,
+            pws_before_bytes: 0,
+            pws_after_bytes: 0,
+            pws_paired: 0,
+            bound_root_exited: false,
+            cancelled_by_stop: false,
+            short_summary: "检测到身份不明的同名主进程，已跳过".to_string(),
+        });
     }
 
-    // 门禁 2：当前会话必须存在已核实的登记版主程序。
+    // 门禁 2：当前会话必须存在且仅存在一个已核实的登记版主程序。
     if verified_roots_same_session.is_empty() {
         let mut extra = Vec::new();
         if !verified_roots_other_session.is_empty() {
@@ -2433,7 +2878,88 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
         header_lines.push(format!(
             "门禁结果: 未执行回收 —— 当前会话 S{self_session} 未检测到运行中的已登记版 XiaomiPCManager.exe{suffix}。"
         ));
-        return Ok(header_lines.join("\n"));
+        let exited = matches!(mode, TrimInvocationMode::AutoOnHide { .. });
+        return Ok(TrimExecutionOutcome {
+            report: header_lines.join("\n"),
+            kind: if exited {
+                TrimOutcomeKind::BoundRootExited
+            } else {
+                TrimOutcomeKind::NoCandidates
+            },
+            trimmed_count: 0,
+            pws_before_bytes: 0,
+            pws_after_bytes: 0,
+            pws_paired: 0,
+            bound_root_exited: exited,
+            cancelled_by_stop: false,
+            short_summary: "当前会话未检测到已登记版管家主程序".to_string(),
+        });
+    }
+
+    if verified_roots_same_session.len() > 1 {
+        let pids: Vec<String> = verified_roots_same_session
+            .iter()
+            .map(|p| format!("PID={}", p.pid))
+            .collect();
+        let bound_missing = match mode {
+            TrimInvocationMode::AutoOnHide {
+                bound_root_pid,
+                bound_root_create_time_100ns,
+                ..
+            } => !verified_roots_same_session.iter().any(|p| {
+                p.pid == bound_root_pid && p.create_time_100ns == Some(bound_root_create_time_100ns)
+            }),
+            TrimInvocationMode::ManualOnce => false,
+        };
+        header_lines.push(format!(
+            "门禁结果: 已跳过全部回收 —— 当前会话 S{self_session} 检测到 {} 个已登记版 XiaomiPCManager.exe 主进程（{}），为防多主进程归属歧义已拒绝执行。",
+            verified_roots_same_session.len(),
+            pids.join("、")
+        ));
+        return Ok(TrimExecutionOutcome {
+            report: header_lines.join("\n"),
+            kind: if bound_missing {
+                TrimOutcomeKind::BoundRootExited
+            } else {
+                TrimOutcomeKind::BlockedAmbiguousOrMultiMain
+            },
+            trimmed_count: 0,
+            pws_before_bytes: 0,
+            pws_after_bytes: 0,
+            pws_paired: 0,
+            bound_root_exited: bound_missing,
+            cancelled_by_stop: false,
+            short_summary: format!(
+                "检测到 {} 个同会话管家主进程，为防歧义已跳过",
+                verified_roots_same_session.len()
+            ),
+        });
+    }
+
+    let unique_root = verified_roots_same_session[0];
+    if let TrimInvocationMode::AutoOnHide {
+        bound_root_pid,
+        bound_root_create_time_100ns,
+        ..
+    } = mode
+        && (unique_root.pid != bound_root_pid
+            || unique_root.create_time_100ns != Some(bound_root_create_time_100ns))
+    {
+        header_lines.push(format!(
+            "门禁结果: 已中止回收 —— 原绑定主程序 PID={bound_root_pid} 已退出或启动时间变化（当前为 PID={}），已拒绝跨实例回收。",
+            unique_root.pid
+        ));
+        return Ok(TrimExecutionOutcome {
+            report: header_lines.join("\n"),
+            kind: TrimOutcomeKind::BoundRootExited,
+            trimmed_count: 0,
+            pws_before_bytes: 0,
+            pws_after_bytes: 0,
+            pws_paired: 0,
+            bound_root_exited: true,
+            cancelled_by_stop: false,
+            short_summary: format!("原绑定管家主进程 PID={bound_root_pid} 已退出或变更"),
+        });
     }
 
     // 收集候选 WebView2 进程（先做严格子树与会话初筛，并同步统计被跳过/排除项）。
@@ -2447,7 +2973,8 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                 chain,
                 same_session_as_root,
             } => {
-                let root_sess = chain.first().map(|n| n.session_id);
+                let root_node = chain.first();
+                let root_sess = root_node.map(|n| n.session_id);
                 if !same_session_as_root
                     || p.session_id != Some(self_session)
                     || root_sess != Some(self_session)
@@ -2460,6 +2987,17 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                             format_session(p.session_id),
                             format_session(root_sess)
                         ),
+                    });
+                    continue;
+                }
+                if root_node.is_none_or(|r| {
+                    r.pid != unique_root.pid
+                        || Some(r.create_time_100ns) != unique_root.create_time_100ns
+                }) {
+                    skipped.push(TrimSkip {
+                        pid: p.pid,
+                        name: p.name.clone(),
+                        reason: "归属根主程序与当前绑定唯一主程序不一致，已跳过".to_string(),
                     });
                     continue;
                 }
@@ -2518,7 +3056,7 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
     candidates.sort_by_key(|c| c.pid);
 
     // 门禁 3：主程序及候选 WebView2 全部可见窗口必须处于隐藏状态。
-    let mut win_check_pids: Vec<u32> = verified_roots_same_session.iter().map(|p| p.pid).collect();
+    let mut win_check_pids: Vec<u32> = vec![unique_root.pid];
     for c in &candidates {
         if !win_check_pids.contains(&c.pid) {
             win_check_pids.push(c.pid);
@@ -2536,14 +3074,25 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                     reason: "无法核实主程序窗口是否隐藏（EnumWindows 失败）".to_string(),
                 });
             }
-            return Ok(render_trim_report(
+            let report = render_trim_report(
                 header_lines,
                 &trimmed,
                 &skipped,
                 &perm_errors,
                 excluded_other_apps,
                 excluded_orphans,
-            ));
+            );
+            return Ok(TrimExecutionOutcome {
+                report,
+                kind: TrimOutcomeKind::BlockedEnumError,
+                trimmed_count: 0,
+                pws_before_bytes: 0,
+                pws_after_bytes: 0,
+                pws_paired: 0,
+                bound_root_exited: false,
+                cancelled_by_stop: false,
+                short_summary: "无法枚举可见窗口（EnumWindows 失败），已安全跳过".to_string(),
+            });
         }
         Ok(wins) => {
             let mut blocking_by_pid: BTreeMap<u32, usize> = BTreeMap::new();
@@ -2568,46 +3117,91 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                         reason: "主程序或界面窗口当前可见，按保护规则跳过".to_string(),
                     });
                 }
-                return Ok(render_trim_report(
+                let report = render_trim_report(
                     header_lines,
                     &trimmed,
                     &skipped,
                     &perm_errors,
                     excluded_other_apps,
                     excluded_orphans,
-                ));
+                );
+                return Ok(TrimExecutionOutcome {
+                    report,
+                    kind: TrimOutcomeKind::BlockedVisibleWindow,
+                    trimmed_count: 0,
+                    pws_before_bytes: 0,
+                    pws_after_bytes: 0,
+                    pws_paired: 0,
+                    bound_root_exited: false,
+                    cancelled_by_stop: false,
+                    short_summary: "检测到可见窗口，已取消本次回收".to_string(),
+                });
             }
         }
     }
 
-    let root_pids_text: Vec<String> = verified_roots_same_session
-        .iter()
-        .map(|p| format!("PID={}", p.pid))
-        .collect();
     header_lines.push(format!(
-        "门禁结果: 通过（已登记主程序 {} 位于当前会话 S{self_session}，全部可见窗口已隐藏；初筛候选 {} 个）",
-        root_pids_text.join("、"),
+        "门禁结果: 通过（已登记唯一主程序 PID={} 位于当前会话 S{self_session}，全部可见窗口已隐藏；初筛候选 {} 个）",
+        unique_root.pid,
         candidates.len()
     ));
 
+    let mut bound_root_exited = false;
+    let mut cancelled_by_visible_window = false;
+    let mut cancelled_by_stop = false;
+    let mut enum_failed_midway = false;
+
     // 门禁 4：逐个候选进程执行句柄绑定二次核实 + 一次性 EmptyWorkingSet 回收。
-    for cand in &candidates {
+    for (cand_idx, cand) in candidates.iter().enumerate() {
+        // 4.0 每处理一个候选前先检查外部取消（停止指令或绑定主进程退出）。
+        if let Some(reason) = cancel_check() {
+            let reason_text = match reason {
+                TrimCancelReason::StopRequested => {
+                    cancelled_by_stop = true;
+                    "收到停止指令，已立即中止剩余候选回收"
+                }
+                TrimCancelReason::BoundProcessExited => {
+                    bound_root_exited = true;
+                    "绑定的管家主进程已退出，已立即中止剩余候选回收"
+                }
+            };
+            for rem in &candidates[cand_idx..] {
+                skipped.push(TrimSkip {
+                    pid: rem.pid,
+                    name: WEBVIEW2_EXE.to_string(),
+                    reason: reason_text.to_string(),
+                });
+            }
+            break;
+        }
+
         let chain_desc = format_chain(&cand.chain);
 
-        // 4.1 二次核实整条父进程链（从根主程序到直接父进程）仍然存活且未发生 PID 复用。
+        // 4.1 二次核实整条父进程链（从根主程序到直接父进程）仍然存活且未发生 PID 复用，
+        //     并保持祖先句柄至当前候选回收结束以防回收窗口内 PID 复用。
+        let mut ancestor_handles: Vec<Box<dyn ProcessHandle>> =
+            Vec::with_capacity(cand.chain.len().saturating_sub(1));
         let mut chain_ok = true;
+        let mut abort_entire_batch = false;
+        let mut abort_batch_reason = String::new();
         for (idx, ancestor) in cand.chain[..cand.chain.len() - 1].iter().enumerate() {
             let h = match os.open_process_for_query(ancestor.pid) {
                 Ok(h) => h,
                 Err(TrimOsError::ProcessExited) => {
+                    let msg = format!(
+                        "二次核实失败：祖先进程 {}({}) 已退出",
+                        ancestor.name, ancestor.pid
+                    );
                     skipped.push(TrimSkip {
                         pid: cand.pid,
                         name: WEBVIEW2_EXE.to_string(),
-                        reason: format!(
-                            "二次核实失败：祖先进程 {}({}) 已退出",
-                            ancestor.name, ancestor.pid
-                        ),
+                        reason: msg.clone(),
                     });
+                    if idx == 0 {
+                        bound_root_exited = true;
+                        abort_entire_batch = true;
+                        abort_batch_reason = format!("{msg}，已中止剩余候选回收");
+                    }
                     chain_ok = false;
                     break;
                 }
@@ -2639,18 +3233,43 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                 }
             };
 
+            if !h.is_alive().unwrap_or(false) {
+                let msg = format!(
+                    "二次核实失败：祖先进程 {}({}) 已退出（僵尸句柄拦截）",
+                    ancestor.name, ancestor.pid
+                );
+                skipped.push(TrimSkip {
+                    pid: cand.pid,
+                    name: WEBVIEW2_EXE.to_string(),
+                    reason: msg.clone(),
+                });
+                if idx == 0 {
+                    bound_root_exited = true;
+                    abort_entire_batch = true;
+                    abort_batch_reason = format!("{msg}，已中止剩余候选回收");
+                }
+                chain_ok = false;
+                break;
+            }
+
             let ct_match = h
                 .query_create_time_100ns()
                 .is_ok_and(|ct| ct == ancestor.create_time_100ns);
             if !ct_match {
+                let msg = format!(
+                    "二次核实拦截 PID 复用：祖先进程 {}({}) 启动时间已变化或不可读",
+                    ancestor.name, ancestor.pid
+                );
                 skipped.push(TrimSkip {
                     pid: cand.pid,
                     name: WEBVIEW2_EXE.to_string(),
-                    reason: format!(
-                        "二次核实拦截 PID 复用：祖先进程 {}({}) 启动时间已变化或不可读",
-                        ancestor.name, ancestor.pid
-                    ),
+                    reason: msg.clone(),
                 });
+                if idx == 0 {
+                    bound_root_exited = true;
+                    abort_entire_batch = true;
+                    abort_batch_reason = format!("{msg}，已中止剩余候选回收");
+                }
                 chain_ok = false;
                 break;
             }
@@ -2666,6 +3285,11 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                         ancestor.name, ancestor.pid
                     ),
                 });
+                if idx == 0 {
+                    bound_root_exited = true;
+                    abort_entire_batch = true;
+                    abort_batch_reason = "根主程序镜像路径已变化，已中止剩余候选回收".to_string();
+                }
                 chain_ok = false;
                 break;
             }
@@ -2700,29 +3324,56 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                     break;
                 }
             }
+            ancestor_handles.push(h);
+        }
+        if abort_entire_batch {
+            for rem in &candidates[cand_idx + 1..] {
+                skipped.push(TrimSkip {
+                    pid: rem.pid,
+                    name: WEBVIEW2_EXE.to_string(),
+                    reason: abort_batch_reason.clone(),
+                });
+            }
+            break;
         }
         if !chain_ok {
             continue;
         }
 
-        // 4.2 回收前瞬间再次确认主程序与该候选进程无可见窗口（阻断扫描后用户打开窗口的竞态）。
-        let root_pid = cand.chain[0].pid;
-        match os.list_top_level_windows(&[root_pid, cand.pid]) {
+        // 4.2 回收前瞬间再次确认主程序与全部候选 WebView2 无可见窗口（任一出现可见窗或枚举失败立即中止整批）。
+        match os.list_top_level_windows(&win_check_pids) {
             Ok(wins) if wins.iter().any(is_blocking_visible_window) => {
+                cancelled_by_visible_window = true;
                 skipped.push(TrimSkip {
                     pid: cand.pid,
                     name: WEBVIEW2_EXE.to_string(),
                     reason: "二次核实时检测到可见窗口已显示，已中止本次回收".to_string(),
                 });
-                continue;
+                for rem in &candidates[cand_idx + 1..] {
+                    skipped.push(TrimSkip {
+                        pid: rem.pid,
+                        name: WEBVIEW2_EXE.to_string(),
+                        reason: "二次核实时检测到可见窗口已显示，已中止剩余候选回收".to_string(),
+                    });
+                }
+                break;
             }
             Err(err) => {
+                enum_failed_midway = true;
+                let msg = format!("二次核实窗口状态失败（{err:#}），已中止本轮回收");
                 skipped.push(TrimSkip {
                     pid: cand.pid,
                     name: WEBVIEW2_EXE.to_string(),
-                    reason: format!("二次核实窗口状态失败（{err:#}），已安全跳过"),
+                    reason: msg.clone(),
                 });
-                continue;
+                for rem in &candidates[cand_idx + 1..] {
+                    skipped.push(TrimSkip {
+                        pid: rem.pid,
+                        name: WEBVIEW2_EXE.to_string(),
+                        reason: msg.clone(),
+                    });
+                }
+                break;
             }
             Ok(_) => {}
         }
@@ -2755,6 +3406,15 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
                 continue;
             }
         };
+
+        if !handle.is_alive().unwrap_or(false) {
+            skipped.push(TrimSkip {
+                pid: cand.pid,
+                name: WEBVIEW2_EXE.to_string(),
+                reason: "句柄二次核实发现进程已退出（僵尸句柄拦截）".to_string(),
+            });
+            continue;
+        }
 
         let actual_ct = match handle.query_create_time_100ns() {
             Ok(ct) => ct,
@@ -2844,6 +3504,28 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
             continue;
         }
 
+        // 执行 EmptyWorkingSet 前最后一次检查取消信号。
+        if let Some(reason) = cancel_check() {
+            let reason_text = match reason {
+                TrimCancelReason::StopRequested => {
+                    cancelled_by_stop = true;
+                    "收到停止指令，已取消执行 EmptyWorkingSet"
+                }
+                TrimCancelReason::BoundProcessExited => {
+                    bound_root_exited = true;
+                    "绑定的管家主进程已退出，已取消执行 EmptyWorkingSet"
+                }
+            };
+            for rem in &candidates[cand_idx..] {
+                skipped.push(TrimSkip {
+                    pid: rem.pid,
+                    name: WEBVIEW2_EXE.to_string(),
+                    reason: reason_text.to_string(),
+                });
+            }
+            break;
+        }
+
         // 4.4 记录回收前内存 -> 执行安全 EmptyWorkingSet -> 记录回收后内存。
         let before = {
             let live = handle.query_memory();
@@ -2876,6 +3558,7 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
         }
 
         let after = handle.query_memory();
+        drop(ancestor_handles);
         trimmed.push(TrimSuccess {
             pid: cand.pid,
             chain_desc,
@@ -2884,14 +3567,78 @@ pub(super) fn run_trim_webview(target: &RegisteredTarget, os: &dyn RuntimeOs) ->
         });
     }
 
-    Ok(render_trim_report(
+    let mut pws_before_bytes = 0u64;
+    let mut pws_after_bytes = 0u64;
+    let mut pws_paired = 0usize;
+    for item in &trimmed {
+        if let (Some(b), Some(a)) = (
+            item.before.private_working_set_bytes,
+            item.after.private_working_set_bytes,
+        ) {
+            pws_before_bytes = pws_before_bytes.saturating_add(b);
+            pws_after_bytes = pws_after_bytes.saturating_add(a);
+            pws_paired += 1;
+        }
+    }
+
+    let kind = if bound_root_exited {
+        TrimOutcomeKind::BoundRootExited
+    } else if cancelled_by_stop {
+        TrimOutcomeKind::CancelledByStop
+    } else if cancelled_by_visible_window && trimmed.is_empty() {
+        TrimOutcomeKind::BlockedVisibleWindow
+    } else if enum_failed_midway && trimmed.is_empty() {
+        TrimOutcomeKind::BlockedEnumError
+    } else if !trimmed.is_empty() {
+        TrimOutcomeKind::Trimmed
+    } else {
+        TrimOutcomeKind::NoCandidates
+    };
+
+    let short_summary = if !trimmed.is_empty() {
+        if pws_paired > 0 {
+            format!(
+                "已回收 {} 个 WebView2 进程，私有工作集 {} -> {}（{}）",
+                trimmed.len(),
+                format_bytes(pws_before_bytes),
+                format_bytes(pws_after_bytes),
+                format_signed_byte_delta(pws_before_bytes, pws_after_bytes)
+            )
+        } else {
+            format!("已回收 {} 个 WebView2 进程", trimmed.len())
+        }
+    } else if bound_root_exited {
+        "绑定的管家主进程已退出".to_string()
+    } else if cancelled_by_stop {
+        "收到停止指令，已取消回收".to_string()
+    } else if cancelled_by_visible_window {
+        "检测到可见窗口，已中止回收".to_string()
+    } else if !perm_errors.is_empty() {
+        format!("本次回收遇 {} 项权限/执行错误", perm_errors.len())
+    } else {
+        "当前无可回收的管家 WebView2 子进程".to_string()
+    };
+
+    let report = render_trim_report(
         header_lines,
         &trimmed,
         &skipped,
         &perm_errors,
         excluded_other_apps,
         excluded_orphans,
-    ))
+    );
+
+    Ok(TrimExecutionOutcome {
+        report,
+        kind,
+        trimmed_count: trimmed.len(),
+        pws_before_bytes,
+        pws_after_bytes,
+        pws_paired,
+        bound_root_exited,
+        cancelled_by_stop,
+        short_summary,
+    })
 }
 
 fn render_trim_report(

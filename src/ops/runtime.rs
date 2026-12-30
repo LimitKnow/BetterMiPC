@@ -1,19 +1,21 @@
-//! 运行时进程及服务复查与手动 WebView2 工作集回收模块。
+//! 运行时进程及服务复查、手动一次性及按需事件驱动自动 WebView2 工作集回收模块。
 //!
 //! 对外契约：
 //! - `pub fn inspect(dir: &std::path::Path) -> anyhow::Result<String>`
 //! - `pub fn trim_webview(dir: &std::path::Path) -> anyhow::Result<String>`
+//! - `pub mod auto_trim`（默认关闭、独立可控、事件驱动零轮询、主进程退出自动结束）
 //!
 //! 安全边界：
 //! - 仅允许对已登记本机安装目录（且非 `files_only`）执行；入口强制复核安装登记、发布者签名与模式配置。
 //! - 在独立工作线程中执行，避免阻塞调用方界面线程。
 //! - Windows 以外平台安全降级，返回可读中文说明，不触发系统调用，不将未知当正常。
-//! - `inspect` 严格只读；`trim_webview` 仅执行一次性、句柄绑定二次核实的 `EmptyWorkingSet`，
+//! - `inspect` 严格只读；手动与自动回收均仅执行句柄绑定二次核实的 `EmptyWorkingSet`，
 //!   绝不修改系统设置、服务、注册表、计划任务或文件，绝不触碰核心互联与其他应用进程。
 
 use anyhow::Result;
 use std::path::Path;
 
+pub mod auto_trim;
 #[cfg(any(windows, test))]
 mod model;
 #[cfg(any(windows, test))]
@@ -28,37 +30,9 @@ mod tests;
 use anyhow::{Context, bail};
 #[cfg(windows)]
 use std::path::{Component, PathBuf};
-#[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(windows, test))]
 const APPLIED_CONFIG_NAME: &str = "applied_config.json";
-
-#[cfg(windows)]
-static TRIM_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-
-#[cfg(windows)]
-struct TrimConcurrencyGuard;
-
-#[cfg(windows)]
-impl TrimConcurrencyGuard {
-    fn acquire() -> Result<Self> {
-        if TRIM_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            bail!("已有另一个 WebView2 工作集回收任务正在执行，请等待完成后重试");
-        }
-        Ok(Self)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for TrimConcurrencyGuard {
-    fn drop(&mut self) {
-        TRIM_IN_PROGRESS.store(false, Ordering::Release);
-    }
-}
 
 #[cfg(windows)]
 fn run_on_worker_thread<F>(thread_name: &str, f: F) -> Result<String>
@@ -236,12 +210,21 @@ pub fn inspect(dir: &Path) -> Result<String> {
 }
 
 /// 手动一次性回收当前已登记管家子树下、主程序全部可见窗口已隐藏且同会话的 Edge WebView2 工作集。
+/// 与后台自动回收、应用及还原操作跨进程严格互斥。
 #[cfg(windows)]
 pub fn trim_webview(dir: &Path) -> Result<String> {
     let owned_dir: PathBuf = dir.to_path_buf();
     run_on_worker_thread("bettermipc-runtime-trim", move || {
-        let _guard = TrimConcurrencyGuard::acquire()?;
         let target = validate_registered_runtime_target(&owned_dir)?;
+        let _op_lock = crate::infra::backup::OperationLock::acquire_for_runtime_strict(
+            &target.canonical_dir,
+        )
+        .context(
+            "检测到 BetterMiPC 正在执行应用/还原或其他独占操作，请等待完成后再执行 WebView2 回收",
+        )?;
+        let _sys_lock = crate::infra::backup::OperationLock::acquire_system()
+            .context("检测到 BetterMiPC 正在执行系统级操作，请等待完成后再执行 WebView2 回收")?;
+        let _guard = auto_trim::CrossProcessTrimGuard::acquire_default()?;
         model::run_trim_webview(&target, &win32::Win32RuntimeOs)
     })
 }

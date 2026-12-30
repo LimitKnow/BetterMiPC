@@ -221,6 +221,29 @@ enum Commands {
         preset: PresetArg,
         out: PathBuf,
     },
+    /// 按需启停、查询或前台运行「退托盘自动回收 WebView2」监听（默认关闭，不装自启/服务/任务，保留核心互联）
+    AutoTrim {
+        #[command(subcommand)]
+        action: AutoTrimAction,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum AutoTrimAction {
+    /// 按需在后台启动事件驱动自动回收监听（绑定当前会话唯一已验签管家，主窗稳定隐藏 10 秒后仅触发一次）
+    Start,
+    /// 快速停止当前会话中的 WebView2 自动回收监听并核实退出
+    Stop,
+    /// 查看当前会话 WebView2 自动回收监听状态、绑定主进程与监听自身真实私有工作集
+    Status,
+    /// 显式前台事件驱动监听模式（不接受未校验路径或 PID 参数，管家退出即自动结束）
+    Watch {
+        /// 内部启动握手标志（仅由 start 双向管道模式使用）
+        #[arg(long, hide = true)]
+        handshake: bool,
+    },
+    /// 手动执行一次已隐藏管家 WebView2 工作集回收（一次性，不启动监听，绝不结束进程）
+    Once,
 }
 
 #[derive(Subcommand, Clone)]
@@ -708,6 +731,31 @@ fn main() -> Result<()> {
             cfg.save_to_file(&out)?;
             println!("✓ 已导出配置文件: {}", out.display());
         }
+        Commands::AutoTrim { action } => match action {
+            AutoTrimAction::Start => {
+                let st = ops::start_auto_trim_watcher(
+                    None,
+                    false,
+                    ops::WatcherSpawnKind::CliSubcommand,
+                )?;
+                println!("{}", st.detail_report);
+            }
+            AutoTrimAction::Stop => {
+                let st = ops::stop_auto_trim_watcher()?;
+                println!("{}", st.detail_report);
+            }
+            AutoTrimAction::Status => {
+                let st = ops::auto_trim_status();
+                println!("{}", st.detail_report);
+            }
+            AutoTrimAction::Watch { handshake } => {
+                ops::run_auto_trim_watcher_blocking(handshake)?;
+            }
+            AutoTrimAction::Once => {
+                let report = ops::trim_webview_runtime(None, false)?;
+                println!("{report}");
+            }
+        },
     }
 
     Ok(())
@@ -927,5 +975,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn auto_trim_cli_subcommands_reject_unvalidated_extra_args() {
+        for sub in ["start", "stop", "status", "watch", "once"] {
+            assert!(
+                Cli::try_parse_from(["bm", "auto-trim", sub]).is_ok(),
+                "auto-trim {sub} 应可解析"
+            );
+            assert!(
+                Cli::try_parse_from(["bm", "auto-trim", sub, "--dir", r"C:\Temp\Fake"]).is_err(),
+                "auto-trim {sub} 绝不可接受未校验 --dir 参数"
+            );
+            assert!(
+                Cli::try_parse_from(["bm", "auto-trim", sub, "--pid", "1234"]).is_err(),
+                "auto-trim {sub} 绝不可接受未校验 --pid 参数"
+            );
+        }
+        assert!(Cli::try_parse_from(["bm", "auto-trim", "watch", "--handshake"]).is_ok());
     }
 }

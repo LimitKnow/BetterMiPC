@@ -90,7 +90,7 @@ export component AppWindow inherits Window {
     in-out property <int> svc-anti-resurrect: 2;
     in-out property <int> svc-disk-cleanup: 2;
 
-    // 后台优化页 (active-tab = 4) 持久化开关、OSD 静默兼容与运行时复查状态
+    // 后台优化页 (active-tab = 4) 持久化开关、OSD 静默兼容、退托盘自动回收与运行时复查状态
     in-out property <bool> opt-host-off: false;
     in-out property <bool> opt-gesture-off: false;
     in-out property <bool> opt-remote-off: false;
@@ -98,6 +98,11 @@ export component AppWindow inherits Window {
     in-out property <bool> opt-osd-quiet: false;
     in-out property <bool> osd-quiet-supported: false;
     in-out property <string> osd-quiet-hint: "";
+    in-out property <bool> auto-trim-running: false;
+    in-out property <string> auto-trim-badge-text: "默认关闭";
+    in-out property <string> auto-trim-badge-tone: "neutral";
+    in-out property <string> auto-trim-status-text: "状态：开启后增加一个轻量监听进程，关闭本工具仍有效，退出管家后停止。";
+    in-out property <string> auto-trim-status-tone: "muted";
     in-out property <string> runtime-report: "";
 
     callback pick-dir();
@@ -122,6 +127,8 @@ export component AppWindow inherits Window {
     callback load-snapshot(string);
     callback inspect-runtime();
     callback trim-webview();
+    callback start-auto-trim();
+    callback stop-auto-trim();
 
     // 跨目标/重载/保存后由引擎按需调用，清空静默撤销记忆以默认退回保留(0)
     public function reset-osd-quiet-undo() {
@@ -132,7 +139,8 @@ export component AppWindow inherits Window {
     property <bool> modal-open: root.confirm-purge-open || root.confirm-resident-open;
     property <bool> opt-file-locked: root.busy || root.modal-open || root.upgrade-required || root.partial-recovery-ready;
     property <bool> opt-service-locked: root.files-only || root.opt-file-locked;
-    property <bool> runtime-action-locked: !root.target-ready || root.opt-service-locked;
+    property <bool> runtime-action-locked: !root.target-ready || root.opt-service-locked || root.partial-recovery-available;
+    property <bool> auto-trim-stop-locked: root.busy || root.modal-open;
     property <bool> osd-quiet-active: root.opt-osd-quiet && root.osd-quiet-supported && !root.files-only && root.svc-osd == 0;
     property <int> prev-osd-mode-before-quiet: 0;
     property <int> nav-clamped: clamp(root.active-tab, 0, 4);
@@ -315,7 +323,7 @@ export component AppWindow inherits Window {
                         NavRailItem {
                             icon: "gauge";
                             label: "后台优化";
-                            badge: "7";
+                            badge: "8";
                             active: root.active-tab == 4;
                             locked: root.modal-open;
                             clicked => { if (!root.modal-open) { root.active-tab = 4; } }
@@ -1735,11 +1743,11 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 3) 一次性 WebView2 回收 & 精简后运行状态复查（统一单层滚动无嵌套）
+                    // 3) 退托盘自动回收 WebView2、手动单次回收与运行状态复查（统一单层滚动无嵌套）
                     SectionHeader {
                         title: "内存回收与状态复查";
-                        count: "2 项";
-                        subtitle: "仅本机手动触发 · 回收为一次性 · 报告为只读";
+                        count: "3 项";
+                        subtitle: "按需使用 · 不添加开机启动项";
                     }
 
                     GlassCard {
@@ -1747,7 +1755,154 @@ export component AppWindow inherits Window {
                             padding-top: 2px;
                             padding-bottom: 12px;
 
-                            // 一次性 WebView2 工作集回收
+                            // 退托盘自动回收 WebView2（默认关闭、独立可控、事件驱动低开销）
+                            Rectangle {
+                                min-height: 68px;
+                                background: root.auto-trim-running ? rgba(52, 211, 153, 0.06) : transparent;
+                                border-radius: 10px;
+
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 10px;
+                                    padding-bottom: 10px;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        LinearIcon {
+                                            name: root.auto-trim-running ? "shield" : "trim";
+                                            size: 16px;
+                                            tint:
+                                                root.auto-trim-running ? GlassTheme.success-title :
+                                                root.runtime-action-locked ? GlassTheme.ink-muted :
+                                                GlassTheme.accent;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        alignment: center;
+                                        spacing: 3px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+
+                                            Text {
+                                                text: "退托盘自动回收 WebView2";
+                                                font-size: 12.5px;
+                                                font-weight: 600;
+                                                color: (!root.auto-trim-running && root.runtime-action-locked)
+                                                    ? GlassTheme.ink-secondary
+                                                    : GlassTheme.ink-primary;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 0;
+                                                alignment: center;
+                                                Rectangle {
+                                                    height: 18px;
+                                                    border-radius: 6px;
+                                                    background:
+                                                        (!root.auto-trim-running && root.files-only) ? GlassTheme.neutral-bg :
+                                                        root.auto-trim-badge-tone == "success" ? GlassTheme.success-bg :
+                                                        root.auto-trim-badge-tone == "warning" ? GlassTheme.warning-bg :
+                                                        root.auto-trim-badge-tone == "info" ? GlassTheme.accent-soft :
+                                                        GlassTheme.neutral-bg;
+                                                    border-width: 1px;
+                                                    border-color:
+                                                        (!root.auto-trim-running && root.files-only) ? GlassTheme.neutral-border :
+                                                        root.auto-trim-badge-tone == "success" ? GlassTheme.success-border :
+                                                        root.auto-trim-badge-tone == "warning" ? GlassTheme.warning-border :
+                                                        root.auto-trim-badge-tone == "info" ? GlassTheme.accent-soft-border :
+                                                        GlassTheme.neutral-border;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        padding-right: 6px;
+                                                        Text {
+                                                            text: (!root.auto-trim-running && root.files-only)
+                                                                ? "离线不可用"
+                                                                : root.auto-trim-badge-text;
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            color:
+                                                                (!root.auto-trim-running && root.files-only) ? GlassTheme.ink-secondary :
+                                                                root.auto-trim-badge-tone == "success" ? GlassTheme.success-title :
+                                                                root.auto-trim-badge-tone == "warning" ? GlassTheme.warning-title :
+                                                                root.auto-trim-badge-tone == "info" ? GlassTheme.accent-deep :
+                                                                GlassTheme.ink-secondary;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "管家主窗口退到托盘 10 秒后回收一次。重新打开即取消，最小化不触发。";
+                                            font-size: 11px;
+                                            color: (!root.auto-trim-running && root.runtime-action-locked)
+                                                ? GlassTheme.ink-muted
+                                                : GlassTheme.ink-secondary;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Text {
+                                            text: root.auto-trim-status-text;
+                                            font-size: 10.5px;
+                                            color:
+                                                root.auto-trim-status-tone == "success" ? GlassTheme.success-body :
+                                                root.auto-trim-status-tone == "warning" ? GlassTheme.warning-body :
+                                                root.auto-trim-status-tone == "info" ? GlassTheme.info-body :
+                                                GlassTheme.ink-muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        GlassButton {
+                                            label: root.auto-trim-running ? "停止监听" : "开启自动";
+                                            icon: root.auto-trim-running ? "win-close" : "trim";
+                                            variant: root.auto-trim-running ? "rose-soft" : "glass";
+                                            compact: true;
+                                            disabled: root.auto-trim-running
+                                                ? root.auto-trim-stop-locked
+                                                : root.runtime-action-locked;
+                                            clicked => {
+                                                if (root.auto-trim-running) {
+                                                    if (!root.auto-trim-stop-locked) {
+                                                        root.stop-auto-trim();
+                                                    }
+                                                } else if (!root.runtime-action-locked) {
+                                                    root.start-auto-trim();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 组内柔和分割线
+                            Rectangle {
+                                height: 1px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 14px;
+                                    width: max(0px, parent.width - 28px);
+                                    height: 1px;
+                                    background: GlassTheme.divider;
+                                }
+                            }
+
+                            // 一次性 WebView2 工作集回收（保留手动入口）
                             Rectangle {
                                 min-height: 54px;
                                 background: transparent;
@@ -1969,7 +2124,7 @@ export component AppWindow inherits Window {
                                                     ? "离线副本不支持本机进程与服务只读复查。如需扫描实时状态或执行单次 WebView2 回收，请选择本机安装目录。"
                                                     : (!root.target-ready
                                                         ? "请先选择有效的本机安装目录，再点击「复查状态」进行只读扫描。"
-                                                        : "尚未执行复查。点击右侧「复查状态」可只读汇总进程与私有工作集、四个核心服务、OSD 监控日志与独立服务归属；上方「单次回收」结果也会显示于此。"));
+                                                        : "尚未执行复查。点击右侧「复查状态」可只读汇总进程与私有工作集、四个核心服务、OSD 监控日志与独立服务归属；上方「退托盘自动回收」状态与「单次回收」结果也会显示于此。"));
                                             font-size: 11.5px;
                                             color: root.runtime-report == "" ? GlassTheme.ink-muted : GlassTheme.ink-primary;
                                             wrap: char-wrap;
@@ -2027,7 +2182,7 @@ export component AppWindow inherits Window {
                                  root.choices-loaded ? "已载入旧版选择（未应用），请复核界面与后台 B2 项。" :
                                  root.vault-warning != "" ? "保险箱需要核对，请前往「日志与保险箱」查看详情。" :
                                  (root.active-tab == 4 && root.files-only) ? "离线模式仅支持宿主与手势文件；独立服务、OSD 静默兼容、回收与复查需本机模式。" :
-                                 root.active-tab == 4 ? "五项后台优化开关随「应用到本机 / 还原修改」持久化；回收与复查需手动触发。" :
+                                 root.active-tab == 4 ? "五项后台优化开关随「应用到本机 / 还原修改」持久化；退托盘自动回收、单次回收与复查即时生效、不装自启。" :
                                  root.files-only ? "离线模式仅修改副本文件，不变更本机系统服务与注册表。" :
                                  "本机模式可应用界面精简、后台服务策略与互联自愈。";
                             font-size: 11.5px;

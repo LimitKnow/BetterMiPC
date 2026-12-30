@@ -23,6 +23,21 @@ pub(super) const MINOR_FUTURE_TOLERANCE_SECS: i64 = 60;
 pub(super) const CLOCK_SKEW_FUTURE_SECS: i64 = 5 * 60;
 
 const OSD_NOT_RUNNING_NEEDLE: &str = "osd is not running!";
+const MONITOR_OSD_UTILITY_NEEDLE: &str = "monitorosdutility";
+const WAIT_INFINITE_NEEDLE: &str = "wait infinite";
+const WAIT_INFINITE_PAREN_NEEDLE: &str = "wait(infinite)";
+const WAIT_EXIT_NEEDLE: &str = "exit!";
+
+fn is_wait_infinite_line(lower_line: &str) -> bool {
+    lower_line.contains(MONITOR_OSD_UTILITY_NEEDLE)
+        && (lower_line.contains(WAIT_INFINITE_NEEDLE)
+            || lower_line.contains(WAIT_INFINITE_PAREN_NEEDLE))
+}
+
+fn is_wait_exit_line(lower_line: &str) -> bool {
+    lower_line.contains(MONITOR_OSD_UTILITY_NEEDLE)
+        && (lower_line.contains(WAIT_EXIT_NEEDLE) || lower_line.trim_end().ends_with("exit"))
+}
 
 /// 本机墙钟时间戳（无外部时间库依赖，精确到秒）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -179,6 +194,24 @@ pub(super) enum OsdLogFreshness {
     TimestampUncertain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OsdMonitorLatestSignal {
+    /// 未检测到有效 `OSD is not running!`、`MonitorOSDUtility wait INFINITE` 或 `MonitorOSDUtility Exit!` 信号。
+    None,
+    /// 本轮服务期内最新有效状态曾进入 `MonitorOSDUtility wait INFINITE`（晚于同轮缺失与退出记录，仍需结合本会话当前版本根目录 `OSDUtility.exe` 核实）。
+    WaitInfiniteCurrentRun,
+    /// 仅检测到早于当前服务启动或无法核对启动时间的历史 `MonitorOSDUtility wait INFINITE`（不可视为当前等待）。
+    WaitInfiniteHistoricalOrUnverified,
+    /// 本轮服务期内曾出现更晚的 `MonitorOSDUtility Exit!`，已推翻先前的 `wait INFINITE` 状态。
+    MonitorExitedCurrentRun,
+    /// 本轮服务期内最新有效状态为 `OSD is not running!`（是否重复由 `recent_10m_hits` / `current_run_osd_hits` 体现）。
+    MissingCurrentRun,
+    /// 仅检测到历史 `OSD is not running!`（早于当前服务启动或已超过 24 小时）。
+    MissingHistorical,
+    /// 最新相关记录存在缺少有效时间戳或明显超前本机时钟，无法判定先后与当前状态。
+    TimestampUncertain,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OsdLogAnalysis {
     pub path_display: String,
@@ -193,9 +226,22 @@ pub(super) struct OsdLogAnalysis {
     pub recent_10m_hits: usize,
     pub recent_1h_hits: usize,
     pub recent_24h_hits: usize,
+    pub current_run_osd_hits: usize,
     pub latest_osd_hit_ts: Option<LocalTimestamp>,
     pub latest_osd_hit_age_secs: Option<i64>,
     pub earlier_than_current_service_start: bool,
+    pub total_wait_infinite_hits: usize,
+    pub wait_without_valid_ts: usize,
+    pub wait_future_skew_hits: usize,
+    pub latest_wait_infinite_ts: Option<LocalTimestamp>,
+    pub latest_wait_infinite_age_secs: Option<i64>,
+    pub wait_earlier_than_service_start: bool,
+    pub total_wait_exit_hits: usize,
+    pub wait_exit_without_valid_ts: usize,
+    pub wait_exit_future_skew_hits: usize,
+    pub latest_wait_exit_ts: Option<LocalTimestamp>,
+    pub latest_wait_exit_age_secs: Option<i64>,
+    pub latest_signal: OsdMonitorLatestSignal,
     pub freshness: OsdLogFreshness,
 }
 
@@ -212,7 +258,7 @@ pub(super) enum OsdLogStatus {
         path_display: String,
         file_modified: Option<LocalTimestamp>,
     },
-    Analyzed(OsdLogAnalysis),
+    Analyzed(Box<OsdLogAnalysis>),
 }
 
 /// 返回本机默认 `MiDeviceService_log.txt` 路径：`%PROGRAMDATA%\MI\MiDeviceService\log\MiDeviceService_log.txt`。
@@ -280,10 +326,27 @@ pub(super) fn analyze_osd_log_text(
     let mut recent_10m_hits = 0usize;
     let mut recent_1h_hits = 0usize;
     let mut recent_24h_hits = 0usize;
-    let mut latest_osd_hit_ts: Option<LocalTimestamp> = None;
+    let mut current_run_osd_hits = 0usize;
+    let mut latest_osd_hit_pos: Option<(LocalTimestamp, usize)> = None;
+    let mut latest_valid_osd_pos: Option<(LocalTimestamp, usize)> = None;
+
+    let mut total_wait_infinite_hits = 0usize;
+    let mut wait_without_valid_ts = 0usize;
+    let mut wait_future_skew_hits = 0usize;
+    let mut latest_wait_pos: Option<(LocalTimestamp, usize)> = None;
+    let mut latest_valid_wait_pos: Option<(LocalTimestamp, usize)> = None;
+
+    let mut total_wait_exit_hits = 0usize;
+    let mut wait_exit_without_valid_ts = 0usize;
+    let mut wait_exit_future_skew_hits = 0usize;
+    let mut latest_wait_exit_pos: Option<(LocalTimestamp, usize)> = None;
+    let mut latest_valid_wait_exit_pos: Option<(LocalTimestamp, usize)> = None;
+
+    let svc_start_epoch = service_start.map(LocalTimestamp::to_local_epoch_secs);
 
     for raw_line in text.lines() {
         total_lines_scanned += 1;
+        let line_idx = total_lines_scanned;
         let line_ts = parse_line_timestamp(raw_line);
         if let Some(ts) = line_ts
             && latest_any_log_ts.is_none_or(|prev| ts > prev)
@@ -291,10 +354,8 @@ pub(super) fn analyze_osd_log_text(
             latest_any_log_ts = Some(ts);
         }
 
-        if raw_line
-            .to_ascii_lowercase()
-            .contains(OSD_NOT_RUNNING_NEEDLE)
-        {
+        let lower = raw_line.to_ascii_lowercase();
+        if lower.contains(OSD_NOT_RUNNING_NEEDLE) {
             total_osd_hits += 1;
             match line_ts {
                 None => {
@@ -314,19 +375,158 @@ pub(super) fn analyze_osd_log_text(
                         if (-MINOR_FUTURE_TOLERANCE_SECS..=STALE_LOG_SECS).contains(&age) {
                             recent_24h_hits += 1;
                         }
+                        let is_current_run =
+                            svc_start_epoch.is_none_or(|s| ts.to_local_epoch_secs() >= s);
+                        if is_current_run {
+                            current_run_osd_hits += 1;
+                        }
+                        let pos = (ts, line_idx);
+                        if latest_valid_osd_pos.is_none_or(|prev| pos > prev) {
+                            latest_valid_osd_pos = Some(pos);
+                        }
                     }
-                    if latest_osd_hit_ts.is_none_or(|prev| ts > prev) {
-                        latest_osd_hit_ts = Some(ts);
+                    let pos = (ts, line_idx);
+                    if latest_osd_hit_pos.is_none_or(|prev| pos > prev) {
+                        latest_osd_hit_pos = Some(pos);
+                    }
+                }
+            }
+        } else if is_wait_infinite_line(&lower) {
+            total_wait_infinite_hits += 1;
+            match line_ts {
+                None => {
+                    wait_without_valid_ts += 1;
+                }
+                Some(ts) => {
+                    let age = ts.age_secs_relative_to(now_local);
+                    if age < -CLOCK_SKEW_FUTURE_SECS {
+                        wait_future_skew_hits += 1;
+                    } else {
+                        let pos = (ts, line_idx);
+                        if latest_valid_wait_pos.is_none_or(|prev| pos > prev) {
+                            latest_valid_wait_pos = Some(pos);
+                        }
+                    }
+                    let pos = (ts, line_idx);
+                    if latest_wait_pos.is_none_or(|prev| pos > prev) {
+                        latest_wait_pos = Some(pos);
+                    }
+                }
+            }
+        } else if is_wait_exit_line(&lower) {
+            total_wait_exit_hits += 1;
+            match line_ts {
+                None => {
+                    wait_exit_without_valid_ts += 1;
+                }
+                Some(ts) => {
+                    let age = ts.age_secs_relative_to(now_local);
+                    if age < -CLOCK_SKEW_FUTURE_SECS {
+                        wait_exit_future_skew_hits += 1;
+                    } else {
+                        let pos = (ts, line_idx);
+                        if latest_valid_wait_exit_pos.is_none_or(|prev| pos > prev) {
+                            latest_valid_wait_exit_pos = Some(pos);
+                        }
+                    }
+                    let pos = (ts, line_idx);
+                    if latest_wait_exit_pos.is_none_or(|prev| pos > prev) {
+                        latest_wait_exit_pos = Some(pos);
                     }
                 }
             }
         }
     }
 
+    let latest_osd_hit_ts = latest_osd_hit_pos.map(|(ts, _)| ts);
     let latest_osd_hit_age_secs = latest_osd_hit_ts.map(|ts| ts.age_secs_relative_to(now_local));
-    let earlier_than_current_service_start = match (latest_osd_hit_ts, service_start) {
-        (Some(hit), Some(start)) => hit.to_local_epoch_secs() < start.to_local_epoch_secs(),
+    let earlier_than_current_service_start = match (latest_osd_hit_ts, svc_start_epoch) {
+        (Some(hit), Some(start)) => hit.to_local_epoch_secs() < start,
         _ => false,
+    };
+
+    let latest_wait_infinite_ts = latest_wait_pos.map(|(ts, _)| ts);
+    let latest_wait_infinite_age_secs =
+        latest_wait_infinite_ts.map(|ts| ts.age_secs_relative_to(now_local));
+    let wait_earlier_than_service_start = match (latest_wait_infinite_ts, svc_start_epoch) {
+        (Some(w_ts), Some(start)) => w_ts.to_local_epoch_secs() < start,
+        _ => false,
+    };
+
+    let latest_wait_exit_ts = latest_wait_exit_pos.map(|(ts, _)| ts);
+    let latest_wait_exit_age_secs =
+        latest_wait_exit_ts.map(|ts| ts.age_secs_relative_to(now_local));
+
+    let has_missing_ts =
+        hits_without_valid_ts > 0 || wait_without_valid_ts > 0 || wait_exit_without_valid_ts > 0;
+    let has_future_skew =
+        future_skew_hits > 0 || wait_future_skew_hits > 0 || wait_exit_future_skew_hits > 0;
+
+    let latest_signal = if total_osd_hits == 0
+        && total_wait_infinite_hits == 0
+        && total_wait_exit_hits == 0
+    {
+        OsdMonitorLatestSignal::None
+    } else if has_missing_ts
+        || (has_future_skew
+            && (latest_osd_hit_ts
+                .is_some_and(|t| t.age_secs_relative_to(now_local) < -CLOCK_SKEW_FUTURE_SECS)
+                || latest_wait_infinite_ts
+                    .is_some_and(|t| t.age_secs_relative_to(now_local) < -CLOCK_SKEW_FUTURE_SECS)
+                || latest_wait_exit_ts
+                    .is_some_and(|t| t.age_secs_relative_to(now_local) < -CLOCK_SKEW_FUTURE_SECS)
+                || (latest_valid_osd_pos.is_none()
+                    && latest_valid_wait_pos.is_none()
+                    && latest_valid_wait_exit_pos.is_none())))
+    {
+        OsdMonitorLatestSignal::TimestampUncertain
+    } else {
+        #[derive(Clone, Copy)]
+        enum EvKind {
+            Wait,
+            Exit,
+            Missing,
+        }
+        let mut latest_ev: Option<((LocalTimestamp, usize), EvKind)> = None;
+        for (pos_opt, kind) in [
+            (latest_valid_wait_pos, EvKind::Wait),
+            (latest_valid_wait_exit_pos, EvKind::Exit),
+            (latest_valid_osd_pos, EvKind::Missing),
+        ] {
+            if let Some(pos) = pos_opt
+                && latest_ev.is_none_or(|(prev, _)| pos > prev)
+            {
+                latest_ev = Some((pos, kind));
+            }
+        }
+        match latest_ev {
+            Some((w_pos, EvKind::Wait)) => match svc_start_epoch {
+                Some(start) if w_pos.0.to_local_epoch_secs() >= start => {
+                    OsdMonitorLatestSignal::WaitInfiniteCurrentRun
+                }
+                // 缺失当前服务启动时间或早于服务启动，均不得视为已核实的本轮等待。
+                _ => OsdMonitorLatestSignal::WaitInfiniteHistoricalOrUnverified,
+            },
+            Some((e_pos, EvKind::Exit)) => match svc_start_epoch {
+                Some(start) if e_pos.0.to_local_epoch_secs() >= start => {
+                    OsdMonitorLatestSignal::MonitorExitedCurrentRun
+                }
+                None if e_pos.0.age_secs_relative_to(now_local) <= STALE_LOG_SECS => {
+                    OsdMonitorLatestSignal::MonitorExitedCurrentRun
+                }
+                _ => OsdMonitorLatestSignal::WaitInfiniteHistoricalOrUnverified,
+            },
+            Some((o_pos, EvKind::Missing)) => {
+                let age = o_pos.0.age_secs_relative_to(now_local);
+                let before_svc = svc_start_epoch.is_some_and(|s| o_pos.0.to_local_epoch_secs() < s);
+                if before_svc || age > STALE_LOG_SECS {
+                    OsdMonitorLatestSignal::MissingHistorical
+                } else {
+                    OsdMonitorLatestSignal::MissingCurrentRun
+                }
+            }
+            None => OsdMonitorLatestSignal::TimestampUncertain,
+        }
     };
 
     let freshness = if total_osd_hits > 0 {
@@ -342,14 +542,19 @@ pub(super) fn analyze_osd_log_text(
             (Some(_), Some(_)) => OsdLogFreshness::RecentSilent,
             (Some(_), None) => OsdLogFreshness::TimestampUncertain,
         }
+    } else if wait_without_valid_ts > 0
+        || wait_future_skew_hits > 0
+        || wait_exit_without_valid_ts > 0
+        || wait_exit_future_skew_hits > 0
+    {
+        OsdLogFreshness::TimestampUncertain
     } else {
-        // 无 OSD 命中时，仍要识别日志文件本身是否为旧日志。
         let ref_ts = latest_any_log_ts.or(file_modified);
         match ref_ts {
             Some(ts) => {
                 let age = ts.age_secs_relative_to(now_local);
-                let older_than_svc = service_start
-                    .is_some_and(|start| ts.to_local_epoch_secs() < start.to_local_epoch_secs());
+                let older_than_svc =
+                    svc_start_epoch.is_some_and(|start| ts.to_local_epoch_secs() < start);
                 if age < -CLOCK_SKEW_FUTURE_SECS {
                     OsdLogFreshness::TimestampUncertain
                 } else if age > STALE_LOG_SECS || older_than_svc {
@@ -375,9 +580,22 @@ pub(super) fn analyze_osd_log_text(
         recent_10m_hits,
         recent_1h_hits,
         recent_24h_hits,
+        current_run_osd_hits,
         latest_osd_hit_ts,
         latest_osd_hit_age_secs,
         earlier_than_current_service_start,
+        total_wait_infinite_hits,
+        wait_without_valid_ts,
+        wait_future_skew_hits,
+        latest_wait_infinite_ts,
+        latest_wait_infinite_age_secs,
+        wait_earlier_than_service_start,
+        total_wait_exit_hits,
+        wait_exit_without_valid_ts,
+        wait_exit_future_skew_hits,
+        latest_wait_exit_ts,
+        latest_wait_exit_age_secs,
+        latest_signal,
         freshness,
     }
 }
@@ -493,7 +711,7 @@ where
         decoded.as_str()
     };
 
-    OsdLogStatus::Analyzed(analyze_osd_log_text(
+    OsdLogStatus::Analyzed(Box::new(analyze_osd_log_text(
         slice,
         now_local,
         file_modified,
@@ -501,7 +719,7 @@ where
         scanned_tail_only,
         file_size,
         path_display,
-    ))
+    )))
 }
 
 #[cfg(windows)]

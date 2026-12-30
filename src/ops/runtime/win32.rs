@@ -23,15 +23,20 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, HWND, RECT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, HANDLE_FLAG_INHERIT, HWND,
+    RECT, SetHandleInformation,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    QueryFullProcessImageNameW,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, QueryFullProcessImageNameW,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    DispatchMessageW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG,
+    PM_REMOVE, PeekMessageW, TranslateMessage, WS_EX_TOOLWINDOW,
 };
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
@@ -47,8 +52,30 @@ const SERVICE_QUERY_CONFIG: u32 = 0x0001;
 const SERVICE_QUERY_STATUS: u32 = 0x0004;
 const SC_STATUS_PROCESS_INFO: u32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
 const ERROR_SERVICE_MARKED_FOR_DELETE: u32 = 1072;
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+const STILL_ACTIVE: u32 = 259;
+const PAGE_READWRITE: u32 = 0x04;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+const FILE_MAP_READ: u32 = 0x0004;
+pub(super) const WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub(super) const WAIT_ABANDONED: u32 = 0x0000_0080;
+pub(super) const WAIT_TIMEOUT: u32 = 0x0000_0102;
+pub(super) const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
+const QS_ALLINPUT: u32 = 0x04FF;
+const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+const OBJID_WINDOW: i32 = 0;
+const CHILDID_SELF: i32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -164,6 +191,24 @@ struct ProcessMemoryCountersEx {
 
 #[repr(C)]
 #[derive(Default)]
+struct ProcessMemoryCountersEx2 {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+    private_working_set_size: usize,
+    shared_commit_usage: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct ServiceStatusProcess {
     dw_service_type: u32,
     dw_current_state: u32,
@@ -218,11 +263,7 @@ unsafe extern "system" {
     ) -> i32;
     fn QueryDosDeviceW(lp_device_name: *const u16, lp_target_path: *mut u16, ucch_max: u32) -> u32;
     fn K32EmptyWorkingSet(h_process: HANDLE) -> i32;
-    fn K32GetProcessMemoryInfo(
-        process: HANDLE,
-        ppsmem_counters: *mut ProcessMemoryCountersEx,
-        cb: u32,
-    ) -> i32;
+    fn K32GetProcessMemoryInfo(process: HANDLE, ppsmem_counters: *mut c_void, cb: u32) -> i32;
     fn GetLocalTime(lp_system_time: *mut SystemTime);
     fn FileTimeToSystemTime(lp_file_time: *const FileTime, lp_system_time: *mut SystemTime) -> i32;
     fn SystemTimeToTzSpecificLocalTime(
@@ -233,6 +274,82 @@ unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn GetStdHandle(n_std_handle: u32) -> HANDLE;
+    fn GetFileType(h_file: HANDLE) -> u32;
+    fn CreatePipe(
+        h_read_pipe: *mut HANDLE,
+        h_write_pipe: *mut HANDLE,
+        lp_pipe_attributes: *const c_void,
+        n_size: u32,
+    ) -> i32;
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+    fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> HANDLE;
+    fn ReleaseMutex(h_mutex: HANDLE) -> i32;
+    fn CreateEventW(
+        lp_event_attributes: *const c_void,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+    fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> HANDLE;
+    fn SetEvent(h_event: HANDLE) -> i32;
+    fn ResetEvent(h_event: HANDLE) -> i32;
+    fn CreateFileMappingW(
+        h_file: HANDLE,
+        lp_file_mapping_attributes: *const c_void,
+        fl_protect: u32,
+        dw_maximum_size_high: u32,
+        dw_maximum_size_low: u32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+    fn OpenFileMappingW(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+    fn MapViewOfFile(
+        h_file_mapping_object: HANDLE,
+        dw_desired_access: u32,
+        dw_file_offset_high: u32,
+        dw_file_offset_low: u32,
+        dw_number_of_bytes_to_map: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+}
+
+type WinEventProc = unsafe extern "system" fn(
+    h_win_event_hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    id_event_thread: u32,
+    dwms_event_time: u32,
+);
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: *mut c_void,
+        pfn_win_event_proc: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> *mut c_void;
+    fn UnhookWinEvent(h_win_event_hook: *mut c_void) -> i32;
+    fn MsgWaitForMultipleObjectsEx(
+        n_count: u32,
+        p_handles: *const HANDLE,
+        dw_milliseconds: u32,
+        dw_wake_mask: u32,
+        dw_flags: u32,
+    ) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -661,6 +778,44 @@ impl Win32ProcessHandle {
 }
 
 impl ProcessHandle for Win32ProcessHandle {
+    fn is_alive(&self) -> Result<bool, TrimOsError> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                self.handle.0,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(match code {
+                ERROR_ACCESS_DENIED => TrimOsError::AccessDenied(code),
+                ERROR_INVALID_PARAMETER => TrimOsError::ProcessExited,
+                other => TrimOsError::OsError(other, "GetProcessTimes 失败".to_string()),
+            });
+        }
+        if exit.to_u64() != 0 {
+            return Ok(false);
+        }
+        let mut exit_code: u32 = 0;
+        let ok_code = unsafe { GetExitCodeProcess(self.handle.0, &mut exit_code) };
+        if ok_code == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(match code {
+                ERROR_ACCESS_DENIED => TrimOsError::AccessDenied(code),
+                ERROR_INVALID_PARAMETER => TrimOsError::ProcessExited,
+                other => TrimOsError::OsError(other, "GetExitCodeProcess 失败".to_string()),
+            });
+        }
+        Ok(exit_code == STILL_ACTIVE)
+    }
+
     fn query_create_time_100ns(&self) -> Result<u64, TrimOsError> {
         let mut creation = FileTime::default();
         let mut exit = FileTime::default();
@@ -750,7 +905,13 @@ impl ProcessHandle for Win32ProcessHandle {
             cb: size_of::<ProcessMemoryCountersEx>() as u32,
             ..Default::default()
         };
-        let pmc_ok = unsafe { K32GetProcessMemoryInfo(self.handle.0, &mut pmc, pmc.cb) } != 0;
+        let pmc_ok = unsafe {
+            K32GetProcessMemoryInfo(
+                self.handle.0,
+                (&mut pmc as *mut ProcessMemoryCountersEx).cast(),
+                pmc.cb,
+            )
+        } != 0;
 
         match (nt_mem, pmc_ok) {
             (Some(mut m), true) => {
@@ -1072,13 +1233,18 @@ impl RuntimeOs for Win32RuntimeOs {
                 let ctx = &mut *(lparam as *mut EnumCtx<'_>);
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, &mut pid);
-                if ctx.pids.contains(&pid) {
+                if pid != 0 && ctx.pids.contains(&pid) {
                     let is_visible = IsWindowVisible(hwnd) != 0;
                     let is_iconic = IsIconic(hwnd) != 0;
                     let has_owner = !GetWindow(hwnd, GW_OWNER).is_null();
                     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                     let is_tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
                     let title_len = GetWindowTextLengthW(hwnd).max(0) as usize;
+                    let mut class_buf = [0u16; 256];
+                    let class_len =
+                        GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32).max(0)
+                            as usize;
+                    let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
                     let mut rect = RECT {
                         left: 0,
                         top: 0,
@@ -1096,6 +1262,8 @@ impl RuntimeOs for Win32RuntimeOs {
                         is_iconic,
                         has_owner,
                         is_tool_window,
+                        ex_style,
+                        class_name,
                         title_len,
                         rect_wh,
                     });
@@ -1155,5 +1323,805 @@ impl RuntimeOs for Win32RuntimeOs {
         let h =
             Win32ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA)?;
         Ok(Box::new(h))
+    }
+}
+
+// =========================================================================
+// 自动回收监听底层 Win32 原语（单实例互斥、快速停止事件、页文件共享内存、WinEvent）
+// =========================================================================
+
+pub(super) struct Win32SafeHandle(HANDLE);
+
+impl Win32SafeHandle {
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    pub(super) fn is_signaled(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Win32SafeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+pub(super) struct OwnedNamedMutex(HANDLE);
+
+impl Drop for OwnedNamedMutex {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+/// 非阻塞尝试独占当前会话命名的互斥体；已被占用返回 `Ok(None)`，权限受限（高权限持有）返回 `Err`。
+pub(super) fn try_acquire_named_mutex(name: &str) -> Result<Option<OwnedNamedMutex>> {
+    let wide = to_wide_null(name);
+    let h = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            bail!("同名监听或回收互斥体已被高权限进程占用 (Win32 error 5)");
+        }
+        bail!("创建互斥体 {name} 失败 (Win32 error {err})");
+    }
+    match unsafe { WaitForSingleObject(h, 0) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(OwnedNamedMutex(h))),
+        WAIT_TIMEOUT => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Ok(None)
+        }
+        other => {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            bail!("检查互斥体 {name} 失败 (wait=0x{other:x}, err={err})");
+        }
+    }
+}
+
+/// 有界超时获取命名互斥体（用于共享状态区短时跨进程同步，避免数据竞争且绝不长期阻塞）。
+pub(super) fn acquire_named_mutex_timed(
+    name: &str,
+    timeout_ms: u32,
+) -> Result<Option<OwnedNamedMutex>> {
+    let wide = to_wide_null(name);
+    let h = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            return Ok(None);
+        }
+        bail!("创建同步互斥体 {name} 失败 (Win32 error {err})");
+    }
+    match unsafe { WaitForSingleObject(h, timeout_ms) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(OwnedNamedMutex(h))),
+        WAIT_TIMEOUT => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Ok(None)
+        }
+        other => {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            bail!("获取同步互斥体 {name} 失败 (wait=0x{other:x}, err={err})");
+        }
+    }
+}
+
+/// 判断当前进程的标准输入与标准输出是否同时为匿名管道（用于识别由 `start_watcher` 发起的双向可靠握手）。
+pub(super) fn stdio_both_pipes() -> bool {
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+    let invalid = (-1isize) as HANDLE;
+    unsafe {
+        let hi = GetStdHandle(STD_INPUT_HANDLE);
+        let ho = GetStdHandle(STD_OUTPUT_HANDLE);
+        !hi.is_null()
+            && hi != invalid
+            && !ho.is_null()
+            && ho != invalid
+            && GetFileType(hi) == FILE_TYPE_PIPE
+            && GetFileType(ho) == FILE_TYPE_PIPE
+    }
+}
+
+/// 探测命名互斥体是否正被其他存活进程持有（不依赖共享内存数据）。
+pub(super) enum NamedMutexProbe {
+    NotRunning,
+    RunningAccessible,
+    RunningAccessDenied,
+}
+
+pub(super) fn probe_named_mutex(name: &str) -> Result<NamedMutexProbe> {
+    let wide = to_wide_null(name);
+    let h = unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, 0, wide.as_ptr()) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        return match err {
+            ERROR_FILE_NOT_FOUND => Ok(NamedMutexProbe::NotRunning),
+            ERROR_ACCESS_DENIED => Ok(NamedMutexProbe::RunningAccessDenied),
+            other => bail!("探测互斥体 {name} 失败 (Win32 error {other})"),
+        };
+    }
+    let wait = unsafe { WaitForSingleObject(h, 0) };
+    match wait {
+        WAIT_TIMEOUT => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Ok(NamedMutexProbe::RunningAccessible)
+        }
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            unsafe {
+                let _ = ReleaseMutex(h);
+                let _ = CloseHandle(h);
+            }
+            Ok(NamedMutexProbe::NotRunning)
+        }
+        other => {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            bail!("检测互斥体 {name} 占用态失败 (wait=0x{other:x}, err={err})");
+        }
+    }
+}
+
+/// 等待命名互斥体被持有者释放（用于验证监听已真正退出，不信任共享内存中的 PID）。
+pub(super) fn wait_named_mutex_released(name: &str, timeout_ms: u32) -> Result<bool> {
+    let wide = to_wide_null(name);
+    let h = unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, 0, wide.as_ptr()) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        return match err {
+            ERROR_FILE_NOT_FOUND => Ok(true),
+            ERROR_ACCESS_DENIED => {
+                bail!("权限不足，无法核实高权限监听进程是否已退出 (Win32 error 5)")
+            }
+            other => bail!("等待监听互斥体释放失败 (Win32 error {other})"),
+        };
+    }
+    let wait = unsafe { WaitForSingleObject(h, timeout_ms) };
+    match wait {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            unsafe {
+                let _ = ReleaseMutex(h);
+                let _ = CloseHandle(h);
+            }
+            Ok(true)
+        }
+        WAIT_TIMEOUT => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Ok(false)
+        }
+        other => {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            bail!("等待监听退出返回异常 (wait=0x{other:x}, err={err})");
+        }
+    }
+}
+
+/// 在持有单实例互斥体后创建/重置命名手动复位停止事件。
+pub(super) fn create_and_reset_named_event(name: &str) -> Result<Win32SafeHandle> {
+    let wide = to_wide_null(name);
+    let h = unsafe { CreateEventW(ptr::null(), 1, 0, wide.as_ptr()) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        bail!("创建停止事件 {name} 失败 (Win32 error {err})");
+    }
+    let guard = Win32SafeHandle(h);
+    if unsafe { ResetEvent(guard.raw()) } == 0 {
+        let err = unsafe { GetLastError() };
+        bail!("重置停止事件 {name} 失败 (Win32 error {err})");
+    }
+    Ok(guard)
+}
+
+/// 向正在运行的监听进程发送快速停止信号；返回 `Ok(false)` 表示事件不存在。
+pub(super) fn signal_named_event(name: &str) -> Result<bool> {
+    let wide = to_wide_null(name);
+    let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+    if h.is_null() {
+        let err = unsafe { GetLastError() };
+        return match err {
+            ERROR_FILE_NOT_FOUND => Ok(false),
+            ERROR_ACCESS_DENIED => {
+                bail!(
+                    "权限不足，无法向高权限监听进程发送停止信号，请以相同管理员权限停止 (Win32 error 5)"
+                )
+            }
+            other => bail!("打开停止事件 {name} 失败 (Win32 error {other})"),
+        };
+    }
+    let guard = Win32SafeHandle(h);
+    if unsafe { SetEvent(guard.raw()) } == 0 {
+        let err = unsafe { GetLastError() };
+        bail!("触发停止事件 {name} 失败 (Win32 error {err})");
+    }
+    Ok(true)
+}
+
+/// 页文件支撑的命名共享内存（仅用于监听向 UI/CLI 单向展示状态，零磁盘落盘）。
+pub(super) struct SharedMemoryWriter {
+    _mapping: Win32SafeHandle,
+    view: *mut u8,
+    size: usize,
+}
+
+impl SharedMemoryWriter {
+    pub(super) fn create(name: &str, size: usize) -> Result<Self> {
+        let wide = to_wide_null(name);
+        let invalid_file = (-1isize) as HANDLE;
+        let h = unsafe {
+            CreateFileMappingW(
+                invalid_file,
+                ptr::null(),
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                wide.as_ptr(),
+            )
+        };
+        if h.is_null() {
+            let err = unsafe { GetLastError() };
+            bail!("创建状态共享内存失败 (Win32 error {err})");
+        }
+        let mapping = Win32SafeHandle(h);
+        let view = unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_ALL_ACCESS, 0, 0, size) };
+        if view.is_null() {
+            let err = unsafe { GetLastError() };
+            bail!("映射状态共享内存失败 (Win32 error {err})");
+        }
+        Ok(Self {
+            _mapping: mapping,
+            view: view.cast::<u8>(),
+            size,
+        })
+    }
+
+    pub(super) fn as_ptr(&self) -> *mut u8 {
+        self.view
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for SharedMemoryWriter {
+    fn drop(&mut self) {
+        if !self.view.is_null() {
+            unsafe {
+                let _ = UnmapViewOfFile(self.view.cast());
+            }
+            self.view = ptr::null_mut();
+        }
+    }
+}
+
+pub(super) struct SharedMemoryReader {
+    _mapping: Win32SafeHandle,
+    view: *const u8,
+    size: usize,
+}
+
+impl SharedMemoryReader {
+    pub(super) fn open(name: &str, size: usize) -> Option<Self> {
+        let wide = to_wide_null(name);
+        let h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        let mapping = Win32SafeHandle(h);
+        let view = unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_READ, 0, 0, size) };
+        if view.is_null() {
+            return None;
+        }
+        Some(Self {
+            _mapping: mapping,
+            view: view.cast::<u8>(),
+            size,
+        })
+    }
+
+    pub(super) fn as_ptr(&self) -> *const u8 {
+        self.view
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for SharedMemoryReader {
+    fn drop(&mut self) {
+        if !self.view.is_null() {
+            unsafe {
+                let _ = UnmapViewOfFile(self.view.cast_mut().cast());
+            }
+            self.view = ptr::null();
+        }
+    }
+}
+
+/// 打开待绑定主进程的句柄（`PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`），
+/// 持有期间既可内核级等待退出，又可阻止内核复用该 PID。
+pub(super) fn open_bound_main_process(
+    pid: u32,
+    expected_create_time: u64,
+    expected_exe: &Path,
+    expected_session: u32,
+) -> Result<Win32SafeHandle> {
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+            0,
+            pid,
+        )
+    };
+    if h.is_null() {
+        let code = unsafe { GetLastError() };
+        bail!("打开管家主进程句柄 (PID={pid}) 失败 (Win32 error {code})");
+    }
+    let handle_wrap = Win32ProcessHandle {
+        handle: SafeHandle(h),
+        pid,
+    };
+    if !handle_wrap.is_alive().unwrap_or(false) {
+        bail!("管家主进程 (PID={pid}) 已退出");
+    }
+    let ct = handle_wrap
+        .query_create_time_100ns()
+        .map_err(|e| anyhow::anyhow!("核实管家主进程启动时间失败：{}", e.describe()))?;
+    if ct != expected_create_time || ct == 0 {
+        bail!("管家主进程 (PID={pid}) 启动时间发生变化，已拦截 PID 复用");
+    }
+    let img = handle_wrap
+        .query_image_path()
+        .map_err(|e| anyhow::anyhow!("核实管家主进程路径失败：{}", e.describe()))?;
+    if !super::model::paths_equal_ci(&img, expected_exe) {
+        bail!("管家主进程 (PID={pid}) 镜像路径与已登记目录不匹配");
+    }
+    let sess = handle_wrap
+        .query_session_id()
+        .map_err(|e| anyhow::anyhow!("核实管家主进程会话失败：{}", e.describe()))?;
+    if sess != expected_session {
+        bail!("管家主进程 (PID={pid}) 不属于当前会话 S{expected_session}");
+    }
+    // 移交底层句柄所有权至 Win32SafeHandle，避免重复关闭。
+    let raw = handle_wrap.handle.0;
+    std::mem::forget(handle_wrap);
+    Ok(Win32SafeHandle(raw))
+}
+
+/// 读取当前进程自身的 `(pid, create_time_100ns, session_id)`。
+pub(super) fn current_process_identity() -> Result<(u32, u64, u32)> {
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut sess = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut sess) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("获取当前会话 ID 失败");
+    }
+    let handle = Win32ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        .map_err(|e| anyhow::anyhow!("打开当前进程句柄失败：{}", e.describe()))?;
+    let ct = handle
+        .query_create_time_100ns()
+        .map_err(|e| anyhow::anyhow!("读取当前进程启动时间失败：{}", e.describe()))?;
+    Ok((pid, ct, sess))
+}
+
+/// 判断进程镜像文件名是否属于受认可的 BetterMiPC 可执行文件名（兼容开发名及待发布带版本号标准名，
+/// 如 `BetterMiPC_GUI.exe` / `BetterMiPC_CLI.exe` / `BetterMiPC_GUI_v1.0.7.exe` / `BetterMiPC_CLI_v1.0.7.exe`）。
+pub(super) fn is_allowed_watcher_exe_name(file_name: &str, extra_allowed: &[&str]) -> bool {
+    if extra_allowed
+        .iter()
+        .any(|allowed| file_name.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower == "bettermipc_gui.exe" || lower == "bettermipc_cli.exe" {
+        return true;
+    }
+    if let Some(stem) = lower.strip_suffix(".exe") {
+        let ver_suffix = stem
+            .strip_prefix("bettermipc_gui_v")
+            .or_else(|| stem.strip_prefix("bettermipc_cli_v"));
+        if let Some(ver) = ver_suffix {
+            return !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        }
+    }
+    false
+}
+
+/// 只读核实给定 `(pid, expected_ct, expected_session)` 确实属于预期 BetterMiPC 可执行文件后，
+/// 再返回其真实私有工作集字节数（优先经单进程句柄 O(1) 调用 `K32GetProcessMemoryInfo(EX2)`，
+/// 不枚举全系统进程表；仅当旧版 Windows 不支持 EX2 结构时回退 `NtQuerySystemInformation`）。
+/// 仅使用最小只读权限，不授予任何特殊权限，严禁仅凭共享内存 PID 操作任意进程。
+pub(super) fn query_verified_watcher_private_ws(
+    pid: u32,
+    expected_ct: u64,
+    expected_session: u32,
+    extra_allowed_exe_names: &[&str],
+) -> Option<u64> {
+    if pid == 0 || expected_ct == 0 {
+        return None;
+    }
+    let h = Win32ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    if !h.is_alive().ok()? {
+        return None;
+    }
+    if h.query_create_time_100ns().ok()? != expected_ct {
+        return None;
+    }
+    if h.query_session_id().ok()? != expected_session {
+        return None;
+    }
+    let img = h.query_image_path().ok()?;
+    let same_current_exe = std::env::current_exe()
+        .ok()
+        .is_some_and(|cur| super::model::paths_equal_ci(&img, &cur));
+    if !same_current_exe {
+        let file_name = img.file_name()?.to_str()?;
+        if !is_allowed_watcher_exe_name(file_name, extra_allowed_exe_names) {
+            return None;
+        }
+    }
+    // 优先通过单进程句柄读取 PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize（O(1)，零全进程枚举）。
+    let mut pmc2 = ProcessMemoryCountersEx2 {
+        cb: size_of::<ProcessMemoryCountersEx2>() as u32,
+        ..Default::default()
+    };
+    let ok_ex2 = unsafe {
+        K32GetProcessMemoryInfo(
+            h.handle.0,
+            (&mut pmc2 as *mut ProcessMemoryCountersEx2).cast(),
+            pmc2.cb,
+        )
+    };
+    if ok_ex2 != 0 && pmc2.private_working_set_size > 0 {
+        return Some(pmc2.private_working_set_size as u64);
+    }
+    lookup_exact_private_ws_for_pid(pid, expected_ct)?.private_working_set_bytes
+}
+
+/// 经 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 精确限定子进程仅继承本调用创建的握手管道与 NUL stderr，
+/// 彻底杜绝子进程意外继承父进程调用方（如 Python / PowerShell 重定向）的 stdout/stderr 管道，
+/// 且全程不修改父进程自身标准句柄属性（严格线程安全）。
+pub(super) struct DetachedPipeChild {
+    process: Win32SafeHandle,
+    pub(super) stdin_w: Option<std::fs::File>,
+    pub(super) stdout_r: Option<std::fs::File>,
+}
+
+impl DetachedPipeChild {
+    pub(super) fn wait_bounded(&self, timeout_ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.process.raw(), timeout_ms) == WAIT_OBJECT_0 }
+    }
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub(super) fn spawn_detached_with_explicit_pipes(
+    exe: &Path,
+    args: &[&str],
+) -> Result<DetachedPipeChild> {
+    use std::fs::OpenOptions;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST_VAL: usize = 0x0002_0002;
+
+    struct AttrListGuard {
+        _storage: Vec<u64>,
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.ptr);
+                }
+                self.ptr = ptr::null_mut();
+            }
+        }
+    }
+
+    let create_pipe_pair = || -> Result<(Win32SafeHandle, Win32SafeHandle)> {
+        let mut r: HANDLE = ptr::null_mut();
+        let mut w: HANDLE = ptr::null_mut();
+        if unsafe { CreatePipe(&mut r, &mut w, ptr::null(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("创建握手匿名管道失败");
+        }
+        Ok((Win32SafeHandle(r), Win32SafeHandle(w)))
+    };
+
+    let (child_stdin_r, parent_stdin_w) = create_pipe_pair()?;
+    let (parent_stdout_r, child_stdout_w) = create_pipe_pair()?;
+    let child_stderr_nul = OpenOptions::new()
+        .write(true)
+        .open("NUL")
+        .context("打开 NUL 句柄作为后台监听标准错误输出失败")?;
+    let child_stderr_raw = child_stderr_nul.as_raw_handle() as HANDLE;
+
+    // 仅将子进程专用的 3 个标准句柄设为可继承，父端保持不可继承。
+    for h in [child_stdin_r.raw(), child_stdout_w.raw(), child_stderr_raw] {
+        if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("设置后台监听子进程握手句柄可继承标志失败");
+        }
+    }
+
+    let mut attr_size: usize = 0;
+    unsafe {
+        let _ = InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    if attr_size == 0 {
+        return Err(std::io::Error::last_os_error()).context("计算进程属性列表大小失败");
+    }
+    let mut storage = vec![0u64; attr_size.div_ceil(size_of::<u64>())];
+    let attr_ptr = storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("初始化进程属性列表失败");
+    }
+    let attr_guard = AttrListGuard {
+        _storage: storage,
+        ptr: attr_ptr,
+    };
+
+    let mut inherit_handles: [HANDLE; 3] =
+        [child_stdin_r.raw(), child_stdout_w.raw(), child_stderr_raw];
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_guard.ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST_VAL,
+            inherit_handles.as_mut_ptr().cast(),
+            size_of::<[HANDLE; 3]>(),
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("设置 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 失败");
+    }
+
+    let mut si_ex: STARTUPINFOEXW = unsafe { zeroed() };
+    si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si_ex.StartupInfo.hStdInput = child_stdin_r.raw();
+    si_ex.StartupInfo.hStdOutput = child_stdout_w.raw();
+    si_ex.StartupInfo.hStdError = child_stderr_raw;
+    si_ex.lpAttributeList = attr_guard.ptr;
+
+    let exe_str = exe.to_string_lossy();
+    let mut cmd_parts = vec![quote_win_arg(&exe_str)];
+    for &a in args {
+        cmd_parts.push(quote_win_arg(a));
+    }
+    let exe_wide = to_wide_null(&exe_str);
+    let mut cmdline_wide = to_wide_null(&cmd_parts.join(" "));
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            exe_wide.as_ptr(),
+            cmdline_wide.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            ptr::null(),
+            ptr::null(),
+            &si_ex.StartupInfo,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("以隔离句柄列表启动独立后台自动回收监听进程失败");
+    }
+
+    // 立即关闭子进程端句柄与线程句柄，仅保留父进程端握手读写管道与进程句柄。
+    drop(attr_guard);
+    drop(child_stdin_r);
+    drop(child_stdout_w);
+    drop(child_stderr_nul);
+    if !pi.hThread.is_null() {
+        unsafe {
+            let _ = CloseHandle(pi.hThread);
+        }
+    }
+
+    let stdin_raw = parent_stdin_w.raw();
+    std::mem::forget(parent_stdin_w);
+    let stdout_raw = parent_stdout_r.raw();
+    std::mem::forget(parent_stdout_r);
+
+    let stdin_file = unsafe { std::fs::File::from_raw_handle(stdin_raw.cast()) };
+    let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_raw.cast()) };
+    Ok(DetachedPipeChild {
+        process: Win32SafeHandle(pi.hProcess),
+        stdin_w: Some(stdin_file),
+        stdout_r: Some(stdout_file),
+    })
+}
+
+std::thread_local! {
+    static WIN_EVENT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn win_event_callback(
+    _hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let is_minimize = event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND;
+    if hwnd.is_null() {
+        return;
+    }
+    if !is_minimize && (id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
+        return;
+    }
+    WIN_EVENT_PENDING.with(|flag| flag.set(true));
+}
+
+pub(super) struct WinEventHooks {
+    hooks: Vec<*mut c_void>,
+}
+
+impl WinEventHooks {
+    /// 仅向指定 `target_pid` 安装无 DLL 注入的 `WINEVENT_OUTOFCONTEXT` 窗口生命周期事件钩子。
+    pub(super) fn install_for_pid(target_pid: u32) -> Result<Self> {
+        let ranges = [
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        let mut guard = Self {
+            hooks: Vec::with_capacity(ranges.len()),
+        };
+        WIN_EVENT_PENDING.with(|flag| flag.set(false));
+        for (min_ev, max_ev) in ranges {
+            let h = unsafe {
+                SetWinEventHook(
+                    min_ev,
+                    max_ev,
+                    ptr::null_mut(),
+                    win_event_callback,
+                    target_pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if h.is_null() {
+                bail!(
+                    "安装 WinEvent 窗口监听钩子 (0x{min_ev:04x}..0x{max_ev:04x}) 失败，无法启用事件驱动监听"
+                );
+            }
+            guard.hooks.push(h);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for WinEventHooks {
+    fn drop(&mut self) {
+        for h in self.hooks.drain(..) {
+            if !h.is_null() {
+                unsafe {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+        }
+        WIN_EVENT_PENDING.with(|flag| flag.set(false));
+    }
+}
+
+/// 清空当前线程待处理 Win32 消息并消费已合并的 WinEvent 标记。
+pub(super) fn drain_win_events() -> bool {
+    let mut msg: MSG = unsafe { zeroed() };
+    while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    WIN_EVENT_PENDING.with(|flag| flag.replace(false))
+}
+
+/// 等待目标主进程句柄、停止事件、Win32 窗口事件或精确超时（空闲态 `timeout_ms = WAIT_INFINITE` 零轮询）。
+pub(super) enum WaitWake {
+    BoundProcessExited,
+    StopSignaled,
+    WindowMessage,
+    Timeout,
+}
+
+pub(super) fn wait_for_watcher_wake(
+    bound_proc: &Win32SafeHandle,
+    stop_event: &Win32SafeHandle,
+    timeout_ms: u32,
+) -> Result<WaitWake> {
+    let handles = [bound_proc.raw(), stop_event.raw()];
+    let res = unsafe {
+        MsgWaitForMultipleObjectsEx(
+            handles.len() as u32,
+            handles.as_ptr(),
+            timeout_ms,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        )
+    };
+    match res {
+        WAIT_OBJECT_0 => Ok(WaitWake::BoundProcessExited),
+        x if x == WAIT_OBJECT_0 + 1 => Ok(WaitWake::StopSignaled),
+        x if x == WAIT_OBJECT_0 + 2 => Ok(WaitWake::WindowMessage),
+        WAIT_TIMEOUT => Ok(WaitWake::Timeout),
+        _ => {
+            let err = unsafe { GetLastError() };
+            bail!("MsgWaitForMultipleObjectsEx 等待失败 (res=0x{res:x}, err={err})");
+        }
     }
 }

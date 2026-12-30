@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 pub mod runtime;
 pub mod upgrade;
 
+pub use runtime::auto_trim::{
+    AutoTrimStatusView, DEFAULT_STABLE_HIDDEN_SECS, GUI_WATCHER_FLAG, WatcherSpawnKind,
+};
+
 const APPLIED_CONFIG_NAME: &str = "applied_config.json";
 
 const ALL_SERVICE_RESIDENT_PROCESSES: &[&str] = &[
@@ -480,7 +484,10 @@ fn is_permission_denied_err(err: &anyhow::Error) -> bool {
     })
 }
 
-fn ensure_runtime_action_allowed(override_dir: Option<&Path>, files_only: bool) -> Result<PathBuf> {
+pub(crate) fn ensure_runtime_action_allowed(
+    override_dir: Option<&Path>,
+    files_only: bool,
+) -> Result<PathBuf> {
     if files_only {
         bail!("离线副本模式不允许执行本机运行时扫描或内存回收，请切换到已登记的本机安装目录。");
     }
@@ -521,6 +528,31 @@ pub fn inspect_runtime(override_dir: Option<&Path>, files_only: bool) -> Result<
 pub fn trim_webview_runtime(override_dir: Option<&Path>, files_only: bool) -> Result<String> {
     let version_dir = ensure_runtime_action_allowed(override_dir, files_only)?;
     runtime::trim_webview(&version_dir)
+}
+
+/// 只读查询当前会话退托盘自动回收 WebView2 监听状态与真实内存占用。
+pub fn auto_trim_status() -> AutoTrimStatusView {
+    runtime::auto_trim::query_status()
+}
+
+/// 按需启动当前会话退托盘自动回收 WebView2 监听（先完整复核目标目录、签名、保险箱与状态门禁，绝不传未校验参数）。
+pub fn start_auto_trim_watcher(
+    override_dir: Option<&Path>,
+    files_only: bool,
+    kind: WatcherSpawnKind,
+) -> Result<AutoTrimStatusView> {
+    let _version_dir = ensure_runtime_action_allowed(override_dir, files_only)?;
+    runtime::auto_trim::start_watcher(kind)
+}
+
+/// 快速安全停止当前会话中的退托盘自动回收 WebView2 监听并核实退出。
+pub fn stop_auto_trim_watcher() -> Result<AutoTrimStatusView> {
+    runtime::auto_trim::stop_watcher()
+}
+
+/// 显式按需后台监听进程入口（供 GUI `--auto-trim-webview-watch` 与 CLI `auto-trim watch` 复用）。
+pub fn run_auto_trim_watcher_blocking(emit_handshake: bool) -> Result<()> {
+    runtime::auto_trim::run_watcher_blocking(emit_handshake)
 }
 
 /// 只读预览旧版中断遗留的 `Plugins\data` 半移入无损恢复计划（不写入、不删除、不触发常规还原）。
@@ -740,6 +772,13 @@ where
     }
     let file_plan = crate::infra::file_plan::prepare(&version_dir, Some(cfg))?;
     let mut logs = vec![format!("▶ 目标版本目录: {}", version_dir.display())];
+    if !cfg.files_only
+        && runtime::auto_trim::stop_watcher_for_exclusive_op().context(
+            "应用前停止当前会话 WebView2 自动回收监听失败，已中止本次应用，未修改任何文件或服务",
+        )?
+    {
+        logs.push("• 已先停止当前会话中的 WebView2 自动回收监听，避免与应用操作冲突".into());
+    }
     if !no_kill && !cfg.files_only {
         close_affected(&version_dir, Some(cfg), &mut logs)?;
         let resident_names = resident_process_names_for(cfg, saved_cfg.as_ref());
@@ -910,6 +949,14 @@ pub fn revert_all(
             .context("登录守护任务还原预检失败，尚未关闭程序或还原文件、后台服务")?;
     }
     let file_plan = crate::infra::file_plan::prepare(&version_dir, None)?;
+    let mut logs = vec![format!("▶ 开始还原: {}", version_dir.display())];
+    if !files_only
+        && runtime::auto_trim::stop_watcher_for_exclusive_op().context(
+            "还原前停止当前会话 WebView2 自动回收监听失败，已中止本次还原，未修改任何文件或服务",
+        )?
+    {
+        logs.push("• 已先停止当前会话中的 WebView2 自动回收监听，避免与还原操作冲突".into());
+    }
     // 旧工具仅在部分后台状态中写入版本。还原会清除该状态，先为现有非空保险箱保留归属。
     if backup::vault_root_for(&version_dir).is_dir()
         && (services::load_state_checked(&version_dir)?.is_some()
@@ -919,7 +966,6 @@ pub fn revert_all(
     {
         upgrade::record_current(&version_dir, files_only)?;
     }
-    let mut logs = vec![format!("▶ 开始还原: {}", version_dir.display())];
     if !no_kill && !files_only {
         close_affected(&version_dir, None, &mut logs)?;
     }

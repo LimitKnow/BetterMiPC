@@ -244,9 +244,26 @@ fn apply_install_status(
     st.version_dir
 }
 
+fn sync_auto_trim_status_to_ui(win: &AppWindow, status: &ops::AutoTrimStatusView) {
+    win.set_auto_trim_running(status.running);
+    if !status.running && win.get_files_only() && win.get_target_ready() {
+        win.set_auto_trim_badge_text("离线不可用".into());
+        win.set_auto_trim_badge_tone("neutral".into());
+        win.set_auto_trim_status_text(
+            "状态：离线副本模式不支持退托盘自动回收监听，请切换到已登记的本机安装目录。".into(),
+        );
+        win.set_auto_trim_status_tone("muted".into());
+        return;
+    }
+    win.set_auto_trim_badge_text(status.badge_text.as_str().into());
+    win.set_auto_trim_badge_tone(status.badge_tone.as_str().into());
+    win.set_auto_trim_status_text(status.status_text.as_str().into());
+    win.set_auto_trim_status_tone(status.status_tone.as_str().into());
+}
+
 fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Option<PathBuf> {
     wizard::reset(win);
-    match ops::detect_status(custom_dir.as_deref()) {
+    let result = match ops::detect_status(custom_dir.as_deref()) {
         Ok(st) => Some(apply_install_status(win, custom_dir, st, reason)),
         Err(e) => {
             win.set_upgrade_required(false);
@@ -273,7 +290,9 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
             win.set_micont_optimal(false);
             custom_dir.clone()
         }
-    }
+    };
+    sync_auto_trim_status_to_ui(win, &ops::auto_trim_status());
+    result
 }
 
 type PendingApply = std::sync::Mutex<Option<(Option<PathBuf>, SlimmerConfig, Vec<String>)>>;
@@ -468,7 +487,30 @@ fn spawn_apply(
     });
 }
 
+fn parse_gui_watcher_mode_arg(args: &[std::ffi::OsString]) -> anyhow::Result<bool> {
+    if args.is_empty() {
+        return Ok(false);
+    }
+    if args.len() == 1 && args[0] == ops::GUI_WATCHER_FLAG {
+        return Ok(true);
+    }
+    anyhow::bail!(
+        "BetterMiPC_GUI 不接受未校验命令行参数（仅按需监听模式接受单一参数 {}）",
+        ops::GUI_WATCHER_FLAG
+    );
+}
+
+fn can_stop_auto_trim(win: &AppWindow) -> bool {
+    !win.get_busy() && !win.get_confirm_purge_open() && !win.get_confirm_resident_open()
+}
+
 fn main() -> anyhow::Result<()> {
+    let extra_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if parse_gui_watcher_mode_arg(&extra_args)? {
+        // 显式按需后台监听模式：先于提权与 Slint 初始化执行，零完整 GUI 常驻。
+        return ops::run_auto_trim_watcher_blocking(true);
+    }
+
     if elevate::try_relaunch_elevated()? {
         return Ok(());
     }
@@ -1045,6 +1087,139 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    {
+        let w = win.as_weak();
+        let dir_ref = custom_dir.clone();
+        win.on_start_auto_trim(move || {
+            let Some(win) = w.upgrade() else { return };
+            if !can_run_runtime_action(&win) {
+                return;
+            }
+            let dir = dir_ref.borrow().clone();
+            let target_str = win.get_target_dir().to_string();
+            win.set_busy(true);
+            win.set_runtime_report(
+                "正在核验已登记本机安装与当前会话唯一管家，并启动轻量事件驱动自动回收监听..."
+                    .into(),
+            );
+            let w_done = win.as_weak();
+            std::thread::spawn(move || {
+                let res = ops::start_auto_trim_watcher(
+                    dir.as_deref(),
+                    false,
+                    ops::WatcherSpawnKind::GuiFlag,
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = w_done.upgrade() {
+                        win.set_busy(false);
+                        match res {
+                            Ok(st) => {
+                                sync_auto_trim_status_to_ui(&win, &st);
+                                if win.get_target_dir().as_str() == target_str
+                                    && !win.get_files_only()
+                                {
+                                    win.set_runtime_report(st.detail_report.into());
+                                }
+                            }
+                            Err(e) => {
+                                let live = ops::auto_trim_status();
+                                sync_auto_trim_status_to_ui(&win, &live);
+                                if !live.running {
+                                    win.set_auto_trim_badge_text("启动未通过".into());
+                                    win.set_auto_trim_badge_tone("warning".into());
+                                    win.set_auto_trim_status_text(format!("未开启：{e:#}").into());
+                                    win.set_auto_trim_status_tone("warning".into());
+                                }
+                                if win.get_target_dir().as_str() == target_str
+                                    && !win.get_files_only()
+                                {
+                                    win.set_runtime_report(
+                                        format!("✖ 未开启退托盘自动回收监听：\n{e:#}").into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let w = win.as_weak();
+        win.on_stop_auto_trim(move || {
+            let Some(win) = w.upgrade() else { return };
+            if !can_stop_auto_trim(&win) {
+                return;
+            }
+            win.set_busy(true);
+            win.set_runtime_report(
+                "正在向当前会话退托盘自动回收监听发送停止信号并核实退出...".into(),
+            );
+            let w_done = win.as_weak();
+            std::thread::spawn(move || {
+                let res = ops::stop_auto_trim_watcher();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = w_done.upgrade() {
+                        win.set_busy(false);
+                        match res {
+                            Ok(st) => {
+                                sync_auto_trim_status_to_ui(&win, &st);
+                                win.set_runtime_report(st.detail_report.into());
+                            }
+                            Err(e) => {
+                                let live = ops::auto_trim_status();
+                                sync_auto_trim_status_to_ui(&win, &live);
+                                win.set_auto_trim_badge_text(
+                                    if live.running {
+                                        "停止失败 · 仍在运行"
+                                    } else {
+                                        "停止异常"
+                                    }
+                                    .into(),
+                                );
+                                win.set_auto_trim_badge_tone("warning".into());
+                                win.set_auto_trim_status_text(format!("停止失败：{e:#}").into());
+                                win.set_auto_trim_status_tone("warning".into());
+                                win.set_runtime_report(
+                                    format!("✖ 停止退托盘自动回收监听失败：\n{e:#}").into(),
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // 仅在 GUI 打开且停留「后台优化」页时低频核对会话互斥体与共享展示区，
+    // 监听活跃时优先经单进程句柄 O(1) 读取已核验监听进程的私有工作集（仅旧版系统不支持 EX2 时才回退进程表）；
+    // 关闭 BetterMiPC GUI 后本定时器随界面销毁，不影响独立后台监听。
+    let status_refresh_timer = slint::Timer::default();
+    {
+        let w = win.as_weak();
+        status_refresh_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_secs(2),
+            move || {
+                let Some(win) = w.upgrade() else { return };
+                if win.get_busy() || win.get_active_tab() != 4 {
+                    return;
+                }
+                let prev = win.get_auto_trim_running();
+                let st = ops::auto_trim_status();
+                if st.running {
+                    sync_auto_trim_status_to_ui(&win, &st);
+                } else if prev {
+                    let exited = ops::AutoTrimStatusView::stopped(Some(
+                        "原绑定的管家进程已退出或监听已停止，后台自动回收已自动结束",
+                    ));
+                    sync_auto_trim_status_to_ui(&win, &exited);
+                }
+            },
+        );
+    }
+
     win.run()?;
     Ok(())
 }
@@ -1388,15 +1563,105 @@ mod tests {
         win.set_busy(false);
         assert!(can_run_runtime_action(win));
 
-        // 4) 第五页在 960x720 与 740x620 双尺寸下无头渲染通过
+        // 4) 第五页退托盘自动回收默认状态、启停门禁、停止失败反馈与双尺寸（960x720 / 740x620）无头渲染
+        let default_status = ops::AutoTrimStatusView::stopped(None);
+        sync_auto_trim_status_to_ui(win, &default_status);
+        assert!(!win.get_auto_trim_running());
+        assert_eq!(win.get_auto_trim_badge_text().as_str(), "默认关闭");
+        let init_status_txt = win.get_auto_trim_status_text().to_string();
+        assert!(
+            init_status_txt.contains("轻量监听进程"),
+            "{init_status_txt}"
+        );
+        assert!(
+            init_status_txt.contains("关闭本工具仍有效"),
+            "{init_status_txt}"
+        );
+        assert!(
+            init_status_txt.contains("退出管家后停止"),
+            "{init_status_txt}"
+        );
+        assert!(!init_status_txt.contains("默认关闭"), "{init_status_txt}");
+        assert!(!init_status_txt.contains("10 秒"), "{init_status_txt}");
+
+        // 停止门禁：即使处于离线或待升级态仍允许停止已有监听；仅 busy 或模态弹窗打开时禁用停止
+        win.set_files_only(true);
+        win.set_upgrade_required(true);
+        win.set_partial_recovery_available(true);
+        assert!(can_stop_auto_trim(win));
+        win.set_busy(true);
+        assert!(!can_stop_auto_trim(win));
+        win.set_busy(false);
+        win.set_confirm_purge_open(true);
+        assert!(!can_stop_auto_trim(win));
+        win.set_confirm_purge_open(false);
+        win.set_upgrade_required(false);
+        win.set_partial_recovery_available(false);
+
+        // 离线态展示不可用徽章
+        sync_auto_trim_status_to_ui(win, &default_status);
+        assert_eq!(win.get_auto_trim_badge_text().as_str(), "离线不可用");
+        win.window().set_size(slint::PhysicalSize::new(740, 620));
+        assert!(win.window().take_snapshot().is_ok());
+        win.set_files_only(false);
+
+        // 监听中 + 稳定等待中 + 停止失败三态渲染（960x720 与 740x620）
+        let running_view = ops::AutoTrimStatusView {
+            running: true,
+            access_restricted: false,
+            badge_text: "监听中".into(),
+            badge_tone: "success".into(),
+            status_text: "状态：运行中 · 绑定管家 PID=1234 · 监听内存 1.8 MiB · 等待主窗口首次打开并关闭退托盘 · 已自动回收 1 次".into(),
+            status_tone: "success".into(),
+            detail_report: "测试运行态详情".into(),
+            watcher_pid: Some(4321),
+            bound_main_pid: Some(1234),
+            watcher_private_ws_bytes: Some(1_900_000),
+            trim_count: 1,
+            skip_count: 0,
+            stable_hidden_secs: 10,
+        };
+        sync_auto_trim_status_to_ui(win, &running_view);
+        assert!(win.get_auto_trim_running());
+        assert_eq!(win.get_auto_trim_badge_text().as_str(), "监听中");
         win.set_runtime_report("只读复查样例报告：4 个核心服务运行中。".into());
         win.window().set_size(slint::PhysicalSize::new(960, 720));
         assert!(win.window().take_snapshot().is_ok());
         win.window().set_size(slint::PhysicalSize::new(740, 620));
         assert!(win.window().take_snapshot().is_ok());
 
+        // 停止失败反馈可读态
+        win.set_auto_trim_badge_text("停止失败 · 仍在运行".into());
+        win.set_auto_trim_badge_tone("warning".into());
+        win.set_auto_trim_status_text(
+            "停止失败：已发送停止信号，但后台监听进程未在 3 秒内释放单实例锁。请稍后重试停止。"
+                .into(),
+        );
+        win.set_auto_trim_status_tone("warning".into());
+        assert!(win.window().take_snapshot().is_ok());
+
         let _ = std::fs::remove_dir_all(&root);
 
         win.hide().unwrap();
+    }
+
+    #[test]
+    fn parse_gui_watcher_mode_arg_accepts_only_explicit_zero_param_flag() {
+        use std::ffi::OsString;
+
+        assert!(!parse_gui_watcher_mode_arg(&[]).unwrap());
+        assert!(parse_gui_watcher_mode_arg(&[OsString::from(ops::GUI_WATCHER_FLAG)]).unwrap());
+        assert!(
+            parse_gui_watcher_mode_arg(&[
+                OsString::from(ops::GUI_WATCHER_FLAG),
+                OsString::from("--extra"),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_gui_watcher_mode_arg(&[OsString::from("--target"), OsString::from(r"C:\Temp")])
+                .is_err()
+        );
+        assert!(parse_gui_watcher_mode_arg(&[OsString::from("--pid=1234")]).is_err());
     }
 }
