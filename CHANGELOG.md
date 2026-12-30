@@ -4,12 +4,12 @@ All notable changes to **BetterMiPC** will be documented in this file.
 
 ## [1.0.7] - 2026-12-30
 
-> 本地候选版本变更摘要（2026-12-30）。
+> v1.0.7 待发布。以下为 2026-12-30 变更摘要。
 
 ### 新增
 - **小米电脑管家 `6.0.2.47` 适配（三版支持）**：在 Windows x64 上同时支持 `6.0.0.39`、`6.0.2.30`、`6.0.2.47`。
   - 新增 `6.0.2.47` 前端 A2 规则；对 `6.0.2.30` / `6.0.2.47` 应用 A1/A2/A3 补丁时核对对应原件的长度与 SHA-256，未知版本、原件不符或跨版本混用会在任何写入前停止。三版均保持核心互联保护名单与 `MiSmartShare\handoff\handoff_svc.exe` 路径处理。
-  - 已完成离线/独立副本验证（`6.0.0.39` 2710 个文件、`6.0.2.47` 2723 个文件样本的实际验证覆盖原件签名、预设反复应用、逐文件还原与 `.39 → .47` 迁移）与实机核验；自动触发回收尚未实测，也未实测对已安装管家应用的持久设置改动，Windows 服务、计划任务、重启、托盘和手机互联仍需实机验证，不保证实机可用。详见 `docs/compatibility-6.0.2.47.md`。
+  - 已验证范围、样本限制与未测项见[README 验证范围](README.md#验证范围)；适配细节详见 `docs/compatibility-6.0.2.47.md`。
 - **后台优化（GUI「5. 后台优化」页）**：新增 5 个默认关闭、随应用/还原持久化的独立开关、2 个手动操作以及 1 个独立的退托盘自动回收开关（共 8 项）。
   - `disable_pchost`（`--disable-pchost`）：将目标目录内 `XiaomiPcHost.exe` 同卷隔离到保险箱，阻止 `MiDeviceService` 拉起；不写全局 IFEO、不影响目录外同名程序、不触碰 `XiaomiHost.exe` 或互传/妙享/剪贴板。
   - `disable_gesture`（`--disable-gesture`）：单独把 `Plugins\PluginGesture.dll` 改名为 `.disabled`，保留插件宿主其余功能；以上两项支持离线副本，仅本机模式核验发布者签名、离线副本不验签。
@@ -33,7 +33,7 @@ All notable changes to **BetterMiPC** will be documented in this file.
 
 ### 文档与验证
 - 新增 `docs/compatibility-6.0.2.47.md`，同步更新 `README.md`、`docs/upgrade-recovery.md`、`CONTRIBUTING.md`、`DISCLAIMER.md`、`SECURITY.md`。保留原有免责声明与历史更新记录；README 保留既有截图文件名并新增 `docs/images/gui_background_tab.png` 引用（图像由维护者更新/提供）。
-- 新增 `tests/real_6_0_2_47_verification.rs` 及相关模块回归用例，覆盖三版原件摘要、未知版本零写入、跨版本保险箱隔离、后台优化预检/回滚、受限 `Plugins\data` 预览与确认、OSD 静默门禁与写前备份等离线/模拟路径。已做实机核验；自动触发回收尚未实测，也未实测对已安装管家应用的持久设置改动；真实安装升级、服务/任务/重启、托盘与手机互联仍待可回退测试机验证。OSD 静默实际效果与 WebView2 回收效果仍需实机验证。
+- 新增 `tests/real_6_0_2_47_verification.rs` 及相关模块回归用例，覆盖三版原件摘要、未知版本零写入、跨版本保险箱隔离、后台优化预检/回滚、受限 `Plugins\data` 预览与确认、OSD 静默门禁与写前备份等离线/模拟路径。测试与实机覆盖边界见[README 验证范围](README.md#验证范围)。
 
 ## [1.0.6] - 2026-12-20
 
