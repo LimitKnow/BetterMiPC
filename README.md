@@ -39,7 +39,7 @@
 
 ### 3. 下载方式
 
-- **BetterMiPC 本体**：当前 `v1.0.7` 以源码提供，请参考下文[从源码构建](#从源码构建与验证)；正式版请查看 [GitHub Releases](https://github.com/LimitKnow/BetterMiPC/releases)，并使用同页面同批次的 `SHA256SUMS.txt` 核对摘要。
+- **BetterMiPC 本体**：请从 [GitHub Releases](https://github.com/LimitKnow/BetterMiPC/releases) 下载已发布的对应版本，并使用同页面同批次的 `SHA256SUMS.txt` 核对摘要（或参考下文[从源码构建](#从源码构建与验证)）。
 - **小米电脑管家**　优先从[小米官网](https://pc.mi.com/pc-manager-help)获取适用于设备的版本。官网可能提供其他版本。请核对文件和签名，第三方合集里的每个程序都需要分别确认来源。
 - **小米电脑管家 `6.0.0.39`（第三方/社区历史版本分流）**：[夸克网盘分享链接](https://pan.quark.cn/s/ae8ce1b1bcf5)（外部第三方网盘链接，不由本项目托管、维护或分发；如链接失效请自行通过官方渠道获取或关注后续适配）。
 

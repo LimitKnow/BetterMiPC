@@ -520,6 +520,43 @@ fn window_visibility_policy_protects_visible_frameless_minimized_and_allows_hidd
     assert!(is_blocking_visible_window(&visible_main));
     assert!(is_arming_main_window(&visible_main));
 
+    // 小屏 runner 约束后的 1044x756 主窗与生产 600x400 门槛回归：阻断且武装；
+    // 宽或高刚低于 600x400 门槛时仍阻断可见回收，但绝不武装主窗周期。
+    let main_at_size = |wh: (i32, i32)| {
+        win_snap(
+            100,
+            WinFlags {
+                visible: true,
+                iconic: false,
+                owned: false,
+                tool: false,
+            },
+            0x40100,
+            main_cls,
+            0,
+            Some(wh),
+        )
+    };
+    for wh in [(1044, 756), (600, 400)] {
+        let win = main_at_size(wh);
+        assert!(is_blocking_visible_window(&win), "尺寸 {wh:?} 应阻断回收");
+        assert!(
+            is_arming_main_window(&win),
+            "尺寸 {wh:?} 应满足主窗武装门槛"
+        );
+    }
+    for wh in [(599, 400), (600, 399)] {
+        let win = main_at_size(wh);
+        assert!(
+            is_blocking_visible_window(&win),
+            "尺寸 {wh:?} 仍应阻断可见回收"
+        );
+        assert!(
+            !is_arming_main_window(&win),
+            "尺寸 {wh:?} 刚低于门槛绝不武装主窗"
+        );
+    }
+
     // 实机 136x39 同类辅助窗：可见时阻断回收，但绝不武装主窗周期！
     let aux_136 = win_snap(
         100,
@@ -2834,11 +2871,11 @@ fn win32_real_enum_windows_and_win_event_loop_no_trim_callback() {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-        ShowWindowAsync, UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-        WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, RegisterClassW, SW_HIDE,
+        SW_SHOWNOACTIVATE, ShowWindowAsync, UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
     #[link(name = "kernel32")]
@@ -2881,6 +2918,12 @@ fn win32_real_enum_windows_and_win_event_loop_no_trim_callback() {
             unsafe {
                 let _ = UnregisterClassW(self.name.as_ptr(), self.hinst);
             }
+        }
+    }
+    struct StopSignalGuard(String);
+    impl Drop for StopSignalGuard {
+        fn drop(&mut self) {
+            let _ = signal_named_event(&self.0);
         }
     }
 
@@ -2950,13 +2993,38 @@ fn win32_real_enum_windows_and_win_event_loop_no_trim_callback() {
     assert!(!aux_hwnd.is_null(), "创建辅助测试窗失败");
     let _aux_guard = WindowGuard(aux_hwnd);
 
-    // 验证真实 Win32 EnumWindows 能准确读取类名、exStyle、尺寸与可见性
+    // 小屏 runner 上 Windows 可能将请求的 1160x756 WS_OVERLAPPEDWINDOW 约束为较小尺寸（如 1044x756）；
+    // 以 main_hwnd 的真实 GetWindowRect 尺寸为准并核实其满足生产主窗最小门槛。
+    let mut main_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    assert_ne!(
+        unsafe { GetWindowRect(main_hwnd, &mut main_rect) },
+        0,
+        "GetWindowRect 读取主测试窗尺寸失败"
+    );
+    let main_actual_wh = (
+        main_rect.right - main_rect.left,
+        main_rect.bottom - main_rect.top,
+    );
+    assert!(
+        main_actual_wh.0 >= MAIN_WINDOW_MIN_WIDTH && main_actual_wh.1 >= MAIN_WINDOW_MIN_HEIGHT,
+        "主测试窗实际尺寸 {main_actual_wh:?} 低于生产最小门槛 ({MAIN_WINDOW_MIN_WIDTH}x{MAIN_WINDOW_MIN_HEIGHT})"
+    );
+
+    // 验证真实 Win32 EnumWindows 能准确读取类名、APPWINDOW 标识、隐藏状态与实际尺寸
     let initial_wins = Win32RuntimeOs.list_top_level_windows(&[self_pid]).unwrap();
     assert!(
-        initial_wins
-            .iter()
-            .any(|w| w.class_name == cls_str && w.rect_wh == Some((1160, 756)) && !w.is_visible),
-        "真实 EnumWindows 应检出隐藏测试主窗: {initial_wins:?}"
+        initial_wins.iter().any(|w| {
+            w.class_name == cls_str
+                && (w.ex_style & super::model::WS_EX_APPWINDOW) != 0
+                && !w.is_visible
+                && w.rect_wh == Some(main_actual_wh)
+        }),
+        "真实 EnumWindows 应检出隐藏测试主窗（期望实际尺寸 {main_actual_wh:?}）: {initial_wins:?}"
     );
     assert!(
         initial_wins
@@ -2975,6 +3043,7 @@ fn win32_real_enum_windows_and_win_event_loop_no_trim_callback() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
     let driver = std::thread::spawn(move || {
+        let stop_guard = StopSignalGuard(stop_name_bg);
         ready_rx
             .recv_timeout(std::time::Duration::from_secs(3))
             .expect("事件循环应就绪");
@@ -3047,8 +3116,8 @@ fn win32_real_enum_windows_and_win_event_loop_no_trim_callback() {
             "同一隐藏周期绝不可重复触发"
         );
 
-        // 5) 触发停止事件，通知事件循环快速退出
-        let _ = signal_named_event(&stop_name_bg);
+        // 5) 触发停止事件，通知事件循环快速退出（正常返回与断言 panic 均由 Drop guard 通知）
+        drop(stop_guard);
     });
 
     run_win32_event_loop(
