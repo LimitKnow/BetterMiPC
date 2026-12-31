@@ -105,9 +105,12 @@ enum Commands {
         /// 不自动关闭运行中进程
         #[arg(long)]
         no_kill: bool,
-        /// 确认自动结束目标目录内与本轮操作相关的后台/托盘/插件宿主进程以释放句柄与文件占用
-        #[arg(long, conflicts_with_all = ["no_kill", "files_only"])]
+        /// 确认自动结束目标目录内与本轮操作相关的后台/托盘/插件宿主进程以释放句柄与文件占用（保留受保护核心互联进程）
+        #[arg(long, conflicts_with_all = ["no_kill", "files_only", "kill_all"])]
         kill_resident: bool,
+        /// 确认按当前版本目录经 SCM 尝试临时停止匹配服务并结束目录内管家进程（含 XiaomiHost/剪贴板/投屏/OSD 及执行期间新启动对象，可能短暂中断设备互联；完成后按配置尝试恢复原运行服务）
+        #[arg(long, conflicts_with_all = ["no_kill", "files_only", "kill_resident"])]
+        kill_all: bool,
 
         /// 仅当 --dir 指向已登记的产品根且启用磁盘 B2 时，额外隔离核验过的旧版本
         #[arg(long, requires = "dir", conflicts_with = "files_only")]
@@ -500,10 +503,22 @@ fn main() -> Result<()> {
                 st.micont_health.summary_text()
             );
             println!("局域网互联  : {}", st.continuity_summary);
-            if !st.resident_processes.is_empty() {
+            if !st.all_running_processes.is_empty() || !st.running_subtree_services.is_empty() {
+                let proc_text = if st.all_running_processes.is_empty() {
+                    "无".to_string()
+                } else {
+                    st.all_running_processes.join(", ")
+                };
+                let svc_note = if st.running_subtree_services.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "；运行中目录服务: {}",
+                        st.running_subtree_services.join(", ")
+                    )
+                };
                 println!(
-                    "驻留进程    : {}（应用前建议从托盘退出管家，或使用 apply --kill-resident 确认结束相关进程释放文件/服务句柄）",
-                    st.resident_processes.join(", ")
+                    "运行中管家  : {proc_text}{svc_note}（应用遇占用可使用 apply --kill-all 尝试临时停服并结束当前版本目录全部管家进程[可能短暂中断互联，完成后按配置尝试恢复服务]，或 apply --kill-resident 仅结束非核心进程）"
                 );
             }
             if !st.files_only && st.micont_health.is_broken() {
@@ -517,6 +532,7 @@ fn main() -> Result<()> {
             files_only,
             no_kill,
             kill_resident,
+            kill_all,
             cleanup_old_versions,
             top_app_store,
             top_migrate,
@@ -628,11 +644,19 @@ fn main() -> Result<()> {
                 }
             }
 
-            for line in ops::apply_all_with_options(
+            let process_mode = if kill_all {
+                ops::ApplyProcessMode::KillAllInVersionDir
+            } else if kill_resident {
+                ops::ApplyProcessMode::KillResidentProtected
+            } else {
+                ops::ApplyProcessMode::KeepRunning
+            };
+            for line in ops::apply_all_with_process_mode(
                 dir.as_deref(),
                 &cfg,
                 no_kill,
-                kill_resident,
+                process_mode,
+                None,
                 cleanup_old_versions,
             )? {
                 println!("{line}");
@@ -864,6 +888,7 @@ mod tests {
             cli.command,
             Commands::Apply {
                 kill_resident: true,
+                kill_all: false,
                 ..
             }
         ));
@@ -879,6 +904,27 @@ mod tests {
             ])
             .is_err()
         );
+
+        // 新增显式 apply --kill-all 及与 --files-only / --no-kill / --kill-resident 的冲突约束
+        let cli_all = Cli::try_parse_from(["bm", "apply", "--kill-all"]).unwrap();
+        assert!(matches!(
+            cli_all.command,
+            Commands::Apply {
+                kill_all: true,
+                kill_resident: false,
+                no_kill: false,
+                files_only: false,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["bm", "apply", "--kill-all", "--no-kill"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bm", "apply", "--dir", "copy", "--files-only", "--kill-all"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["bm", "apply", "--kill-all", "--kill-resident"]).is_err());
+        // 还原命令绝不可提供或接受 --kill-all
+        assert!(Cli::try_parse_from(["bm", "revert", "--kill-all"]).is_err());
 
         let rec_default = Cli::try_parse_from(["bm", "recover-service-backup"]).unwrap();
         assert!(matches!(

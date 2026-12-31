@@ -18,7 +18,7 @@ import {
 export struct SnapshotOption { label: string, key: string }
 
 export component AppWindow inherits Window {
-    title: "BetterMiPC v1.0.7 · 小米电脑管家优化";
+    title: "BetterMiPC v1.0.8 · 小米电脑管家优化";
     no-frame: true;
     resize-border-width: root.maximized ? 0px : 6px;
     preferred-width: 960px;
@@ -53,6 +53,7 @@ export component AppWindow inherits Window {
     in-out property <string> resident-warning: "";
     in-out property <bool> confirm-resident-open: false;
     in-out property <string> resident-prompt: "";
+    in-out property <bool> resident-has-protected-targets: false;
     in-out property <bool> confirm-purge-open: false;
     in-out property <string> purge-preview: "";
     in-out property <string> log-text: "";
@@ -119,6 +120,7 @@ export component AppWindow inherits Window {
     callback cancel-purge-vault();
     callback confirm-purge-vault();
     callback cancel-resident-apply();
+    callback apply-kill-all();
     callback apply-kill-resident();
     callback apply-keep-resident();
     callback check-upgrade();
@@ -223,7 +225,7 @@ export component AppWindow inherits Window {
                                         padding-left: 6px;
                                         padding-right: 6px;
                                         Text {
-                                            text: "v1.0.7";
+                                            text: "v1.0.8";
                                             font-size: 9.5px;
                                             font-weight: 700;
                                             color: GlassTheme.accent-deep;
@@ -2174,7 +2176,7 @@ export component AppWindow inherits Window {
                             text: root.busy ? "正在处理，请稍候（执行期间已暂停关闭窗口）..." :
                                  !root.target-ready ? "请选择管家安装目录或独立版本副本。" :
                                  root.confirm-purge-open ? "确认永久清空前可在弹窗中滚动核对完整清单。" :
-                                 root.confirm-resident-open ? "请在弹窗中选择：从托盘退出后重试、直接继续，或仅结束下方列出的目标目录进程。" :
+                                 root.confirm-resident-open ? "请在弹窗中核对目标与互联中断警告：可取消、直接继续，或选择「结束全部管家进程并继续」。" :
                                  root.upgrade-required ? "旧版记录已隔离显示，请先在升级助手中核对。" :
                                  root.active-tab == 3 ? "升级助手不会自动启动官方安装程序或直接应用精简。" :
                                  root.partial-recovery-ready ? "请核对日志中的修复清单。刷新状态可取消。" :
@@ -2285,7 +2287,7 @@ export component AppWindow inherits Window {
                 image-fit: fill;
             }
 
-            // 弹窗 A：驻留进程确认（适用于 B2 文件或服务移除，明确仅结束下方列出的目标目录进程）
+            // 弹窗 A：版本目录进程与服务解锁确认（明确提供「结束全部管家进程并继续」及互联中断警告）
             if root.confirm-resident-open: VerticalLayout {
                 padding: 18px;
                 spacing: 12px;
@@ -2293,8 +2295,8 @@ export component AppWindow inherits Window {
                 GlassBanner {
                     tone: "warning";
                     icon: "alert";
-                    title: "检测到目标目录内仍有相关进程在运行";
-                    body: "建议先从系统托盘退出小米电脑管家。继续前将检查文件占用，确认结束进程只作用于目标目录中的相关程序。";
+                    title: "检测到当前版本目录内仍有管家进程或服务在运行";
+                    body: "「结束全部管家进程并继续」仅锁定下方已预览版本目录，包含确认后新启动对象与 XiaomiHost 等宿主；操作期间可能短暂中断设备互联，完成后将按配置尝试恢复原运行服务。";
                 }
 
                 Rectangle {
@@ -2320,18 +2322,20 @@ export component AppWindow inherits Window {
                 }
 
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: 7px;
                     alignment: end;
 
                     GlassButton {
-                        label: "取消（先从托盘退出）";
+                        label: "取消";
                         variant: "glass";
+                        compact: true;
                         clicked => { root.cancel-resident-apply(); }
                     }
 
                     GlassButton {
                         label: "直接继续";
                         variant: "ghost";
+                        compact: true;
                         disabled: root.busy;
                         clicked => {
                             if (!root.busy) {
@@ -2340,13 +2344,26 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    GlassButton {
-                        label: "结束所列进程并继续";
-                        variant: "amber";
+                    if root.resident-has-protected-targets: GlassButton {
+                        label: "仅结束非互联进程";
+                        variant: "glass";
+                        compact: true;
                         disabled: root.busy;
                         clicked => {
                             if (!root.busy) {
                                 root.apply-kill-resident();
+                            }
+                        }
+                    }
+
+                    GlassButton {
+                        label: "结束全部管家进程并继续";
+                        variant: "amber";
+                        compact: true;
+                        disabled: root.busy;
+                        clicked => {
+                            if (!root.busy) {
+                                root.apply-kill-all();
                             }
                         }
                     }

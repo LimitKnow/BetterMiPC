@@ -230,11 +230,24 @@ fn apply_install_status(
     win.set_continuity_status(st.continuity_summary.into());
     win.set_continuity_warning(st.continuity_race_detected);
     win.set_vaulted_items_count(st.vaulted_items as i32);
-    if !st.files_only && !st.upgrade_required && !st.resident_processes.is_empty() {
+    if !st.files_only
+        && !st.upgrade_required
+        && (!st.all_running_processes.is_empty() || !st.running_subtree_services.is_empty())
+    {
+        let mut parts = Vec::new();
+        if !st.all_running_processes.is_empty() {
+            parts.push(format!("进程：{}", st.all_running_processes.join("、")));
+        }
+        if !st.running_subtree_services.is_empty() {
+            parts.push(format!(
+                "目录内服务：{}",
+                st.running_subtree_services.join("、")
+            ));
+        }
         win.set_resident_warning(
             format!(
-                "⚠ 检测到目标目录仍有后台/托盘/插件宿主进程运行（{}）：直接执行精简可能触发文件占用或 B2 服务待删锁定（DeleteFlag=1），建议先从系统托盘彻底退出小米电脑管家。",
-                st.resident_processes.join("、")
+                "⚠ 当前版本目录仍有管家运行（{}）：应用时可选「结束全部管家进程并继续」，按锁定目录处理含确认后新启动对象，可能短暂中断互联，完成后按配置尝试恢复原运行服务。",
+                parts.join("；")
             )
             .into(),
         );
@@ -295,7 +308,8 @@ fn refresh(win: &AppWindow, custom_dir: &Option<PathBuf>, reason: Refresh) -> Op
     result
 }
 
-type PendingApply = std::sync::Mutex<Option<(Option<PathBuf>, SlimmerConfig, Vec<String>)>>;
+type PendingApply =
+    std::sync::Mutex<Option<(Option<PathBuf>, SlimmerConfig, ops::VersionRuntimeTargets)>>;
 type PendingPartialRecovery = std::sync::Mutex<Option<PartialVaultRecoveryPlan>>;
 
 fn clear_pending_purge(win: &AppWindow, purge_ref: &std::sync::Mutex<Option<PurgePlan>>) {
@@ -308,6 +322,58 @@ fn clear_pending_resident(win: &AppWindow, pending_ref: &PendingApply) {
     *pending_ref.lock().unwrap() = None;
     win.set_confirm_resident_open(false);
     win.set_resident_prompt("".into());
+    win.set_resident_has_protected_targets(false);
+}
+
+fn build_resident_prompt(targets: &ops::VersionRuntimeTargets, cfg: &SlimmerConfig) -> String {
+    let mut sections = vec![format!(
+        "目标版本目录（仅限已登记验签的当前版本子树）：\n{}",
+        targets.version_dir.display()
+    )];
+
+    if !targets.all_processes.is_empty() {
+        let items: Vec<String> = targets
+            .all_processes
+            .iter()
+            .map(|name| {
+                let is_protected = targets
+                    .protected_processes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(name));
+                if is_protected {
+                    format!("• {name}（互联/核心宿主，原保护名单）")
+                } else {
+                    format!("• {name}")
+                }
+            })
+            .collect();
+        sections.push(format!(
+            "当前版本目录内正在运行的进程：\n{}",
+            items.join("\n")
+        ));
+    }
+
+    if !targets.running_services.is_empty() {
+        sections.push(format!(
+            "当前版本目录内正在运行的服务（将优先经 SCM 按依赖顺序尝试临时停止，完成后按配置尝试恢复）：\n• {}",
+            targets.running_services.join("\n• ")
+        ));
+    }
+
+    sections.push(
+        "⚠ 范围与断联提示：\n「结束全部管家进程并继续」严格锁定上方已预览版本目录，按目录处理匹配服务与全部管家进程（含确认后新启动对象，如 PcyybAssistant.exe、handoff_svc.exe、OSDUtility.exe 等及 XiaomiHost 等互联宿主）；期间可能短暂中断妙享桌面、小米互传、跨端剪贴板等设备互联。\n绝不按进程名全局查杀，不修改核心文件或持久禁用核心服务，也不触碰目录外独立 MiService / MiDeviceService、系统进程或其他程序。完成后无论成败都会按配置尝试恢复原运行且未被禁用/移除的服务（不启动原本已停服务，若有残留占用或恢复失败将如实提示）。".into(),
+    );
+
+    let mode_note = if targets.resident_processes.is_empty() {
+        "提示：当前仅检测到原保护名单内的宿主或目录内服务运行（如 XiaomiHost.exe / XiaomiService.exe）；若相关组件被占用，普通「直接继续」会中止，可选择「结束全部管家进程并继续」尝试解锁。"
+    } else if cfg.services.has_b2_win_services() {
+        "提示：本轮包含文件修改或服务 B2 移除，建议选「结束全部管家进程并继续」（按锁定目录处理含确认后新增的对象）；若仅希望按旧保护名单结束当前列出的非互联进程，可选「仅结束非互联进程」（不结束 XiaomiHost 等宿主，确认后出现未列出新进程将中止）。"
+    } else {
+        "提示：「结束全部管家进程并继续」按锁定目录尝试处理全部及确认后新启动对象（含互联宿主）；「仅结束非互联进程」保留旧保护名单（拒绝未列出新进程）；「直接继续」不强制结束进程；「取消」不修改文件或服务。"
+    };
+    sections.push(mode_note.into());
+
+    sections.join("\n\n")
 }
 
 fn clear_pending_partial_recovery(win: &AppWindow, recovery_ref: &PendingPartialRecovery) {
@@ -438,34 +504,77 @@ fn can_trigger_revert_or_confirm_recovery(win: &AppWindow) -> bool {
         && !win.get_upgrade_required()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ConfirmedApplyPlan {
+    locked_dir: PathBuf,
+    cfg: SlimmerConfig,
+    mode: ops::ApplyProcessMode,
+    allowlist: Option<Vec<String>>,
+}
+
+fn resolve_confirmed_apply_plan(
+    current_target_dir_text: &str,
+    current_files_only: bool,
+    cfg: SlimmerConfig,
+    targets: ops::VersionRuntimeTargets,
+    mode: ops::ApplyProcessMode,
+) -> std::result::Result<ConfirmedApplyPlan, &'static str> {
+    let locked_dir = targets.version_dir;
+    if current_target_dir_text != locked_dir.to_string_lossy()
+        || current_files_only != cfg.files_only
+    {
+        return Err(
+            "✖ 目标目录或模式在确认期间发生变化，已安全取消本次应用，未结束任何进程或修改文件。请重新点击「应用到本机」核对。",
+        );
+    }
+    let allowlist = match mode {
+        ops::ApplyProcessMode::KillResidentProtected => Some(targets.resident_processes),
+        ops::ApplyProcessMode::KeepRunning | ops::ApplyProcessMode::KillAllInVersionDir => None,
+    };
+    Ok(ConfirmedApplyPlan {
+        locked_dir,
+        cfg,
+        mode,
+        allowlist,
+    })
+}
+
 fn spawn_apply(
     win: &AppWindow,
     dir: Option<PathBuf>,
     cfg: SlimmerConfig,
-    kill_resident: bool,
+    process_mode: ops::ApplyProcessMode,
     confirmed_resident: Option<Vec<String>>,
+    confirmed_version_dir: Option<PathBuf>,
 ) {
     win.set_busy(true);
     win.set_active_tab(2);
     win.set_log_text(
         if cfg.files_only {
             "正在应用离线文件修改..."
-        } else if kill_resident {
-            "正在按确认清单结束目标目录驻留进程并应用所选配置..."
         } else {
-            "正在应用所选配置..."
+            match process_mode {
+                ops::ApplyProcessMode::KillAllInVersionDir => {
+                    "正在按已确认版本目录尝试临时停止匹配服务、结束全部管家进程（含确认后新增对象）并应用所选配置（完成后按配置尝试恢复原运行服务）..."
+                }
+                ops::ApplyProcessMode::KillResidentProtected => {
+                    "正在按确认清单结束目标目录非核心驻留进程并应用所选配置..."
+                }
+                ops::ApplyProcessMode::KeepRunning => "正在应用所选配置...",
+            }
         }
         .into(),
     );
 
     let w_done = win.as_weak();
     std::thread::spawn(move || {
-        let res = ops::apply_all_with_confirmed_resident(
+        let res = ops::apply_all_with_confirmed_target(
             dir.as_deref(),
             &cfg,
             false,
-            kill_resident,
+            process_mode,
             confirmed_resident.as_deref(),
+            confirmed_version_dir.as_deref(),
             false,
         );
         let _ = slint::invoke_from_event_loop(move || {
@@ -653,27 +762,26 @@ fn main() -> anyhow::Result<()> {
             // 若当前保险箱预检已不通过（如旧版半移入未修复），直接进入 apply 报错，避免误导用户先结束进程再被预检拦截。
             if !cfg.files_only
                 && ops::preflight_vault_ready(dir.as_deref(), cfg.files_only).is_ok()
-                && let Ok(resident) = ops::detect_resident_processes(dir.as_deref(), &cfg)
-                && !resident.is_empty()
+                && let Ok(targets) = ops::detect_apply_running_targets(dir.as_deref(), &cfg)
+                && !targets.is_empty()
             {
-                let service_note = if cfg.services.has_b2_win_services() {
-                    "本轮配置包含插件/文件修改及 Windows 服务 B2 永久移除，托盘、插件宿主（如 XiaomiPcHost.exe）或互联宿主仍持有句柄时易触发文件占用失败或服务待删锁定（DeleteFlag=1）。"
-                } else {
-                    "本轮配置涉及界面/插件/组件文件修改，目标目录内的托盘或插件宿主（如 XiaomiPcHost.exe）仍运行时易触发文件占用失败。"
-                };
-                *apply_ref.lock().unwrap() = Some((dir, cfg, resident.clone()));
-                win.set_resident_prompt(
-                    format!(
-                        "检测到目标目录当前仍有与本轮操作相关的驻留进程在运行：\n{}\n\n{service_note}\n\n说明：点击「结束所列进程并继续」时，仅会结束上方明确列出的目标目录进程并复检退出，绝不触碰目录外进程或核心受保护进程（XiaomiHost.exe / XiaomiClipboard.exe / MiScreenShare.exe 等）；若确认后出现未列出的新进程名将安全停止并要求重新确认。\n\n建议操作：\n1. 点击「取消（先从托盘退出）」并从任务栏右下角托盘彻底退出小米电脑管家后重试；\n2. 或点击「结束所列进程并继续」由 BetterMiPC 按上方清单结束进程后继续应用。",
-                        resident.join("\n")
-                    )
-                    .into(),
-                );
+                let prompt = build_resident_prompt(&targets, &cfg);
+                let has_protected_targets = !targets.resident_processes.is_empty();
+                *apply_ref.lock().unwrap() = Some((dir, cfg, targets));
+                win.set_resident_has_protected_targets(has_protected_targets);
+                win.set_resident_prompt(prompt.into());
                 win.set_confirm_resident_open(true);
                 win.set_active_tab(2);
                 return;
             }
-            spawn_apply(&win, dir, cfg, false, None);
+            spawn_apply(
+                &win,
+                dir,
+                cfg,
+                ops::ApplyProcessMode::KeepRunning,
+                None,
+                None,
+            );
         });
     }
 
@@ -684,7 +792,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(win) = w.upgrade() {
                 clear_pending_resident(&win, apply_ref.as_ref());
                 win.set_log_text(
-                    "已取消应用，未修改任何文件或系统服务。请从系统托盘彻底退出小米电脑管家后再点击「应用到本机」。"
+                    "已取消应用，未结束任何进程，也未修改任何文件或系统服务。请按需退出管家后重试，或点击「应用到本机」重新确认。"
                         .into(),
                 );
             } else {
@@ -696,7 +804,7 @@ fn main() -> anyhow::Result<()> {
     {
         let w = win.as_weak();
         let apply_ref = pending_apply.clone();
-        let confirm_exec = move |kill_resident: bool| {
+        let confirm_exec = move |mode: ops::ApplyProcessMode| {
             let Some(win) = w.upgrade() else { return };
             if win.get_busy() || !win.get_confirm_resident_open() || !win.get_target_ready() {
                 return;
@@ -704,16 +812,40 @@ fn main() -> anyhow::Result<()> {
             let pending = apply_ref.lock().unwrap().take();
             win.set_confirm_resident_open(false);
             win.set_resident_prompt("".into());
-            let Some((dir, cfg, confirmed_names)) = pending else {
+            win.set_resident_has_protected_targets(false);
+            let Some((_orig_dir, cfg, targets)) = pending else {
                 win.set_log_text("✖ 待确认应用上下文已失效，请重新点击「应用到本机」。".into());
                 return;
             };
-            let allowlist = kill_resident.then_some(confirmed_names);
-            spawn_apply(&win, dir, cfg, kill_resident, allowlist);
+            let plan = match resolve_confirmed_apply_plan(
+                win.get_target_dir().as_str(),
+                win.get_files_only(),
+                cfg,
+                targets,
+                mode,
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    win.set_log_text(msg.into());
+                    return;
+                }
+            };
+            spawn_apply(
+                &win,
+                Some(plan.locked_dir.clone()),
+                plan.cfg,
+                plan.mode,
+                plan.allowlist,
+                Some(plan.locked_dir),
+            );
         };
         let keep_exec = confirm_exec.clone();
-        win.on_apply_keep_resident(move || keep_exec(false));
-        win.on_apply_kill_resident(move || confirm_exec(true));
+        let protected_exec = confirm_exec.clone();
+        win.on_apply_keep_resident(move || keep_exec(ops::ApplyProcessMode::KeepRunning));
+        win.on_apply_kill_resident(move || {
+            protected_exec(ops::ApplyProcessMode::KillResidentProtected)
+        });
+        win.on_apply_kill_all(move || confirm_exec(ops::ApplyProcessMode::KillAllInVersionDir));
     }
 
     {
@@ -1360,17 +1492,109 @@ mod tests {
         win.set_opt_lan_continuity_fix(false);
         assert!(win.window().take_snapshot().is_ok());
 
-        // 覆盖驻留进程确认横幅状态与锁定门禁
-        win.set_resident_warning("⚠ 检测到驻留进程 XiaomiPCManager.exe".into());
+        // 覆盖驻留进程确认横幅状态、仅旧保护名单进程弹窗、混合模式弹窗与锁定门禁（含 960x720 与 740x620 双尺寸）
+        win.set_resident_warning("⚠ 检测到驻留进程 XiaomiHost.exe".into());
         win.set_active_tab(1);
         assert!(win.window().take_snapshot().is_ok());
+
+        let protected_only_targets = ops::VersionRuntimeTargets {
+            version_dir: PathBuf::from(r"C:\Program Files\MI\XiaomiPCManager\6.0.2.30"),
+            all_processes: vec!["XiaomiHost.exe".into(), "XiaomiService.exe".into()],
+            protected_processes: vec!["XiaomiHost.exe".into(), "XiaomiService.exe".into()],
+            resident_processes: Vec::new(),
+            running_services: vec!["XiaomiService".into()],
+        };
+        let prompt_prot_only = build_resident_prompt(
+            &protected_only_targets,
+            &SlimmerConfig::recommended_remove(),
+        );
+        assert!(prompt_prot_only.contains("XiaomiHost.exe"));
+        assert!(prompt_prot_only.contains("XiaomiService"));
+        assert!(prompt_prot_only.contains("结束全部管家进程并继续"));
+        assert!(prompt_prot_only.contains("范围与断联提示"));
+        assert!(prompt_prot_only.contains("含确认后新启动对象"));
+        assert!(prompt_prot_only.contains("尝试恢复"));
+        assert!(!prompt_prot_only.contains("彻底解锁"));
+        assert!(!prompt_prot_only.contains("都会自动按依赖顺序恢复"));
+        win.set_resident_has_protected_targets(false);
+        win.set_resident_prompt(prompt_prot_only.into());
         win.set_confirm_resident_open(true);
-        win.set_resident_prompt("检测到目标目录当前仍有驻留进程：XiaomiPCManager.exe".into());
         win.set_active_tab(2);
         assert!(!can_modify(win));
+        win.window().set_size(slint::PhysicalSize::new(960, 720));
         assert!(win.window().take_snapshot().is_ok());
+        win.window().set_size(slint::PhysicalSize::new(740, 620));
+        assert!(win.window().take_snapshot().is_ok());
+
+        let mixed_targets = ops::VersionRuntimeTargets {
+            version_dir: PathBuf::from(r"C:\Program Files\MI\XiaomiPCManager\6.0.2.30"),
+            all_processes: vec![
+                "DistributedService.exe".into(),
+                "XiaomiHost.exe".into(),
+                "dist_service.exe".into(),
+            ],
+            protected_processes: vec!["XiaomiHost.exe".into()],
+            resident_processes: vec!["DistributedService.exe".into(), "dist_service.exe".into()],
+            running_services: vec!["XiaomiService".into(), "micont_service".into()],
+        };
+        let prompt_mixed =
+            build_resident_prompt(&mixed_targets, &SlimmerConfig::recommended_remove());
+        assert!(prompt_mixed.contains("DistributedService.exe"));
+        assert!(prompt_mixed.contains("PcyybAssistant.exe"));
+        assert!(prompt_mixed.contains("仅结束非互联进程"));
+        win.set_resident_has_protected_targets(true);
+        win.set_resident_prompt(prompt_mixed.into());
+        win.window().set_size(slint::PhysicalSize::new(960, 720));
+        assert!(win.window().take_snapshot().is_ok());
+        win.window().set_size(slint::PhysicalSize::new(740, 620));
+        assert!(win.window().take_snapshot().is_ok());
+
+        // 锁定预览目标目录验证：
+        // 1) kill-all 不传递旧名单 allowlist，并锁定具体 version_dir
+        let plan_all = resolve_confirmed_apply_plan(
+            r"C:\Program Files\MI\XiaomiPCManager\6.0.2.30",
+            false,
+            SlimmerConfig::recommended_remove(),
+            mixed_targets.clone(),
+            ops::ApplyProcessMode::KillAllInVersionDir,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_all.locked_dir,
+            PathBuf::from(r"C:\Program Files\MI\XiaomiPCManager\6.0.2.30")
+        );
+        assert!(plan_all.allowlist.is_none());
+        // 2) 旧保护模式保留原 resident_processes 确认清单
+        let plan_prot = resolve_confirmed_apply_plan(
+            r"C:\Program Files\MI\XiaomiPCManager\6.0.2.30",
+            false,
+            SlimmerConfig::recommended_remove(),
+            mixed_targets.clone(),
+            ops::ApplyProcessMode::KillResidentProtected,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_prot.allowlist,
+            Some(vec![
+                "DistributedService.exe".to_string(),
+                "dist_service.exe".to_string()
+            ])
+        );
+        // 3) 若确认期间界面目标目录发生切换，必须安全取消
+        assert!(
+            resolve_confirmed_apply_plan(
+                r"C:\Program Files\MI\XiaomiPCManager\6.0.2.47",
+                false,
+                SlimmerConfig::recommended_remove(),
+                mixed_targets,
+                ops::ApplyProcessMode::KillAllInVersionDir,
+            )
+            .is_err()
+        );
+
         win.set_confirm_resident_open(false);
         win.set_resident_prompt("".into());
+        win.set_resident_has_protected_targets(false);
         win.set_resident_warning("".into());
         assert!(can_modify(win));
 
@@ -1424,6 +1648,8 @@ mod tests {
             vaulted_items: 1,
             micont_health: bettermipc::patches::services::MicontHealth::Unknown("离线模式".into()),
             resident_processes: Vec::new(),
+            all_running_processes: Vec::new(),
+            running_subtree_services: Vec::new(),
             applied_config: None,
         };
         win.set_active_tab(0);

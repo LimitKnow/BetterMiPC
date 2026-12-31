@@ -1,10 +1,11 @@
 //! 高层操作编排：状态探测、应用全部补丁 (A1+A2+A3+B1/B2+局域网互联修复)、一键完整还原与配置持久化。
 
 use crate::config::{ServiceConfig, ServiceMode, SlimmerConfig, UiConfig};
-use crate::infra::{backup, process};
+use crate::infra::{backup, process, service_suspend};
 use crate::patches::services::MicontHealth;
 use crate::patches::{background_opt, continuity, osd_quiet, services, web_a1, web_a2, wpf_a3};
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub mod runtime;
@@ -130,6 +131,42 @@ pub(crate) fn resident_process_names_for(
     names
 }
 
+/// 应用配置时的进程/服务解锁策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApplyProcessMode {
+    /// 不强制结束进程（仅按既有逻辑请求关闭可见主窗口，或在 `no_kill=true` 时不触碰窗口）。
+    #[default]
+    KeepRunning,
+    /// 旧保护模式（CLI `--kill-resident` / GUI「仅结束非互联进程」）：
+    /// 仅结束当前版本目录内受控非核心驻留进程，严格跳过 `NEVER_KILL_PROCESSES` 且不停止核心服务。
+    KillResidentProtected,
+    /// 显式全部结束模式（CLI `--kill-all` / GUI「结束全部管家进程并继续」）：
+    /// 仅限已登记验签的当前版本目录子树内匹配服务与全部管家进程（含 `XiaomiHost`、托盘、插件、
+    /// 剪贴板、投屏、OSD 及版本目录内管家服务等；会暂时中断设备互联，完成后无论成败均按配置恢复应恢复的服务），
+    /// 绝不按进程名全局杀或触碰独立 `MiService` / `MiDeviceService`、系统进程及外部程序。
+    KillAllInVersionDir,
+}
+
+/// 目标版本目录内运行中进程与服务的只读探测结果（供 GUI 弹窗与状态提示展示）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionRuntimeTargets {
+    pub version_dir: PathBuf,
+    /// 当前版本目录子树内全部正在运行的进程文件名（含旧保护名单进程如 `XiaomiHost.exe` / `XiaomiService.exe`）。
+    pub all_processes: Vec<String>,
+    /// 其中属于旧保护名单（核心互联/服务宿主）的进程文件名。
+    pub protected_processes: Vec<String>,
+    /// 其中属于旧 `--kill-resident` 保护模式可结束的与本轮配置相关的非核心进程文件名。
+    pub resident_processes: Vec<String>,
+    /// 当前版本目录子树内正在运行的匹配 Windows 服务名（不含目录外 `MiService` / `MiDeviceService`）。
+    pub running_services: Vec<String>,
+}
+
+impl VersionRuntimeTargets {
+    pub fn is_empty(&self) -> bool {
+        self.all_processes.is_empty() && self.running_services.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InstallStatus {
     pub files_only: bool,
@@ -153,6 +190,8 @@ pub struct InstallStatus {
     pub vaulted_items: usize,
     pub micont_health: MicontHealth,
     pub resident_processes: Vec<String>,
+    pub all_running_processes: Vec<String>,
+    pub running_subtree_services: Vec<String>,
     pub applied_config: Option<SlimmerConfig>,
 }
 
@@ -331,11 +370,24 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         upgrade_required,
         partial_recovery_available,
     );
-    let resident_processes = if !upgrade_required && !files_only {
-        process::list_running_in_dir(&version_dir, ALL_SERVICE_RESIDENT_PROCESSES)
-            .unwrap_or_default()
+    let (resident_processes, all_running_processes, running_subtree_services) = if !upgrade_required
+        && !files_only
+    {
+        let all = process::list_all_running_in_dir(&version_dir).unwrap_or_default();
+        let resident: Vec<String> = all
+            .iter()
+            .filter(|name| {
+                !process::is_never_kill_process(name)
+                    && ALL_SERVICE_RESIDENT_PROCESSES
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(name))
+            })
+            .cloned()
+            .collect();
+        let svcs = service_suspend::list_running_services_in_dir(&version_dir).unwrap_or_default();
+        (resident, all, svcs)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new(), Vec::new())
     };
     let (continuity_active, continuity_summary, continuity_race_detected, micont_health) =
         if upgrade_required {
@@ -382,6 +434,8 @@ pub fn detect_status(override_dir: Option<&Path>) -> Result<InstallStatus> {
         vaulted_items,
         micont_health,
         resident_processes,
+        all_running_processes,
+        running_subtree_services,
         version_dir,
         version_name,
         older_versions,
@@ -467,6 +521,51 @@ pub fn detect_resident_processes(
     let prev = read_saved_config(&version_dir).ok().flatten();
     let names = resident_process_names_for(cfg, prev.as_ref());
     process::list_running_in_dir(&version_dir, &names)
+}
+
+/// 只读探测当前已登记验签版本目录内全部正在运行的进程（包含旧保护名单如 `XiaomiHost.exe` / `XiaomiService.exe`）
+/// 与匹配路径的服务，供 GUI 在点击「应用到本机」时准确展示目标与互联中断警告。
+pub fn detect_apply_running_targets(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+) -> Result<VersionRuntimeTargets> {
+    if cfg.files_only {
+        return Ok(VersionRuntimeTargets::default());
+    }
+    let (version_dir, _) = resolve_operation_dir(override_dir, false)?;
+    process::require_install(&version_dir, false)?;
+    detect_apply_running_targets_in_dir(&version_dir, cfg)
+}
+
+fn detect_apply_running_targets_in_dir(
+    version_dir: &Path,
+    cfg: &SlimmerConfig,
+) -> Result<VersionRuntimeTargets> {
+    let prev = read_saved_config(version_dir).ok().flatten();
+    let resident_names = resident_process_names_for(cfg, prev.as_ref());
+    let all_processes = process::list_all_running_in_dir(version_dir)?;
+    let protected_processes: Vec<String> = all_processes
+        .iter()
+        .filter(|name| process::is_never_kill_process(name))
+        .cloned()
+        .collect();
+    let resident_processes: Vec<String> = all_processes
+        .iter()
+        .filter(|name| {
+            !process::is_never_kill_process(name)
+                && resident_names.iter().any(|r| r.eq_ignore_ascii_case(name))
+        })
+        .cloned()
+        .collect();
+    let running_services =
+        service_suspend::list_running_services_in_dir(version_dir).unwrap_or_default();
+    Ok(VersionRuntimeTargets {
+        version_dir: version_dir.to_path_buf(),
+        all_processes,
+        protected_processes,
+        resident_processes,
+        running_services,
+    })
 }
 
 /// 供 GUI 在弹出“结束后台进程”确认窗之前先核对当前目录保险箱与版本归属，避免预检必然失败时误导结束进程。
@@ -583,6 +682,317 @@ pub fn confirm_partial_vault_recovery(
     services::execute_partial_vault_recovery(plan, files_only)
 }
 
+#[derive(Debug, Default)]
+struct UnlockSessionDiagnostics {
+    suspended_services: Vec<String>,
+    uncertain_stop_services: Vec<String>,
+    resurgent_service_notes: Vec<String>,
+    service_stop_errors: Vec<String>,
+    service_skipped_notes: Vec<String>,
+    protected_process_skips: Vec<String>,
+    terminated_processes: Vec<String>,
+    remaining_processes: Vec<String>,
+    process_kill_errors: Vec<String>,
+    respawned_exes: Vec<String>,
+}
+
+impl UnlockSessionDiagnostics {
+    fn record_terminated_unique(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if !self
+                .terminated_processes
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&name))
+            {
+                self.terminated_processes.push(name);
+            }
+        }
+    }
+
+    fn record_respawned_unique(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if !self
+                .respawned_exes
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&name))
+            {
+                self.respawned_exes.push(name);
+            }
+        }
+    }
+
+    fn is_respawned(&self, exe_name: &str) -> bool {
+        self.respawned_exes
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(exe_name))
+    }
+
+    fn has_service_activity(&self) -> bool {
+        !self.suspended_services.is_empty()
+            || !self.uncertain_stop_services.is_empty()
+            || !self.resurgent_service_notes.is_empty()
+            || !self.service_stop_errors.is_empty()
+    }
+}
+
+struct CapturedLockSnapshot {
+    rm_section: String,
+    running_before_restore: Vec<String>,
+}
+
+fn capture_lock_snapshot(
+    version_dir: &Path,
+    locked: &[(String, String)],
+    files_only: bool,
+) -> CapturedLockSnapshot {
+    let rm_section = format_lock_holder_diagnostics(version_dir, locked, files_only);
+    let running_before_restore = if files_only {
+        Vec::new()
+    } else {
+        process::list_all_running_in_dir(version_dir).unwrap_or_default()
+    };
+    CapturedLockSnapshot {
+        rm_section,
+        running_before_restore,
+    }
+}
+
+struct LockFailureContext<'a> {
+    locked: &'a [(String, String)],
+    snapshot: &'a CapturedLockSnapshot,
+    files_only: bool,
+    process_mode: ApplyProcessMode,
+    op_label: &'a str,
+    diag: &'a UnlockSessionDiagnostics,
+    restore_report: Option<&'a service_suspend::ServiceRestoreReport>,
+}
+
+fn is_osd_b2_exe_rel(rel: &str) -> bool {
+    let norm = rel.replace('/', "\\");
+    norm.eq_ignore_ascii_case("OSDLauncher.exe") || norm.eq_ignore_ascii_case("OSDUtility.exe")
+}
+
+fn format_lock_holder_diagnostics(
+    version_dir: &Path,
+    locked_entries: &[(String, String)],
+    files_only: bool,
+) -> String {
+    let mut full_paths = Vec::new();
+    for (p, _) in locked_entries {
+        let candidate = PathBuf::from(p);
+        let full = if candidate.is_absolute() {
+            candidate
+        } else if let Ok(joined) = backup::safe_join_under(version_dir, p) {
+            joined
+        } else {
+            continue;
+        };
+        if full.is_file() {
+            full_paths.push(full);
+        }
+    }
+    match process::query_file_lock_holders(&full_paths, (!files_only).then_some(version_dir)) {
+        process::LockHolderDiagnostics::Found(holders) => {
+            let lines = holders
+                .iter()
+                .map(|h| {
+                    let svc = h
+                        .service_name
+                        .as_deref()
+                        .map(|s| format!("，服务: {s}"))
+                        .unwrap_or_default();
+                    let loc = match (h.inside_target_dir, &h.image_path) {
+                        (Some(true), Some(p)) => format!(" [当前版本目录内: {}]", p.display()),
+                        (Some(false), Some(p)) => format!(" [目录外/外部程序: {}]", p.display()),
+                        (None, Some(p)) => format!(" [{}]", p.display()),
+                        _ => String::new(),
+                    };
+                    format!("  • {} (PID={}{svc}){loc}", h.app_name, h.pid)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("\n实际占用进程（Restart Manager 只读诊断）：\n{lines}")
+        }
+        process::LockHolderDiagnostics::NoneReported => {
+            "\n实际占用进程诊断：Restart Manager 未返回具体用户态占用进程（可能由目录句柄、内核/安全软件或瞬时句柄延迟释放引起）。".into()
+        }
+        process::LockHolderDiagnostics::Unavailable(reason) => {
+            format!("\n实际占用进程诊断暂不可用（{reason}），未能确认具体锁持有者。")
+        }
+    }
+}
+
+fn build_lock_failure_message(ctx: &LockFailureContext<'_>) -> String {
+    let details = ctx
+        .locked
+        .iter()
+        .map(|(p, reason)| format!("- {p}: {reason}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut session_lines = Vec::new();
+    if !ctx.diag.suspended_services.is_empty() {
+        session_lines.push(format!(
+            "本轮已临时停止的版本目录服务：{}",
+            ctx.diag.suspended_services.join("、")
+        ));
+    }
+    if !ctx.diag.uncertain_stop_services.is_empty() {
+        session_lines.push(format!(
+            "本轮已向 SCM 发出停止但状态未决的服务（已保留待恢复义务并保护进程）：{}",
+            ctx.diag.uncertain_stop_services.join("、")
+        ));
+    }
+    for note in &ctx.diag.resurgent_service_notes {
+        session_lines.push(format!("SCM 复核停服记录：{note}"));
+    }
+    if !ctx.diag.terminated_processes.is_empty() {
+        session_lines.push(format!(
+            "本轮已结束的目标目录进程：{}",
+            ctx.diag.terminated_processes.join("、")
+        ));
+    }
+    if !ctx.diag.remaining_processes.is_empty() {
+        session_lines.push(format!(
+            "本轮终止后目录内仍未退出的目标：{}",
+            ctx.diag.remaining_processes.join("、")
+        ));
+    }
+    for note in &ctx.diag.service_skipped_notes {
+        session_lines.push(format!("服务停服跳过说明：{note}"));
+    }
+    for note in &ctx.diag.protected_process_skips {
+        session_lines.push(format!("SCM 服务进程排除跳过：{note}"));
+    }
+    for err in &ctx.diag.service_stop_errors {
+        session_lines.push(format!("服务停服错误：{err}"));
+    }
+    for err in &ctx.diag.process_kill_errors {
+        session_lines.push(format!("结束进程错误：{err}"));
+    }
+    if let Some(rep) = ctx.restore_report {
+        session_lines.extend(rep.format_log_lines());
+    }
+    let session_section = if session_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n本轮解锁与恢复记录：\n{}", session_lines.join("\n"))
+    };
+
+    let proc_hint = if ctx.snapshot.running_before_restore.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n恢复服务前目标版本目录内仍在运行的进程（仅中止前运行观察，不等同于上述文件的实际锁持有者）：{}。",
+            ctx.snapshot.running_before_restore.join("、")
+        )
+    };
+
+    let action_hint = if ctx.files_only {
+        "请先关闭占用上述副本文件的程序或释放文件句柄后重试（离线模式不会结束系统进程）。"
+    } else {
+        match ctx.process_mode {
+            ApplyProcessMode::KeepRunning => {
+                "请先关闭占用上述文件的进程，或在确认可能短暂中断互联后于 GUI 选择「结束全部管家进程并继续」/ 使用 apply --kill-all 后重试。"
+            }
+            ApplyProcessMode::KillResidentProtected => {
+                "当前为旧保护模式（--kill-resident），已跳过 XiaomiHost.exe / XiaomiService 等核心进程；若上述文件被核心宿主占用，请改用「结束全部管家进程并继续」或 apply --kill-all 后重试。"
+            }
+            ApplyProcessMode::KillAllInVersionDir => {
+                if ctx.restore_report.is_some_and(|r| !r.errors.is_empty()) {
+                    "已尝试处理目录内匹配服务与非排除进程，且已尝试恢复临时停止的服务，但存在恢复失败项（详见上方「服务恢复失败」记录）；上述真实占用仍未释放，请依据上方实际占用进程与错误记录排查后重试。"
+                } else if ctx
+                    .restore_report
+                    .is_some_and(|r| !r.skipped_unavailable.is_empty())
+                {
+                    "已尝试处理目录内匹配服务与非排除进程，部分待恢复服务因状态或路径变化已跳过（详见上方恢复记录）；上述真实占用仍未释放，请依据上方实际占用进程与错误记录排查后重试。"
+                } else if ctx
+                    .restore_report
+                    .is_some_and(|r| !r.restarted.is_empty() || !r.already_running.is_empty())
+                {
+                    "已尝试处理当前版本目录内匹配服务与非排除进程，并已按恢复记录尝试恢复应恢复的服务；上述真实占用仍未释放，请依据上方实际占用进程与错误记录关闭外部占用程序/安全软件或重启 Windows 后重试。"
+                } else {
+                    "已尝试处理当前版本目录内匹配服务与非排除进程，上述真实占用仍未释放；请依据上方实际占用进程与错误记录关闭外部占用程序/安全软件，或重启 Windows 后重试。"
+                }
+            }
+        }
+    };
+
+    let header = if ctx.diag.has_service_activity() || ctx.restore_report.is_some() {
+        format!(
+            "{}前检测到目标文件或目录正被占用，已中止操作，未修改任何文件、备份或服务持久配置（本轮曾尝试临时停止并恢复目录内运行服务，详见下方解锁与恢复记录）：",
+            ctx.op_label
+        )
+    } else {
+        format!(
+            "{}前检测到目标文件或目录正被占用，已中止操作，未修改任何文件、备份或系统服务：",
+            ctx.op_label
+        )
+    };
+
+    format!(
+        "{header}\n{details}{}{session_section}{proc_hint}\n{action_hint}",
+        ctx.snapshot.rm_section
+    )
+}
+
+fn format_early_precommit_failure(
+    err: anyhow::Error,
+    diag: &UnlockSessionDiagnostics,
+    restore_report: Option<&service_suspend::ServiceRestoreReport>,
+) -> anyhow::Error {
+    let mut extra_sections = Vec::new();
+    if !diag.suspended_services.is_empty() {
+        extra_sections.push(format!(
+            "本轮已临时停止的版本目录服务：{}",
+            diag.suspended_services.join("、")
+        ));
+    }
+    if !diag.uncertain_stop_services.is_empty() {
+        extra_sections.push(format!(
+            "本轮已向 SCM 发出停止但状态未决的服务（已保留待恢复义务并保护进程）：{}",
+            diag.uncertain_stop_services.join("、")
+        ));
+    }
+    for note in &diag.resurgent_service_notes {
+        extra_sections.push(format!("SCM 复核停服记录：{note}"));
+    }
+    if !diag.terminated_processes.is_empty() {
+        extra_sections.push(format!(
+            "本轮已结束的目标目录进程：{}",
+            diag.terminated_processes.join("、")
+        ));
+    }
+    if !diag.remaining_processes.is_empty() {
+        extra_sections.push(format!(
+            "本轮终止后目录内仍未退出的目标：{}",
+            diag.remaining_processes.join("、")
+        ));
+    }
+    for note in &diag.service_skipped_notes {
+        extra_sections.push(format!("服务停服跳过说明：{note}"));
+    }
+    for note in &diag.protected_process_skips {
+        extra_sections.push(format!("SCM 服务进程排除跳过：{note}"));
+    }
+    for stop_err in &diag.service_stop_errors {
+        extra_sections.push(format!("服务停服错误：{stop_err}"));
+    }
+    for kill_err in &diag.process_kill_errors {
+        extra_sections.push(format!("结束进程错误：{kill_err}"));
+    }
+    if let Some(rep) = restore_report {
+        extra_sections.extend(rep.format_log_lines());
+    }
+    if extra_sections.is_empty() {
+        return err;
+    }
+    anyhow::anyhow!(
+        "{err:#}\n\n提前中止时的解锁与服务恢复记录（尚未修改任何文件、备份或服务持久配置）：\n{}",
+        extra_sections.join("\n")
+    )
+}
+
 fn ensure_planned_paths_unlocked(
     version_dir: &Path,
     rel_paths: &[String],
@@ -599,30 +1009,204 @@ fn ensure_planned_paths_unlocked(
     if locked.is_empty() {
         return Ok(());
     }
-    let details = locked
-        .iter()
-        .map(|(p, reason)| format!("- {p}: {reason}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let running = if files_only {
-        Vec::new()
+    let snapshot = capture_lock_snapshot(version_dir, &locked, files_only);
+    let diag = UnlockSessionDiagnostics::default();
+    let msg = build_lock_failure_message(&LockFailureContext {
+        locked: &locked,
+        snapshot: &snapshot,
+        files_only,
+        process_mode: ApplyProcessMode::KeepRunning,
+        op_label,
+        diag: &diag,
+        restore_report: None,
+    });
+    bail!("{msg}");
+}
+
+struct ApplyLockCheckPlan<'a> {
+    strict_rel_paths: &'a [String],
+    osd_b2_move_rel_paths: &'a [String],
+    extra_dirs: &'a [PathBuf],
+    files_only: bool,
+    process_mode: ApplyProcessMode,
+    osd_b2_enabled: bool,
+}
+
+fn record_resurgent_recheck(
+    recheck: service_suspend::ResurgentRecheckReport,
+    diag: &mut UnlockSessionDiagnostics,
+    logs: &mut Vec<String>,
+) {
+    if !recheck.stopped_originally_running.is_empty() {
+        let note = format!(
+            "原运行服务 {} 在执行期间再次拉起，已通过 SCM 复核停止（保留恢复义务）",
+            recheck.stopped_originally_running.join("、")
+        );
+        logs.push(format!("• [全部解锁] {note}"));
+        diag.resurgent_service_notes.push(note);
+    }
+    if !recheck.stopped_originally_stopped.is_empty() {
+        let note = format!(
+            "原已停服务 {} 在执行期间被拉起，已通过 SCM 复核停止（因原本已停，完成后不会重新启动）",
+            recheck.stopped_originally_stopped.join("、")
+        );
+        logs.push(format!("• [全部解锁] {note}"));
+        diag.resurgent_service_notes.push(note);
+    }
+    for note in recheck.skipped_notes {
+        if !diag.service_skipped_notes.contains(&note) {
+            diag.service_skipped_notes.push(note.clone());
+        }
+        logs.push(format!("⚠ [全部解锁] {note}"));
+    }
+    for err in recheck.errors {
+        if !diag.service_stop_errors.contains(&err) {
+            diag.service_stop_errors.push(err.clone());
+        }
+        logs.push(format!("⚠ [全部解锁] {err}"));
+    }
+}
+
+fn probe_apply_paths_once(
+    version_dir: &Path,
+    plan: &ApplyLockCheckPlan<'_>,
+    allow_pure_same_volume_osd_delete_probe: bool,
+    diag: &UnlockSessionDiagnostics,
+) -> Result<Vec<(String, String)>> {
+    let mut locked = backup::check_paths_unlocked_for_move(version_dir, plan.strict_rel_paths)?;
+    for dir in plan.extra_dirs {
+        if let Err(err) = backup::check_path_unlocked_for_move(dir) {
+            locked.push((dir.display().to_string(), format!("{err:#}")));
+        }
+    }
+    let vault_files = backup::vault_root_for(version_dir).join("files");
+    for rel in plan.osd_b2_move_rel_paths {
+        let norm = rel.replace('/', "\\");
+        let full = backup::safe_join_under(version_dir, &norm)?;
+        if !full.try_exists()? {
+            continue;
+        }
+        if let Err(strict_err) = backup::check_path_unlocked_for_move(&full) {
+            if allow_pure_same_volume_osd_delete_probe && is_osd_b2_exe_rel(&norm) {
+                let vdst = backup::safe_join_under(&vault_files, &norm)?;
+                let running_here = process::list_running_in_dir(version_dir, &[&norm])
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                let confirmed_respawn = diag.is_respawned(&norm) || running_here;
+                if confirmed_respawn
+                    && matches!(vdst.try_exists(), Ok(false))
+                    && backup::is_same_volume(&full, &vdst).unwrap_or(false)
+                    && backup::check_pure_same_volume_move_unlocked(&full, &vdst).is_ok()
+                {
+                    continue;
+                }
+            }
+            locked.push((norm, format!("{strict_err:#}")));
+        }
+    }
+    Ok(locked)
+}
+
+fn ensure_planned_paths_unlocked_for_apply(
+    version_dir: &Path,
+    plan: &ApplyLockCheckPlan<'_>,
+    mut service_suspension: Option<&mut service_suspend::SubtreeServiceSuspension>,
+    diag: &mut UnlockSessionDiagnostics,
+    logs: &mut Vec<String>,
+) -> std::result::Result<(), Vec<(String, String)>> {
+    let allow_pure_osd_delete_probe = !plan.files_only
+        && plan.process_mode == ApplyProcessMode::KillAllInVersionDir
+        && plan.osd_b2_enabled;
+    let osd_defer: &[&str] = if allow_pure_osd_delete_probe {
+        &["OSDUtility.exe", "OSDLauncher.exe"]
     } else {
-        process::list_running_in_dir(version_dir, ALL_SERVICE_RESIDENT_PROCESSES)
-            .unwrap_or_default()
+        &[]
     };
-    let proc_hint = if running.is_empty() {
-        String::new()
-    } else {
-        format!("\n当前目标目录仍有驻留进程运行：{}。", running.join("、"))
-    };
-    let action_hint = if files_only {
-        "请先关闭占用上述副本文件的程序或释放文件句柄后重试（离线模式不会结束系统进程）。"
-    } else {
-        "请先退出占用上述文件的进程（或在确认后点击「结束所列进程并继续」/ 使用 apply --kill-resident）后重试。"
-    };
-    bail!(
-        "{op_label}前检测到目标文件或目录正被占用，已中止操作，未修改任何文件、备份或系统服务：\n{details}{proc_hint}\n{action_hint}"
-    );
+    let retry_delays: &[u64] =
+        if !plan.files_only && plan.process_mode != ApplyProcessMode::KeepRunning {
+            &[30, 50, 80, 120, 180, 250]
+        } else {
+            &[]
+        };
+
+    let mut attempt = 0usize;
+    let mut resurgent_rechecks = 0usize;
+    loop {
+        let locked =
+            match probe_apply_paths_once(version_dir, plan, allow_pure_osd_delete_probe, diag) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(vec![(
+                        version_dir.display().to_string(),
+                        format!("{err:#}"),
+                    )]);
+                }
+            };
+        if locked.is_empty() {
+            return Ok(());
+        }
+        if attempt >= retry_delays.len() {
+            return Err(locked);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(retry_delays[attempt]));
+        attempt += 1;
+
+        // 有限重试期间若目标目录内仍有新拉起的非 OSD 进程，再做一次同句柄校验终止以加速解锁
+        // （严格携带全量 SCM 服务排除集，对再次启动的 SCM 服务走有限 SCM 复核停止，绝不作为普通子进程强杀）。
+        if !plan.files_only && plan.process_mode == ApplyProcessMode::KillAllInVersionDir {
+            let mut exclusions = service_suspension
+                .as_deref()
+                .map(service_suspend::SubtreeServiceSuspension::process_kill_exclusions)
+                .unwrap_or_default();
+            if let Ok(sweep) =
+                process::terminate_all_in_dir_excluding(version_dir, osd_defer, &exclusions)
+            {
+                diag.record_terminated_unique(sweep.terminated_unique_names());
+                diag.record_respawned_unique(sweep.respawned_exes);
+                diag.remaining_processes = sweep.remaining.clone();
+                for note in &sweep.skipped_protected {
+                    if !diag.protected_process_skips.contains(note) {
+                        diag.protected_process_skips.push(note.clone());
+                    }
+                }
+                for err in sweep.errors {
+                    if !diag.process_kill_errors.contains(&err) {
+                        diag.process_kill_errors.push(err);
+                    }
+                }
+                if resurgent_rechecks < 2
+                    && (!sweep.skipped_protected.is_empty() || !sweep.remaining.is_empty())
+                    && let Some(susp) = service_suspension.as_deref_mut()
+                    && susp.has_known_services()
+                {
+                    resurgent_rechecks += 1;
+                    match susp.recheck_and_stop_resurgent() {
+                        Ok(recheck) if !recheck.is_empty() => {
+                            diag.uncertain_stop_services = susp.uncertain_stop_names();
+                            record_resurgent_recheck(recheck, diag, logs);
+                            exclusions = susp.process_kill_exclusions();
+                            if let Ok(after) = process::terminate_all_in_dir_excluding(
+                                version_dir,
+                                osd_defer,
+                                &exclusions,
+                            ) {
+                                diag.record_terminated_unique(after.terminated_unique_names());
+                                diag.remaining_processes = after.remaining;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            let msg = format!("有限重试期间复核目录内 SCM 服务失败: {err:#}");
+                            if !diag.service_stop_errors.contains(&msg) {
+                                diag.service_stop_errors.push(msg.clone());
+                                logs.push(format!("⚠ [全部解锁] {msg}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn apply_all(
@@ -670,15 +1254,88 @@ pub fn apply_all_with_confirmed_resident(
     confirmed_resident: Option<&[String]>,
     cleanup_old_versions: bool,
 ) -> Result<Vec<String>> {
-    apply_all_with_system_preflight(
+    let process_mode = if kill_resident {
+        ApplyProcessMode::KillResidentProtected
+    } else {
+        ApplyProcessMode::KeepRunning
+    };
+    apply_all_with_process_mode(
         override_dir,
         cfg,
         no_kill,
-        kill_resident,
+        process_mode,
         confirmed_resident,
         cleanup_old_versions,
-        services::preflight_apply_system,
     )
+}
+
+/// 显式进程解锁模式入口（支持 `KeepRunning`、`KillResidentProtected` 与 `KillAllInVersionDir`）。
+pub fn apply_all_with_process_mode(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+    no_kill: bool,
+    process_mode: ApplyProcessMode,
+    confirmed_resident: Option<&[String]>,
+    cleanup_old_versions: bool,
+) -> Result<Vec<String>> {
+    apply_all_with_confirmed_target(
+        override_dir,
+        cfg,
+        no_kill,
+        process_mode,
+        confirmed_resident,
+        None,
+        cleanup_old_versions,
+    )
+}
+
+struct ApplyExecutionOptions<'a> {
+    override_dir: Option<&'a Path>,
+    no_kill: bool,
+    process_mode: ApplyProcessMode,
+    confirmed_resident: Option<&'a [String]>,
+    confirmed_version_dir: Option<&'a Path>,
+    cleanup_old_versions: bool,
+}
+
+/// 供 GUI 确认弹窗调用：在支持显式进程解锁模式的同时，锁定预览时确认的目标版本目录 `confirmed_version_dir`，
+/// 防止默认目录切换或目录漂移导致对非预览目录执行全部终止。
+pub fn apply_all_with_confirmed_target(
+    override_dir: Option<&Path>,
+    cfg: &SlimmerConfig,
+    no_kill: bool,
+    process_mode: ApplyProcessMode,
+    confirmed_resident: Option<&[String]>,
+    confirmed_version_dir: Option<&Path>,
+    cleanup_old_versions: bool,
+) -> Result<Vec<String>> {
+    let opts = ApplyExecutionOptions {
+        override_dir,
+        no_kill,
+        process_mode,
+        confirmed_resident,
+        confirmed_version_dir,
+        cleanup_old_versions,
+    };
+    apply_all_with_system_preflight(&opts, cfg, services::preflight_apply_system)
+}
+
+fn verify_confirmed_version_dir(resolved: &Path, confirmed: &Path) -> Result<()> {
+    let canon_resolved = std::fs::canonicalize(resolved)
+        .with_context(|| format!("规范化当前目标目录失败: {}", resolved.display()))?;
+    let canon_confirmed = std::fs::canonicalize(confirmed)
+        .with_context(|| format!("规范化预览确认目录失败: {}", confirmed.display()))?;
+    if !canon_resolved
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canon_confirmed.to_string_lossy())
+    {
+        bail!(
+            "目标版本目录已发生变化（预览确认目录: {}，当前解析目录: {}），已安全中止且未结束任何进程或修改文件，请重新点击「应用到本机」核对。",
+            confirmed.display(),
+            resolved.display()
+        );
+    }
+    Ok(())
 }
 
 fn filter_confirmed_resident_targets<'a>(
@@ -710,18 +1367,30 @@ fn filter_confirmed_resident_targets<'a>(
 }
 
 fn apply_all_with_system_preflight<F>(
-    override_dir: Option<&Path>,
+    opts: &ApplyExecutionOptions<'_>,
     cfg: &SlimmerConfig,
-    no_kill: bool,
-    kill_resident: bool,
-    confirmed_resident: Option<&[String]>,
-    cleanup_old_versions: bool,
     system_preflight: F,
 ) -> Result<Vec<String>>
 where
     F: FnOnce(&Path, &ServiceConfig, bool) -> Result<()>,
 {
+    let override_dir = opts.override_dir;
+    let no_kill = opts.no_kill;
+    let process_mode = opts.process_mode;
+    let confirmed_resident = opts.confirmed_resident;
+    let confirmed_version_dir = opts.confirmed_version_dir;
+    let cleanup_old_versions = opts.cleanup_old_versions;
+
+    if cfg.files_only && process_mode != ApplyProcessMode::KeepRunning {
+        bail!("离线副本模式（--files-only）禁止结束任何系统进程或停止系统服务");
+    }
+    if no_kill && process_mode != ApplyProcessMode::KeepRunning {
+        bail!("--no-kill 与自动结束进程模式互斥，已拒绝执行");
+    }
     let (version_dir, mut older_dirs) = resolve_operation_dir(override_dir, cfg.files_only)?;
+    if let Some(expected_dir) = confirmed_version_dir {
+        verify_confirmed_version_dir(&version_dir, expected_dir)?;
+    }
     let ver_name = version_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -779,60 +1448,351 @@ where
     {
         logs.push("• 已先停止当前会话中的 WebView2 自动回收监听，避免与应用操作冲突".into());
     }
-    if !no_kill && !cfg.files_only {
-        close_affected(&version_dir, Some(cfg), &mut logs)?;
-        let resident_names = resident_process_names_for(cfg, saved_cfg.as_ref());
-        if !resident_names.is_empty() {
-            let resident = process::list_running_in_dir(&version_dir, &resident_names)?;
-            if !resident.is_empty() {
-                if kill_resident {
-                    let target_names: Vec<&str> = if let Some(confirmed) = confirmed_resident {
-                        filter_confirmed_resident_targets(&resident, &resident_names, confirmed)?
-                    } else {
-                        resident_names.clone()
-                    };
-                    let killed = process::terminate_in_dir(&version_dir, &target_names)?;
-                    if !killed.is_empty() {
+
+    let mut unlock_diag = UnlockSessionDiagnostics::default();
+    let mut service_suspension: Option<service_suspend::SubtreeServiceSuspension> = None;
+
+    if !no_kill && !cfg.files_only && process_mode == ApplyProcessMode::KillAllInVersionDir {
+        // 1. 优先经 SCM 按依赖顺序同句柄复核并临时停止当前版本目录内匹配服务（SCM 枚举失败直接中止，绝不空结果放行全杀）
+        let susp = service_suspend::suspend_subtree_services(&version_dir)?;
+        let confirmed_stopped = susp.confirmed_stopped_names();
+        let uncertain_stopped = susp.uncertain_stop_names();
+        if !confirmed_stopped.is_empty() {
+            logs.push(format!(
+                "• [全部解锁] 已通过 SCM 按依赖顺序临时停止当前版本目录内服务（完成后将按配置尝试恢复）：{}",
+                confirmed_stopped.join(" → ")
+            ));
+        }
+        if !uncertain_stopped.is_empty() {
+            logs.push(format!(
+                "⚠ [全部解锁] 以下服务已向 SCM 发出停止但未确认进入 STOPPED（已保留待恢复义务并保护其进程不被强杀）：{}",
+                uncertain_stopped.join("、")
+            ));
+        }
+        for note in susp.skipped_external_dependents() {
+            logs.push(format!("⚠ [全部解锁] {note}"));
+        }
+        for err in susp.stop_errors() {
+            logs.push(format!("⚠ [全部解锁] {err}"));
+        }
+        unlock_diag.suspended_services = confirmed_stopped;
+        unlock_diag.uncertain_stop_services = uncertain_stopped;
+        unlock_diag.service_stop_errors = susp.stop_errors().to_vec();
+        unlock_diag.service_skipped_notes = susp.skipped_external_dependents().to_vec();
+        service_suspension = Some(susp);
+    }
+
+    enum PrecommitError {
+        Locked(Vec<(String, String)>),
+        Other(anyhow::Error),
+    }
+
+    // 所有在临时停服之后的预提交步骤均纳入同一错误兜底块：
+    // 若遇占用失败，先在服务仍处挂起态时采集 Restart Manager 锁持有者与运行观察，再显式恢复应恢复服务并如实报告。
+    let precommit_res: std::result::Result<(), PrecommitError> = (|| {
+        if !no_kill && !cfg.files_only {
+            match process_mode {
+                ApplyProcessMode::KillAllInVersionDir => {
+                    // 2. 极短窗口关闭可见主窗口（无可见窗口时不等待），随即结束版本目录子树内全部非 SCM 排除进程
+                    let closed = process::close_windows_with_wait(
+                        &version_dir,
+                        &["XiaomiPCManager", "XaAppStore", "OSDLauncher", "OSDUtility"],
+                        150,
+                    )
+                    .map_err(PrecommitError::Other)?;
+                    if closed > 0 {
                         logs.push(format!(
-                            "• 已按确认结束目标目录驻留进程并复检退出: {}",
-                            killed.join(", ")
+                            "• [全部解锁] 已向当前版本目录内 {closed} 个可见窗口发送关闭请求"
                         ));
                     }
-                } else {
-                    logs.push(format!(
-                        "⚠ 检测到目标目录仍有后台/托盘/插件宿主进程运行（{}），直接执行可能触发文件占用或 B2 服务待删锁定（DeleteFlag=1）。建议先从系统托盘彻底退出小米电脑管家或使用 --kill-resident 重试。",
-                        resident.join(", ")
-                    ));
+                    let osd_defer: &[&str] = if cfg.services.osd == ServiceMode::RemoveB2 {
+                        &["OSDUtility.exe", "OSDLauncher.exe"]
+                    } else {
+                        &[]
+                    };
+                    let mut kill_exclusions = service_suspension
+                        .as_ref()
+                        .map(service_suspend::SubtreeServiceSuspension::process_kill_exclusions)
+                        .unwrap_or_default();
+                    let report = process::terminate_all_in_dir_excluding(
+                        &version_dir,
+                        osd_defer,
+                        &kill_exclusions,
+                    )
+                    .context("结束当前版本目录内全部进程阶段失败")
+                    .map_err(PrecommitError::Other)?;
+                    let killed_names = report.terminated_unique_names();
+                    if !killed_names.is_empty() {
+                        logs.push(format!(
+                            "• [全部解锁] 已核验真实路径并结束当前版本目录内进程: {}",
+                            killed_names.join(", ")
+                        ));
+                    }
+                    let mut deferred_osd_respawns = Vec::new();
+                    let mut other_respawns = Vec::new();
+                    for name in &report.respawned_exes {
+                        if osd_defer.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                            deferred_osd_respawns.push(name.clone());
+                        } else {
+                            other_respawns.push(name.clone());
+                        }
+                    }
+                    if !deferred_osd_respawns.is_empty() {
+                        logs.push(format!(
+                            "• [全部解锁] 检测到 OSD 组件 {} 被外部机制快速重拉，将在按写前日志移出 OSDLauncher.exe 后再核验终止",
+                            deferred_osd_respawns.join(", ")
+                        ));
+                    }
+                    if !other_respawns.is_empty() {
+                        logs.push(format!(
+                            "⚠ [全部解锁] 检测到以下进程在终止后再次启动（非 OSD 延后项），将在有限重试与预提交阶段核验占用: {}",
+                            other_respawns.join(", ")
+                        ));
+                    }
+                    for note in &report.skipped_protected {
+                        logs.push(format!("⚠ [全部解锁] 已按 SCM 排除集跳过服务进程: {note}"));
+                    }
+                    for err in &report.errors {
+                        logs.push(format!("⚠ [全部解锁] 结束进程异常: {err}"));
+                    }
+                    unlock_diag.record_terminated_unique(killed_names);
+                    unlock_diag.record_respawned_unique(report.respawned_exes);
+                    unlock_diag.remaining_processes = report.remaining.clone();
+                    unlock_diag
+                        .protected_process_skips
+                        .extend(report.skipped_protected.iter().cloned());
+                    unlock_diag.process_kill_errors.extend(report.errors);
+
+                    // 3. 若停服快照后检测到已识别 SCM 服务（如原已停或本次已停的 handoff_service）再次拉起，
+                    // 不作为普通子进程强杀，而是走 SCM 有限复核停止并刷新排除集。
+                    if (!report.skipped_protected.is_empty() || !report.remaining.is_empty())
+                        && let Some(susp) = service_suspension.as_mut()
+                        && susp.has_known_services()
+                    {
+                        match susp.recheck_and_stop_resurgent() {
+                            Ok(recheck) if !recheck.is_empty() => {
+                                unlock_diag.uncertain_stop_services = susp.uncertain_stop_names();
+                                record_resurgent_recheck(recheck, &mut unlock_diag, &mut logs);
+                                kill_exclusions = susp.process_kill_exclusions();
+                                if let Ok(after) = process::terminate_all_in_dir_excluding(
+                                    &version_dir,
+                                    osd_defer,
+                                    &kill_exclusions,
+                                ) {
+                                    unlock_diag
+                                        .record_terminated_unique(after.terminated_unique_names());
+                                    unlock_diag.record_respawned_unique(after.respawned_exes);
+                                    unlock_diag.remaining_processes = after.remaining;
+                                    for err in after.errors {
+                                        if !unlock_diag.process_kill_errors.contains(&err) {
+                                            unlock_diag.process_kill_errors.push(err);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let msg = format!("复核目录内再次运行的 SCM 服务失败: {err:#}");
+                                unlock_diag.service_stop_errors.push(msg.clone());
+                                logs.push(format!("⚠ [全部解锁] {msg}"));
+                            }
+                        }
+                    }
+
+                    if !unlock_diag.remaining_processes.is_empty() {
+                        logs.push(format!(
+                            "⚠ [全部解锁] 结束目录内进程后仍检测到未退出目标: {}",
+                            unlock_diag.remaining_processes.join(", ")
+                        ));
+                    }
+                }
+                ApplyProcessMode::KillResidentProtected => {
+                    close_affected(&version_dir, Some(cfg), &mut logs)
+                        .map_err(PrecommitError::Other)?;
+                    let resident_names = resident_process_names_for(cfg, saved_cfg.as_ref());
+                    if !resident_names.is_empty() {
+                        let resident = process::list_running_in_dir(&version_dir, &resident_names)
+                            .map_err(PrecommitError::Other)?;
+                        if !resident.is_empty() {
+                            let target_names: Vec<&str> =
+                                if let Some(confirmed) = confirmed_resident {
+                                    filter_confirmed_resident_targets(
+                                        &resident,
+                                        &resident_names,
+                                        confirmed,
+                                    )
+                                    .map_err(PrecommitError::Other)?
+                                } else {
+                                    resident_names.clone()
+                                };
+                            let killed = process::terminate_in_dir(&version_dir, &target_names)
+                                .map_err(PrecommitError::Other)?;
+                            if !killed.is_empty() {
+                                unlock_diag.record_terminated_unique(killed.clone());
+                                logs.push(format!(
+                                    "• 已按确认结束目标目录非核心驻留进程并复检退出: {}",
+                                    killed.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+                ApplyProcessMode::KeepRunning => {
+                    close_affected(&version_dir, Some(cfg), &mut logs)
+                        .map_err(PrecommitError::Other)?;
+                    let all_running =
+                        process::list_all_running_in_dir(&version_dir).unwrap_or_default();
+                    if !all_running.is_empty() {
+                        logs.push(format!(
+                            "⚠ 检测到当前版本目录仍有进程在运行（{}），直接执行可能触发文件占用或 B2 服务待删锁定（DeleteFlag=1）。若遇占用请先退出管家，或在确认可能短暂中断互联后使用 --kill-all / GUI「结束全部管家进程并继续」。",
+                            all_running.join(", ")
+                        ));
+                    }
                 }
             }
         }
+
+        let mut strict_lock_targets = file_plan.existing_target_rel_paths();
+        let svc_planned =
+            services::planned_file_targets_for_apply(&version_dir, &cfg.services, cfg.files_only)
+                .map_err(PrecommitError::Other)?;
+        let mut osd_b2_move_targets = Vec::new();
+        let split_osd_b2 = !cfg.files_only
+            && process_mode == ApplyProcessMode::KillAllInVersionDir
+            && cfg.services.osd == ServiceMode::RemoveB2;
+        for rel in svc_planned {
+            if split_osd_b2 && is_osd_b2_exe_rel(&rel) {
+                osd_b2_move_targets.push(rel);
+            } else {
+                strict_lock_targets.push(rel);
+            }
+        }
+        let (opt_rel_targets, opt_extra_paths) =
+            background_opt::planned_file_targets_for_apply(&version_dir, &cfg.background_opt)
+                .map_err(PrecommitError::Other)?;
+        strict_lock_targets.extend(opt_rel_targets);
+        let mut extra_lock_paths = older_dirs.clone();
+        extra_lock_paths.extend(opt_extra_paths);
+
+        let lock_plan = ApplyLockCheckPlan {
+            strict_rel_paths: &strict_lock_targets,
+            osd_b2_move_rel_paths: &osd_b2_move_targets,
+            extra_dirs: &extra_lock_paths,
+            files_only: cfg.files_only,
+            process_mode,
+            osd_b2_enabled: cfg.services.osd == ServiceMode::RemoveB2,
+        };
+        ensure_planned_paths_unlocked_for_apply(
+            &version_dir,
+            &lock_plan,
+            service_suspension.as_mut(),
+            &mut unlock_diag,
+            &mut logs,
+        )
+        .map_err(PrecommitError::Locked)?;
+        Ok(())
+    })();
+
+    if let Err(pre_err) = precommit_res {
+        match pre_err {
+            PrecommitError::Locked(locked) => {
+                // 关键顺序：先在服务仍处挂起状态时采集 Restart Manager 真实锁持有者与目录运行快照，
+                // 再恢复临时停止的服务，避免重启后的服务/宿主被误归因为锁持有者。
+                let lock_snapshot = capture_lock_snapshot(&version_dir, &locked, cfg.files_only);
+                let restore_report = service_suspension
+                    .take()
+                    .map(|susp| susp.restore_real(&version_dir));
+                let msg = build_lock_failure_message(&LockFailureContext {
+                    locked: &locked,
+                    snapshot: &lock_snapshot,
+                    files_only: cfg.files_only,
+                    process_mode,
+                    op_label: "提交文件补丁与后台组件变更",
+                    diag: &unlock_diag,
+                    restore_report: restore_report.as_ref(),
+                });
+                bail!("{msg}");
+            }
+            PrecommitError::Other(err) => {
+                let restore_report = service_suspension
+                    .take()
+                    .map(|susp| susp.restore_real(&version_dir));
+                return Err(format_early_precommit_failure(
+                    err,
+                    &unlock_diag,
+                    restore_report.as_ref(),
+                ));
+            }
+        }
     }
-    let mut planned_lock_targets = file_plan.existing_target_rel_paths();
-    planned_lock_targets.extend(services::planned_file_targets_for_apply(
-        &version_dir,
-        &cfg.services,
-        cfg.files_only,
-    )?);
-    let (opt_rel_targets, opt_extra_paths) =
-        background_opt::planned_file_targets_for_apply(&version_dir, &cfg.background_opt)?;
-    planned_lock_targets.extend(opt_rel_targets);
-    let mut extra_lock_paths = older_dirs.clone();
-    extra_lock_paths.extend(opt_extra_paths);
-    ensure_planned_paths_unlocked(
-        &version_dir,
-        &planned_lock_targets,
-        &extra_lock_paths,
-        cfg.files_only,
-        "提交文件补丁与后台组件变更",
-    )?;
-    logs.extend(file_plan.commit()?);
-    upgrade::record_current(&version_dir, cfg.files_only)?;
-    if let Err(err) = apply_services(&version_dir, &older_dirs, cfg, no_kill, blocked, &mut logs) {
+
+    let originally_running_services: BTreeSet<String> = service_suspension
+        .as_ref()
+        .map(service_suspend::SubtreeServiceSuspension::originally_running_names)
+        .unwrap_or_default();
+    let final_kill_exclusions = service_suspension
+        .as_ref()
+        .map(service_suspend::SubtreeServiceSuspension::process_kill_exclusions)
+        .unwrap_or_default();
+
+    let commit_and_apply = (|| -> Result<()> {
+        logs.extend(file_plan.commit()?);
+        upgrade::record_current(&version_dir, cfg.files_only)?;
+        let runtime_ctx = services::ApplyRuntimeContext {
+            originally_running_services,
+            kill_all_in_version_dir: process_mode == ApplyProcessMode::KillAllInVersionDir,
+            process_kill_exclusions: final_kill_exclusions,
+        };
+        apply_services(
+            &version_dir,
+            &older_dirs,
+            cfg,
+            no_kill,
+            blocked,
+            &runtime_ctx,
+            &mut logs,
+        )
+    })();
+
+    // 无论应用成功还是在提交/服务阶段失败，均立即按逆依赖顺序恢复应恢复的临时停止服务
+    // （不启动原来已停的服务，不复活按配置禁用/移除项）。
+    let restore_report = service_suspension
+        .take()
+        .map(|susp| susp.restore_real(&version_dir));
+    if let Some(ref rep) = restore_report {
+        logs.extend(rep.format_log_lines());
+    }
+
+    if let Err(err) = commit_and_apply {
         bail!(
-            "文件补丁阶段已执行，后续操作未完成。请保留备份和保险箱，核对状态后重试或还原。\n{err:#}\n\n执行记录\n{}",
+            "文件补丁阶段已执行或后续操作未完成。请保留备份和保险箱，核对状态后重试或还原。\n{err:#}\n\n执行记录\n{}",
             logs.join("\n")
         );
     }
+
+    if !cfg.files_only {
+        let micont = services::detect_micont_health();
+        if micont.is_broken() {
+            logs.push(format!(
+                "⚠ [核心互联体检] 检测到 micont_service 异常：{} —— 建议在「2. 后台服务与互联」页点击「一键修复互联服务」或运行 BetterMiPC_CLI repair-micont。",
+                micont.summary_text()
+            ));
+        }
+    }
+
+    let has_restore_err = restore_report
+        .as_ref()
+        .is_some_and(|r| !r.errors.is_empty());
+    logs.push(
+        if cfg.files_only {
+            "★ 离线副本处理完成，未操作系统服务。"
+        } else if has_restore_err {
+            "★ 应用已完成，但有临时停止的服务未能自动恢复启动，请查看上方「服务恢复失败」提示。"
+        } else {
+            "★ 本次处理结束，请查看上方跳过、冲突和待重启提示。"
+        }
+        .into(),
+    );
     Ok(logs)
 }
 
@@ -842,6 +1802,7 @@ fn apply_services(
     cfg: &SlimmerConfig,
     no_kill: bool,
     blocked: Option<MicontHealth>,
+    runtime_ctx: &services::ApplyRuntimeContext,
     logs: &mut Vec<String>,
 ) -> Result<()> {
     let mut persisted_cfg = cfg.clone();
@@ -862,11 +1823,12 @@ fn apply_services(
             cfg.files_only,
         )?);
     }
-    logs.extend(services::apply(
+    logs.extend(services::apply_with_runtime_ctx(
         version_dir,
         older_dirs,
         &cfg.services,
         cfg.files_only,
+        runtime_ctx,
     )?);
     if !cfg.background_opt.osd_quiet {
         // 若此前启用过 OSD 静默等待，先由 services::apply 保持 OSD 保留或切回 B2/B1，再还原 HKCU 原值并清状态。
@@ -875,10 +1837,11 @@ fn apply_services(
             cfg.files_only,
         )?);
     }
-    logs.extend(background_opt::apply(
+    logs.extend(background_opt::apply_with_originally_running(
         version_dir,
         &cfg.background_opt,
         cfg.files_only,
+        &runtime_ctx.originally_running_services,
     )?);
     if persisted_cfg.lan_continuity_fix {
         // 预检时已跳过的任务不能中途启用。通过预检后仍需在 B1/B2 完成时复核服务。
@@ -908,25 +1871,6 @@ fn apply_services(
     backup::ensure_trusted_vault_dir(&backup::vault_root_for(version_dir))?;
     persisted_cfg.save_to_file(&applied_config_path(version_dir))?;
     upgrade::mark_applied_once(version_dir)?;
-
-    if !cfg.files_only {
-        let micont = services::detect_micont_health();
-        if micont.is_broken() {
-            logs.push(format!(
-                "⚠ [核心互联体检] 检测到 micont_service 异常：{} —— 建议在「2. 后台服务与互联」页点击「一键修复互联服务」或运行 BetterMiPC_CLI repair-micont。",
-                micont.summary_text()
-            ));
-        }
-    }
-
-    logs.push(
-        if cfg.files_only {
-            "★ 离线副本处理完成，未操作系统服务。"
-        } else {
-            "★ 本次处理结束，请查看上方跳过、冲突和待重启提示。"
-        }
-        .into(),
-    );
     Ok(())
 }
 
@@ -1242,12 +2186,15 @@ mod tests {
 
         // 1. 系统级预检失败时，必须在 file_plan.commit() 之前中止，零文件写入
         let err_sys = apply_all_with_system_preflight(
-            Some(&ver),
+            &ApplyExecutionOptions {
+                override_dir: Some(&ver),
+                no_kill: true,
+                process_mode: ApplyProcessMode::KeepRunning,
+                confirmed_resident: None,
+                confirmed_version_dir: None,
+                cleanup_old_versions: false,
+            },
             &cfg,
-            true,
-            false,
-            None,
-            false,
             |_, _, _| bail!("后台服务/状态预检未通过：模拟 PendingDeleteInScm"),
         )
         .unwrap_err();
@@ -1591,6 +2538,524 @@ mod tests {
         assert!(ver.join("XiaomiPcHost.exe").is_file());
         assert!(ver.join(r"Plugins\PluginGesture.dll").is_file());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_process_mode_guards_reject_offline_no_kill_and_dir_drift() {
+        let root =
+            std::env::temp_dir().join(format!("bettermipc_ops_mode_guards_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ver_a = root.join("6.0.2.30");
+        let ver_b = root.join("6.0.2.47");
+        std::fs::create_dir_all(ver_a.join("dist")).unwrap();
+        std::fs::create_dir_all(ver_b.join("dist")).unwrap();
+
+        let mut offline_cfg = SlimmerConfig::all_keep();
+        offline_cfg.files_only = true;
+        for mode in [
+            ApplyProcessMode::KillAllInVersionDir,
+            ApplyProcessMode::KillResidentProtected,
+        ] {
+            let err =
+                apply_all_with_process_mode(Some(&ver_a), &offline_cfg, false, mode, None, false)
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("离线副本模式"),
+                "离线模式必须拒绝 {mode:?}: {err:#}"
+            );
+        }
+
+        let online_cfg = SlimmerConfig::all_keep();
+        for mode in [
+            ApplyProcessMode::KillAllInVersionDir,
+            ApplyProcessMode::KillResidentProtected,
+        ] {
+            let err =
+                apply_all_with_process_mode(Some(&ver_a), &online_cfg, true, mode, None, false)
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--no-kill"),
+                "--no-kill 必须拒绝 {mode:?}: {err:#}"
+            );
+        }
+
+        // 目录锁定校验：预览目录与实际执行目录不同时必须拒绝
+        assert!(verify_confirmed_version_dir(&ver_a, &ver_a).is_ok());
+        let drift_err = verify_confirmed_version_dir(&ver_b, &ver_a).unwrap_err();
+        assert!(
+            format!("{drift_err:#}").contains("目标版本目录已发生变化"),
+            "{drift_err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn post_confirm_pcyyb_and_handoff_svc_rejected_by_protected_mode_but_handled_by_kill_all() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        fn spawn_fake(exe: &Path) -> ChildGuard {
+            let mut child = Command::new(exe)
+                .args([
+                    "--exact",
+                    "infra::process::tests::_sleep_helper_for_process_tests",
+                    "--nocapture",
+                ])
+                .env("BETTERMIPC_TEST_SLEEP_CHILD", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("拉起测试子进程失败");
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0);
+                if line.trim() == "READY" {
+                    break;
+                }
+            }
+            ChildGuard(Some(child))
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "bettermipc_ops_pcyyb_handoff_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ver = root.join("6.0.2.30");
+        let share = ver.join("MiSmartShare");
+        let handoff = share.join("handoff");
+        std::fs::create_dir_all(&handoff).unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let dist_svc_exe = share.join("dist_service.exe");
+        let distributed_exe = share.join("DistributedService.exe");
+        let pcyyb_exe = share.join("PcyybAssistant.exe");
+        let handoff_exe = handoff.join("handoff_svc.exe");
+        for dst in [&dist_svc_exe, &distributed_exe, &pcyyb_exe, &handoff_exe] {
+            std::fs::copy(&self_exe, dst).unwrap();
+        }
+
+        // 阶段 1：预览确认时，目录内仅有 DistributedService.exe 与 dist_service.exe
+        let mut g_dist = spawn_fake(&dist_svc_exe);
+        let mut g_distributed = spawn_fake(&distributed_exe);
+        let cfg = SlimmerConfig::recommended_remove();
+        let pre_targets = detect_apply_running_targets_in_dir(&ver, &cfg).unwrap();
+        assert_eq!(
+            pre_targets.resident_processes,
+            vec![
+                "DistributedService.exe".to_string(),
+                "dist_service.exe".to_string()
+            ]
+        );
+
+        // 阶段 2：用户点击确认后、正式执行前，目录内新拉起 PcyybAssistant.exe 与 handoff_svc.exe
+        let mut g_pcyyb = spawn_fake(&pcyyb_exe);
+        let mut g_handoff = spawn_fake(&handoff_exe);
+
+        // 旧保护模式（--kill-resident / 仅结束非互联进程）必须保留严格原名单拒绝逻辑，不得结束新出现的进程！
+        let resident_names = resident_process_names_for(&cfg, None);
+        let live_resident = process::list_running_in_dir(&ver, &resident_names).unwrap();
+        let protected_err = filter_confirmed_resident_targets(
+            &live_resident,
+            &resident_names,
+            &pre_targets.resident_processes,
+        )
+        .unwrap_err();
+        let msg = format!("{protected_err:#}");
+        assert!(msg.contains("PcyybAssistant.exe"), "{msg}");
+        assert!(msg.contains("handoff_svc.exe"), "{msg}");
+        assert!(msg.contains("不在原确认清单"), "{msg}");
+        assert!(g_pcyyb.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        assert!(g_handoff.0.as_mut().unwrap().try_wait().unwrap().is_none());
+
+        // 新全部模式按已确认版本目录处理执行时全部及新增进程，不再调用旧名单拦截
+        verify_confirmed_version_dir(&ver, &pre_targets.version_dir).unwrap();
+        let report = process::terminate_all_in_dir(&ver, &[]).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        let killed = report.terminated_unique_names();
+        for name in [
+            "DistributedService.exe",
+            "dist_service.exe",
+            "PcyybAssistant.exe",
+            "handoff_svc.exe",
+        ] {
+            assert!(
+                killed.iter().any(|n| n.eq_ignore_ascii_case(name)),
+                "全部模式应按已确认目录结束 {name}: {killed:?}"
+            );
+        }
+        assert!(g_dist.0.as_mut().unwrap().try_wait().unwrap().is_some());
+        assert!(
+            g_distributed
+                .0
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some()
+        );
+        assert!(g_pcyyb.0.as_mut().unwrap().try_wait().unwrap().is_some());
+        assert!(g_handoff.0.as_mut().unwrap().try_wait().unwrap().is_some());
+
+        drop(g_dist);
+        drop(g_distributed);
+        drop(g_pcyyb);
+        drop(g_handoff);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_old_protected_processes_running_still_discovered_and_lock_diagnostics_stay_honest() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        fn spawn_with_env(
+            exe: &Path,
+            helper: &str,
+            env_k: &str,
+            env_v: &std::ffi::OsStr,
+        ) -> ChildGuard {
+            let mut child = Command::new(exe)
+                .args(["--exact", helper, "--nocapture"])
+                .env(env_k, env_v)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("拉起测试子进程失败");
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0);
+                if line.trim() == "READY" {
+                    break;
+                }
+            }
+            ChildGuard(Some(child))
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "bettermipc_ops_prot_only_diag_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ver = root.join("6.0.2.30");
+        std::fs::create_dir_all(&ver).unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let host_exe = ver.join("XiaomiHost.exe");
+        let svc_exe = ver.join("XiaomiService.exe");
+        let locked_dll = ver.join("AppShorePlugs.dll");
+        std::fs::copy(&self_exe, &host_exe).unwrap();
+        std::fs::copy(&self_exe, &svc_exe).unwrap();
+        std::fs::write(&locked_dll, b"dll-bytes").unwrap();
+
+        // 1. 仅运行旧保护名单进程（XiaomiHost.exe 与 XiaomiService.exe）时，
+        // 旧 resident_processes 为空，但 detect_apply_running_targets_in_dir 必须检出以触发 GUI 弹窗！
+        let g_host = spawn_with_env(
+            &host_exe,
+            "infra::process::tests::_lock_file_helper_for_process_tests",
+            "BETTERMIPC_TEST_LOCK_FILE",
+            locked_dll.as_os_str(),
+        );
+        let g_svc = spawn_with_env(
+            &svc_exe,
+            "infra::process::tests::_sleep_helper_for_process_tests",
+            "BETTERMIPC_TEST_SLEEP_CHILD",
+            std::ffi::OsStr::new("1"),
+        );
+        let host_pid = g_host.0.as_ref().unwrap().id();
+
+        let cfg = SlimmerConfig::recommended_remove();
+        let targets = detect_apply_running_targets_in_dir(&ver, &cfg).unwrap();
+        assert!(
+            targets.resident_processes.is_empty(),
+            "旧保护名单进程不应落入旧 resident_processes"
+        );
+        assert!(
+            !targets.is_empty(),
+            "即使仅运行旧保护名单进程，新探测也必须非空以触发 GUI 确认弹窗"
+        );
+        assert_eq!(
+            targets.all_processes,
+            vec![
+                "XiaomiHost.exe".to_string(),
+                "XiaomiService.exe".to_string()
+            ]
+        );
+        assert_eq!(targets.protected_processes, targets.all_processes);
+
+        // 2. 真实锁未解时的诊断信息必须：
+        // - 报告 Restart Manager 真实锁持有者 PID
+        // - 保留已结束进程、错误、受保护未停服跳过及服务恢复记录
+        // - 明确将“当前目录运行进程”标注为仅运行观察，绝不把运行名单当成锁持有者
+        let mut diag = UnlockSessionDiagnostics {
+            suspended_services: vec!["micont_service".into()],
+            uncertain_stop_services: vec![],
+            resurgent_service_notes: vec![],
+            service_stop_errors: vec!["临时停止服务 XiaomiService 失败: 模拟超时".into()],
+            service_skipped_notes: vec![],
+            protected_process_skips: vec![
+                "XiaomiService.exe：SCM 停服失败，禁止强杀绕过保护".into(),
+            ],
+            terminated_processes: vec!["XiaomiPCManager.exe".into()],
+            remaining_processes: vec!["XiaomiService.exe".into()],
+            process_kill_errors: vec!["打开测试进程失败: AccessDenied".into()],
+            respawned_exes: vec![],
+        };
+        let lock_plan = ApplyLockCheckPlan {
+            strict_rel_paths: &["AppShorePlugs.dll".to_string()],
+            osd_b2_move_rel_paths: &[],
+            extra_dirs: &[],
+            files_only: false,
+            process_mode: ApplyProcessMode::KeepRunning,
+            osd_b2_enabled: false,
+        };
+        let mut dummy_logs = Vec::new();
+        let lock_err = ensure_planned_paths_unlocked_for_apply(
+            &ver,
+            &lock_plan,
+            None,
+            &mut diag,
+            &mut dummy_logs,
+        )
+        .unwrap_err();
+        // 先于恢复服务采集锁持有者与目录运行快照
+        let snapshot = capture_lock_snapshot(&ver, &lock_err, false);
+        let restore_rep = service_suspend::ServiceRestoreReport {
+            restarted: vec!["micont_service".into()],
+            errors: vec!["恢复启动服务 BrokenSvc 失败: 模拟启动失败".into()],
+            ..Default::default()
+        };
+        let msg = build_lock_failure_message(&LockFailureContext {
+            locked: &lock_err,
+            snapshot: &snapshot,
+            files_only: false,
+            process_mode: ApplyProcessMode::KillAllInVersionDir,
+            op_label: "提交文件补丁与后台组件变更",
+            diag: &diag,
+            restore_report: Some(&restore_rep),
+        });
+        assert!(msg.contains("AppShorePlugs.dll"), "{msg}");
+        assert!(
+            msg.contains(&format!("PID={host_pid}")),
+            "应包含 Restart Manager 查到的真实占用 PID={host_pid}: {msg}"
+        );
+        assert!(msg.contains("XiaomiPCManager.exe"), "{msg}");
+        assert!(
+            msg.contains("本轮终止后目录内仍未退出的目标：XiaomiService.exe"),
+            "{msg}"
+        );
+        assert!(msg.contains("AccessDenied"), "{msg}");
+        assert!(msg.contains("禁止强杀绕过保护"), "{msg}");
+        assert!(
+            msg.contains("已按依赖顺序恢复临时停止的版本目录服务: micont_service"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("存在恢复失败项") && !msg.contains("应恢复的服务已自动恢复"),
+            "有恢复失败时绝不可无条件宣称服务已自动恢复: {msg}"
+        );
+        assert!(
+            !msg.contains("未修改任何文件、备份或系统服务"),
+            "本轮已临时停止服务时不得宣称未修改系统服务: {msg}"
+        );
+        assert!(
+            msg.contains("仅中止前运行观察，不等同于上述文件的实际锁持有者"),
+            "不得把目录运行名单当成锁持有者: {msg}"
+        );
+
+        drop(g_host);
+        drop(g_svc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn early_precommit_error_explicitly_reports_service_restore_and_diagnostics() {
+        let diag = UnlockSessionDiagnostics {
+            suspended_services: vec!["handoff_service".into(), "micont_service".into()],
+            uncertain_stop_services: vec!["XiaomiService".into()],
+            resurgent_service_notes: vec![],
+            service_stop_errors: vec!["临时停止服务 XiaomiService 失败: 模拟错误".into()],
+            service_skipped_notes: vec!["跳过外部依赖服务".into()],
+            protected_process_skips: vec!["XiaomiService.exe：禁止强杀绕过保护".into()],
+            terminated_processes: vec!["XiaomiHost.exe".into()],
+            remaining_processes: vec!["XiaomiService.exe".into()],
+            process_kill_errors: vec!["模拟终止失败".into()],
+            respawned_exes: vec![],
+        };
+        let restore_rep = service_suspend::ServiceRestoreReport {
+            restarted: vec!["micont_service".into(), "handoff_service".into()],
+            errors: vec!["恢复启动服务 ExtraSvc 失败: 模拟启动超时".into()],
+            ..Default::default()
+        };
+        let err = format_early_precommit_failure(
+            anyhow::anyhow!("模拟预提交阶段普通提前报错（如窗口关闭或路径规划失败）"),
+            &diag,
+            Some(&restore_rep),
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("模拟预提交阶段普通提前报错"), "{text}");
+        assert!(text.contains("提前中止时的解锁与服务恢复记录"), "{text}");
+        assert!(
+            text.contains(
+                "已按依赖顺序恢复临时停止的版本目录服务: micont_service → handoff_service"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("恢复启动服务 ExtraSvc 失败"), "{text}");
+        assert!(text.contains("XiaomiHost.exe"), "{text}");
+        assert!(text.contains("禁止强杀绕过保护"), "{text}");
+        assert!(
+            text.contains("本轮终止后目录内仍未退出的目标：XiaomiService.exe"),
+            "{text}"
+        );
+        assert!(text.contains("状态未决的服务"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_snapshot_before_service_restore_prevents_misattribution_of_restarted_host() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        fn spawn_with_env(
+            exe: &Path,
+            helper: &str,
+            env_k: &str,
+            env_v: &std::ffi::OsStr,
+        ) -> ChildGuard {
+            let mut child = Command::new(exe)
+                .args(["--exact", helper, "--nocapture"])
+                .env(env_k, env_v)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("拉起测试子进程失败");
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0);
+                if line.trim() == "READY" {
+                    break;
+                }
+            }
+            ChildGuard(Some(child))
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "bettermipc_ops_pre_restore_snap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ver = root.join("6.0.2.30");
+        let ext = root.join("external_holder");
+        std::fs::create_dir_all(&ver).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let ext_holder_exe = ext.join("ExternalLocker.exe");
+        let restarted_host_exe = ver.join("XiaomiHost.exe");
+        let locked_dll = ver.join("AppShorePlugs.dll");
+        std::fs::copy(&self_exe, &ext_holder_exe).unwrap();
+        std::fs::copy(&self_exe, &restarted_host_exe).unwrap();
+        std::fs::write(&locked_dll, b"dll-bytes").unwrap();
+
+        // 服务仍挂起时：只有目录外程序 ExternalLocker.exe 锁住 AppShorePlugs.dll，目录内尚未重启 XiaomiHost.exe
+        let g_ext = spawn_with_env(
+            &ext_holder_exe,
+            "infra::process::tests::_lock_file_helper_for_process_tests",
+            "BETTERMIPC_TEST_LOCK_FILE",
+            locked_dll.as_os_str(),
+        );
+        let ext_pid = g_ext.0.as_ref().unwrap().id();
+
+        let locked_entries = vec![("AppShorePlugs.dll".to_string(), "模拟占用".to_string())];
+        // 先采集锁持有者与目录运行快照，再模拟服务恢复导致 XiaomiHost.exe 重新启动并打开文件
+        let pre_restore_snap = capture_lock_snapshot(&ver, &locked_entries, false);
+        let g_restarted = spawn_with_env(
+            &restarted_host_exe,
+            "infra::process::tests::_sleep_helper_for_process_tests",
+            "BETTERMIPC_TEST_SLEEP_CHILD",
+            std::ffi::OsStr::new("1"),
+        );
+        let restarted_pid = g_restarted.0.as_ref().unwrap().id();
+
+        let diag = UnlockSessionDiagnostics {
+            suspended_services: vec!["XiaomiService".into()],
+            ..Default::default()
+        };
+        let restore_rep = service_suspend::ServiceRestoreReport {
+            restarted: vec!["XiaomiService".into()],
+            ..Default::default()
+        };
+        let msg = build_lock_failure_message(&LockFailureContext {
+            locked: &locked_entries,
+            snapshot: &pre_restore_snap,
+            files_only: false,
+            process_mode: ApplyProcessMode::KillAllInVersionDir,
+            op_label: "提交文件补丁与后台组件变更",
+            diag: &diag,
+            restore_report: Some(&restore_rep),
+        });
+        assert!(
+            msg.contains(&format!("PID={ext_pid}")),
+            "先采集快照应准确归因到恢复前的外部锁持有者 PID={ext_pid}: {msg}"
+        );
+        assert!(
+            !msg.contains(&format!("PID={restarted_pid}")),
+            "恢复后才重启的宿主 PID={restarted_pid} 绝不可被误归因为锁持有者: {msg}"
+        );
+        assert!(
+            !msg.contains("恢复服务前目标版本目录内仍在运行的进程"),
+            "恢复前目录内无运行进程时，不应把恢复后重启的 XiaomiHost.exe 写入恢复前运行观察: {msg}"
+        );
+
+        drop(g_restarted);
+        drop(g_ext);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

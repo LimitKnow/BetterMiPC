@@ -17,7 +17,7 @@ use crate::infra::{backup, process};
 use crate::patches::{osd_quiet, services};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -2000,15 +2000,23 @@ fn restore_disabled_plugin(
     Ok(())
 }
 
+struct OptDisableCtx<'a> {
+    originally_running_services: &'a BTreeSet<String>,
+    exec: &'a dyn OptSystemExecutor,
+    store: &'a dyn OptStateStore,
+}
+
 fn disable_single_opt_service(
     version_dir: &Path,
     state: &mut BackgroundOptState,
     svc: &str,
-    exec: &dyn OptSystemExecutor,
-    store: &dyn OptStateStore,
+    ctx: &OptDisableCtx<'_>,
     logs: &mut Vec<String>,
     failures: &mut Vec<String>,
 ) -> Result<()> {
+    let originally_running_services = ctx.originally_running_services;
+    let exec = ctx.exec;
+    let store = ctx.store;
     let snap = match exec.query_service(svc) {
         Ok(s) => s,
         Err(err) => {
@@ -2125,13 +2133,15 @@ fn disable_single_opt_service(
                     return Ok(());
                 }
             };
-            if start_mode == "disabled" && !was_running {
+            let pre_suspended = originally_running_services.contains(&svc.to_ascii_lowercase());
+            let orig_was_running = was_running || pre_suspended;
+            if start_mode == "disabled" && !orig_was_running {
                 logs.push(format!(
                     "• [后台优化] 服务 {svc} 原本已禁用且未运行（保持原状，还原时不擅自启用）"
                 ));
                 return Ok(());
             }
-            if start_mode == "disabled" && was_running {
+            if start_mode == "disabled" && orig_was_running {
                 let msg = format!(
                     "⚠ [后台优化] 服务 {svc} 当前为已禁用但仍在运行状态，无法无损回滚，已拒绝操作"
                 );
@@ -2146,7 +2156,7 @@ fn disable_single_opt_service(
                 verified_binary_path: canon_exe.to_string_lossy().to_string(),
                 orig_start_mode: start_mode.clone(),
                 orig_delayed_autostart: snap.delayed_autostart,
-                was_running,
+                was_running: orig_was_running,
                 has_ai_broker,
             };
             if state.source_version.is_none() {
@@ -2174,7 +2184,7 @@ fn disable_single_opt_service(
             begin_pending(version_dir, state, store, dis_op.clone())?;
             if let Err(err) = exec.set_service_start_mode(svc, "disabled", None) {
                 // 停服已发生但禁用失败：保留在 disabled_services 与 pending 以便还原重拉
-                if was_running {
+                if orig_was_running {
                     state.disabled_services.insert(svc.to_string(), rec);
                 }
                 store.save(version_dir, state)?;
@@ -2188,7 +2198,7 @@ fn disable_single_opt_service(
                 post.query,
                 OptServiceQuery::Exists { ref start_mode, .. } if start_mode == "disabled"
             ) {
-                if was_running {
+                if orig_was_running {
                     state.disabled_services.insert(svc.to_string(), rec);
                 }
                 store.save(version_dir, state)?;
@@ -2349,24 +2359,38 @@ fn restore_single_opt_service(
 }
 
 /// 幂等增量应用后台优化配置（不重复启停已停用服务、不来回移动已隔离文件）。
-pub(crate) fn apply(
+pub(crate) fn apply_with_originally_running(
     version_dir: &Path,
     cfg: &BackgroundOptConfig,
     files_only: bool,
+    originally_running_services: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    apply_with_io(
+    apply_with_io_and_running(
         version_dir,
         cfg,
         files_only,
+        originally_running_services,
         &RealOptSystemExecutor,
         &DiskOptStateStore,
     )
 }
 
+#[cfg(test)]
 fn apply_with_io(
     version_dir: &Path,
     cfg: &BackgroundOptConfig,
     files_only: bool,
+    exec: &dyn OptSystemExecutor,
+    store: &dyn OptStateStore,
+) -> Result<Vec<String>> {
+    apply_with_io_and_running(version_dir, cfg, files_only, &BTreeSet::new(), exec, store)
+}
+
+fn apply_with_io_and_running(
+    version_dir: &Path,
+    cfg: &BackgroundOptConfig,
+    files_only: bool,
+    originally_running_services: &BTreeSet<String>,
     exec: &dyn OptSystemExecutor,
     store: &dyn OptStateStore,
 ) -> Result<Vec<String>> {
@@ -2575,12 +2599,16 @@ fn apply_with_io(
             (AI_SERVICE, cfg.disable_ai_service),
         ] {
             if want_disable {
+                let disable_ctx = OptDisableCtx {
+                    originally_running_services,
+                    exec,
+                    store,
+                };
                 disable_single_opt_service(
                     version_dir,
                     &mut state,
                     svc,
-                    exec,
-                    store,
+                    &disable_ctx,
                     &mut logs,
                     &mut failures,
                 )?;
@@ -3879,6 +3907,61 @@ mod tests {
         assert!(
             process::verify_ai_service_publisher(&remote_bin).is_err(),
             "AI 独立验签绝不可接受 MiRemoteDeskService.exe"
+        );
+    }
+
+    #[test]
+    fn pre_suspended_remote_desk_preserves_was_running_and_restarts_on_revert() {
+        let case = TempCase::new("presuspended_remote_desk");
+        let ver = case.0.join("6.0.2.30");
+        fs::create_dir_all(&ver).unwrap();
+        let remote_exe = ver.join("MiRemoteDeskService.exe");
+        fs::write(&remote_exe, b"remote-desk").unwrap();
+
+        let mut svcs = BTreeMap::new();
+        // 模拟 SubtreeServiceSuspension 已临时停止 MiRemoteDeskService（当前 SCM 为 stopped）
+        svcs.insert(
+            REMOTE_DESK_SERVICE.to_string(),
+            MockService {
+                start_mode: "auto".into(),
+                delayed_autostart: Some(0),
+                was_running: false,
+                image_path: format!("\"{}\"", remote_exe.display()),
+                dependents: Vec::new(),
+                service_type: 0x10,
+                trusted: true,
+                has_ai_broker: false,
+            },
+        );
+        let exec = MockOptExec::new(svcs);
+        let mut cfg = BackgroundOptConfig::all_keep();
+        cfg.disable_remote_desk = true;
+        let mut orig_running = BTreeSet::new();
+        orig_running.insert("miremotedeskservice".to_string());
+
+        apply_with_io_and_running(&ver, &cfg, false, &orig_running, &exec, &DiskOptStateStore)
+            .unwrap();
+        let calls = exec.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("stop:")),
+            "已由 SCM 临时停服的服务不应重复调用 stop_service: {calls:?}"
+        );
+        let st = load_state_checked(&ver).unwrap().unwrap();
+        let rec = &st.disabled_services[REMOTE_DESK_SERVICE];
+        assert!(
+            rec.was_running,
+            "预先临时停止的远程桌面服务必须保留 was_running=true"
+        );
+        assert_eq!(rec.orig_start_mode, "auto");
+
+        // 还原时应恢复启动类型并重新启动 MiRemoteDeskService
+        exec.clear_calls();
+        let rev = revert_with_io(&ver, false, &exec, &DiskOptStateStore).unwrap();
+        assert!(rev.failures.is_empty(), "{:?}", rev.failures);
+        assert!(exec.services.borrow()[REMOTE_DESK_SERVICE].was_running);
+        assert_eq!(
+            exec.services.borrow()[REMOTE_DESK_SERVICE].start_mode,
+            "auto"
         );
     }
 }

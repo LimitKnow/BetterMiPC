@@ -1,6 +1,6 @@
 [package]
 name = "bettermipc"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2024"
 license = "GPL-3.0-or-later"
 readme = "README.md"
@@ -39,7 +39,6 @@ rfd = { version = "0.17", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -291,6 +291,19 @@ struct ServiceRegInfo {
     depends_on: Vec<String>,
 }
 
+/// 应用阶段从编排层传入的运行时上下文（保持旧 `apply()` 接口零变更）。
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ApplyRuntimeContext {
+    /// 进入 `services::apply` 前经 SCM 临时停止且原本处于运行态的服务名（小写），
+    /// 用于在 B1/B2 中保留真实的 `was_running = true` 与 `stopped_services` 恢复记录。
+    pub originally_running_services: BTreeSet<String>,
+    /// 是否处于显式 kill-all 模式（仅在此模式下，OSD B2 按既有写前日志移走 `OSDLauncher.exe` 后，
+    /// 会精准结束版本根目录内被外部拉起的 `OSDUtility.exe`，并对刚解锁文件的同卷移入做短时有限重试）。
+    pub kill_all_in_version_dir: bool,
+    /// 从 SCM 停服阶段透传的受保护/已识别服务进程排除集，OSD B2 二次结束也必须全程遵守。
+    pub process_kill_exclusions: crate::infra::process::TerminateExclusions,
+}
+
 trait SystemExecutor {
     fn run(&self, tool: SystemTool, args: &[&str]) -> CmdResult;
     fn query_ifeo_debugger(&self, exe: &str) -> Result<Option<String>>;
@@ -301,6 +314,13 @@ trait SystemExecutor {
     }
     fn set_service_reg_start_mode(&self, svc: &str, mode: &str) -> Result<()>;
     fn delete_service_reg_key(&self, svc: &str) -> Result<()>;
+    fn terminate_osd_utility_in_dir(
+        &self,
+        _version_dir: &Path,
+        _exclusions: &crate::infra::process::TerminateExclusions,
+    ) -> Result<crate::infra::process::TerminateExactReport> {
+        Ok(crate::infra::process::TerminateExactReport::default())
+    }
     fn sleep_ms(&self, ms: u64);
 }
 
@@ -430,6 +450,18 @@ impl SystemExecutor for RealSystemExecutor {
 
     fn delete_service_reg_key(&self, svc: &str) -> Result<()> {
         delete_service_reg_key_os(svc)
+    }
+
+    fn terminate_osd_utility_in_dir(
+        &self,
+        version_dir: &Path,
+        exclusions: &crate::infra::process::TerminateExclusions,
+    ) -> Result<crate::infra::process::TerminateExactReport> {
+        crate::infra::process::terminate_exact_rel_exe_in_dir_excluding(
+            version_dir,
+            "OSDUtility.exe",
+            exclusions,
+        )
     }
 
     fn sleep_ms(&self, ms: u64) {
@@ -2889,27 +2921,102 @@ fn export_and_validate_service_reg_backup(
 }
 
 /// 应用 B1/B2 服务与组件精简。每次应用前先对账并复原历史状态，再按分组门禁与写前日志逐项执行。
+#[cfg(test)]
 pub(crate) fn apply(
     version_dir: &Path,
     older_version_dirs: &[PathBuf],
     cfg: &ServiceConfig,
     files_only: bool,
 ) -> Result<Vec<String>> {
-    apply_with_io(
+    apply_with_runtime_ctx(
         version_dir,
         older_version_dirs,
         cfg,
         files_only,
+        &ApplyRuntimeContext::default(),
+    )
+}
+
+pub(crate) fn apply_with_runtime_ctx(
+    version_dir: &Path,
+    older_version_dirs: &[PathBuf],
+    cfg: &ServiceConfig,
+    files_only: bool,
+    runtime_ctx: &ApplyRuntimeContext,
+) -> Result<Vec<String>> {
+    apply_with_io_and_ctx(
+        version_dir,
+        older_version_dirs,
+        cfg,
+        files_only,
+        runtime_ctx,
         &RealSystemExecutor,
         &DiskStateStore,
     )
 }
 
+#[cfg(test)]
 fn apply_with_io(
     version_dir: &Path,
     older_version_dirs: &[PathBuf],
     cfg: &ServiceConfig,
     files_only: bool,
+    exec: &dyn SystemExecutor,
+    store: &dyn StateStore,
+) -> Result<Vec<String>> {
+    apply_with_io_and_ctx(
+        version_dir,
+        older_version_dirs,
+        cfg,
+        files_only,
+        &ApplyRuntimeContext::default(),
+        exec,
+        store,
+    )
+}
+
+fn is_transient_sharing_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|ioe| matches!(ioe.raw_os_error(), Some(32) | Some(33)))
+    })
+}
+
+fn move_to_vault_with_brief_retry(
+    src: &Path,
+    vdst: &Path,
+    retry_transient: bool,
+    exec: &dyn SystemExecutor,
+) -> Result<bool> {
+    let delays = if retry_transient {
+        &[30u64, 60, 100, 150][..]
+    } else {
+        &[][..]
+    };
+    let mut attempt = 0usize;
+    loop {
+        match backup::move_to_vault(src, vdst) {
+            Ok(moved) => return Ok(moved),
+            Err(err)
+                if attempt < delays.len()
+                    && is_transient_sharing_err(&err)
+                    && matches!(vdst.try_exists(), Ok(false)) =>
+            {
+                exec.sleep_ms(delays[attempt]);
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn apply_with_io_and_ctx(
+    version_dir: &Path,
+    older_version_dirs: &[PathBuf],
+    cfg: &ServiceConfig,
+    files_only: bool,
+    runtime_ctx: &ApplyRuntimeContext,
     exec: &dyn SystemExecutor,
     store: &dyn StateStore,
 ) -> Result<Vec<String>> {
@@ -2967,14 +3074,18 @@ fn apply_with_io(
                 let mut group_ok = true;
                 if !files_only {
                     // B1 预检：区分不存在、仅存在待重启注册表键与查询失败；任一查询失败则整组跳过
-                    let mut queried_svcs: Vec<(ServiceRecord, bool)> = Vec::new();
+                    let mut queried_svcs: Vec<(ServiceRecord, bool, bool)> = Vec::new();
                     for &svc in group.win_services {
+                        let pre_suspended = runtime_ctx
+                            .originally_running_services
+                            .contains(&svc.to_ascii_lowercase());
                         match query_service_info(exec, svc) {
                             ServiceQuery::Exists {
                                 start_mode,
                                 was_running,
                             } => {
-                                if start_mode == "disabled" && !was_running {
+                                let effective_was_running = was_running || pre_suspended;
+                                if start_mode == "disabled" && !effective_was_running {
                                     logs.push(format!(
                                         "• [{tag}] 服务 {svc} 原本已禁用（保持原状，还原时不启用）"
                                     ));
@@ -2983,10 +3094,11 @@ fn apply_with_io(
                                         ServiceRecord {
                                             name: svc.to_string(),
                                             orig_start_mode: start_mode,
-                                            was_running,
+                                            was_running: effective_was_running,
                                             reg_backup_rel: None,
                                         },
                                         false,
+                                        was_running,
                                     ));
                                 }
                             }
@@ -2997,7 +3109,7 @@ fn apply_with_io(
                                     ));
                                 } else if let Some(previous) = state.service_records.get(svc) {
                                     // B2 → B1 时尚未重启，保留首次删除前的运行态和备份引用。
-                                    queried_svcs.push((previous.clone(), true));
+                                    queried_svcs.push((previous.clone(), true, false));
                                 } else {
                                     queried_svcs.push((
                                         ServiceRecord {
@@ -3007,6 +3119,7 @@ fn apply_with_io(
                                             reg_backup_rel: None,
                                         },
                                         true,
+                                        false,
                                     ));
                                 }
                             }
@@ -3079,8 +3192,8 @@ fn apply_with_io(
                         continue;
                     }
 
-                    for (svc_rec, registry_only) in queried_svcs {
-                        if svc_rec.was_running && !registry_only {
+                    for (svc_rec, registry_only, still_running_now) in queried_svcs {
+                        if still_running_now && !registry_only {
                             let op = PendingOp::StopService {
                                 service: svc_rec.clone(),
                             };
@@ -3118,6 +3231,13 @@ fn apply_with_io(
                                 continue;
                             }
                             clear_pending_op(&mut state, &op);
+                            push_unique(&mut state.stopped_services, svc_rec.name.clone());
+                            state
+                                .service_records
+                                .insert(svc_rec.name.clone(), svc_rec.clone());
+                            store.save(version_dir, &state)?;
+                        } else if svc_rec.was_running && !registry_only {
+                            // 服务已由本轮 SCM 临时停止，保留其原运行态记录供还原时重新启动。
                             push_unique(&mut state.stopped_services, svc_rec.name.clone());
                             state
                                 .service_records
@@ -3312,12 +3432,15 @@ fn apply_with_io(
                 // 绝不在此阶段停止任何服务、删除任何任务或移动任何文件。
                 // 任一查询失败或备份校验未通过 -> 整组中止！
                 // =========================================================================
-                let mut verified_services: Vec<(ServiceRecord, bool)> = Vec::new();
+                let mut verified_services: Vec<(ServiceRecord, bool, bool)> = Vec::new();
                 let mut verified_tasks: Vec<TaskRecord> = Vec::new();
                 let mut group_precheck_ok = true;
 
                 if !files_only {
                     for &svc in group.win_services {
+                        let pre_suspended = runtime_ctx
+                            .originally_running_services
+                            .contains(&svc.to_ascii_lowercase());
                         match query_service_info(exec, svc) {
                             ServiceQuery::NotFound => {}
                             ServiceQuery::PendingDeleteInScm { .. } => {
@@ -3375,10 +3498,11 @@ fn apply_with_io(
                                     ServiceRecord {
                                         name: svc.to_string(),
                                         orig_start_mode: start_mode,
-                                        was_running,
+                                        was_running: was_running || pre_suspended,
                                         reg_backup_rel: Some(reg_rel),
                                     },
                                     false,
+                                    was_running,
                                 ));
                             }
                             ServiceQuery::RegistryOnly { start_mode } => {
@@ -3400,7 +3524,7 @@ fn apply_with_io(
                                 if let Some(previous) = state.service_records.get(svc) {
                                     // 未重启再次应用时，不能用临时导入的服务覆盖唯一的原始备份。
                                     validate_reg_backup_file(&reg_file, svc)?;
-                                    verified_services.push((previous.clone(), true));
+                                    verified_services.push((previous.clone(), true, false));
                                     continue;
                                 }
                                 let reg_rel = match export_and_validate_service_reg_backup(
@@ -3428,6 +3552,7 @@ fn apply_with_io(
                                         reg_backup_rel: Some(reg_rel),
                                     },
                                     true,
+                                    false,
                                 ));
                             }
                         }
@@ -3512,7 +3637,7 @@ fn apply_with_io(
                 let mut group_system_deleted_all = true;
 
                 if !files_only {
-                    for (svc_rec, registry_only) in verified_services {
+                    for (svc_rec, registry_only, still_running_now) in verified_services {
                         if registry_only {
                             let del_op = PendingOp::DeleteService {
                                 service: svc_rec.clone(),
@@ -3560,7 +3685,7 @@ fn apply_with_io(
                             continue;
                         }
 
-                        if svc_rec.was_running {
+                        if still_running_now {
                             let stop_op = PendingOp::StopService {
                                 service: svc_rec.clone(),
                             };
@@ -3585,6 +3710,13 @@ fn apply_with_io(
                                     ));
                                 }
                             }
+                        } else if svc_rec.was_running {
+                            // 服务已由本轮 SCM 临时停止，保留其原运行态记录供失败或还原时重新启动。
+                            push_unique(&mut state.stopped_services, svc_rec.name.clone());
+                            state
+                                .service_records
+                                .insert(svc_rec.name.clone(), svc_rec.clone());
+                            store.save(version_dir, &state)?;
                         }
 
                         let del_op = PendingOp::DeleteService {
@@ -3784,10 +3916,93 @@ fn apply_with_io(
                 }
 
                 // 确认同组服务与任务均已彻底删除，按写前日志逐项移入隔离保险箱
+                // 注意：OSD B2 清单先处理 OSDLauncher.exe 再处理 OSDUtility.exe；
+                // 1. 若移出 OSDLauncher.exe 失败或该文件仍存在于目录中，必须跳过 OSDUtility.exe 并报错；
+                // 2. 在显式 kill-all 模式下，成功移走 OSDLauncher.exe 后，带全量 SCM 排除集仅精准终止根目录
+                //    `OSDUtility.exe`，并在移动前确认重拉已彻底终止；若失败/受保护/仍运行则不得继续或报成功，
+                //    同时保留已入库项的可还原记录。
                 let mut count = 0usize;
+                let mut osd_launcher_failed = false;
+                let retry_transient_move = !files_only && runtime_ctx.kill_all_in_version_dir;
                 for &rel in group.b2_remove_paths {
                     let src = backup::safe_join_under(version_dir, rel)?;
+                    if rel.eq_ignore_ascii_case("OSDUtility.exe") {
+                        let launcher_still_present =
+                            backup::safe_join_under(version_dir, "OSDLauncher.exe")?
+                                .try_exists()?;
+                        if osd_launcher_failed || launcher_still_present {
+                            if src.exists() {
+                                let msg = format!(
+                                    "⚠ [{tag}] 因移出 OSDLauncher.exe 失败或仍存在，已跳过移出 OSDUtility.exe（避免外部重拉导致状态不一致，已保留可还原记录）"
+                                );
+                                logs.push(msg.clone());
+                                failures.push(msg);
+                            }
+                            continue;
+                        }
+                    }
                     if src.exists() {
+                        if retry_transient_move && rel.eq_ignore_ascii_case("OSDUtility.exe") {
+                            match exec.terminate_osd_utility_in_dir(
+                                version_dir,
+                                &runtime_ctx.process_kill_exclusions,
+                            ) {
+                                Ok(rep) => {
+                                    if !rep.terminated_pids.is_empty() {
+                                        let pid_list = rep
+                                            .terminated_pids
+                                            .iter()
+                                            .map(|p| p.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        logs.push(format!(
+                                            "• [{tag}] 已在移出 OSDLauncher.exe 后精准结束根目录 OSDUtility.exe (PID: {pid_list})"
+                                        ));
+                                    }
+                                    if !rep.is_fully_stopped() {
+                                        let mut reasons = Vec::new();
+                                        if !rep.skipped_protected.is_empty() {
+                                            reasons.push(format!(
+                                                "受 SCM 排除集保护跳过: {}",
+                                                rep.skipped_protected.join("；")
+                                            ));
+                                        }
+                                        if !rep.errors.is_empty() {
+                                            reasons.push(format!(
+                                                "终止错误: {}",
+                                                rep.errors.join("；")
+                                            ));
+                                        }
+                                        if !rep.still_running_pids.is_empty() {
+                                            let pids = rep
+                                                .still_running_pids
+                                                .iter()
+                                                .map(|p| p.to_string())
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            reasons.push(format!(
+                                                "复检仍有根目录 OSDUtility.exe 运行 (PID: {pids})"
+                                            ));
+                                        }
+                                        let msg = format!(
+                                            "⚠ [{tag}] 移出 OSDLauncher.exe 后未能确认根目录 OSDUtility.exe 已停止，已中止移出 OSDUtility.exe 并保留可还原记录（{}）",
+                                            reasons.join("；")
+                                        );
+                                        logs.push(msg.clone());
+                                        failures.push(msg);
+                                        continue;
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!(
+                                        "⚠ [{tag}] 移出 OSDLauncher.exe 后终止根目录 OSDUtility.exe 失败，已中止移出 OSDUtility.exe 并保留可还原记录: {err:#}"
+                                    );
+                                    logs.push(msg.clone());
+                                    failures.push(msg);
+                                    continue;
+                                }
+                            }
+                        }
                         backup::ensure_trusted_vault_dir(&vault)?;
                         let vdst = backup::safe_join_under(&vault.join("files"), rel)?;
                         if state.source_version.is_none() {
@@ -3798,7 +4013,8 @@ fn apply_with_io(
                             is_old_version: false,
                         };
                         begin_pending_op(version_dir, &mut state, store, op.clone())?;
-                        let mv = backup::move_to_vault(&src, &vdst);
+                        let mv =
+                            move_to_vault_with_brief_retry(&src, &vdst, retry_transient_move, exec);
                         match mv {
                             Ok(true) => {
                                 clear_pending_op(&mut state, &op);
@@ -3806,6 +4022,11 @@ fn apply_with_io(
                                 remove_ci(&mut state.purged_version_paths, rel);
                                 store.save(version_dir, &state)?;
                                 count += 1;
+                                if rel.eq_ignore_ascii_case("OSDLauncher.exe")
+                                    && src.try_exists()?
+                                {
+                                    osd_launcher_failed = true;
+                                }
                             }
                             Ok(false) => {
                                 clear_pending_op(&mut state, &op);
@@ -3813,6 +4034,9 @@ fn apply_with_io(
                                 store.save(version_dir, &state)?;
                             }
                             Err(err) => {
+                                if rel.eq_ignore_ascii_case("OSDLauncher.exe") {
+                                    osd_launcher_failed = true;
+                                }
                                 // 仅当确认保险箱侧未产生目标文件/目录时才清除 WAL；若保险箱侧存在残留或无法确认，必须保留 PendingOp::MoveToVault。
                                 if matches!(vdst.try_exists(), Ok(false)) {
                                     clear_pending_op(&mut state, &op);
@@ -3985,7 +4209,8 @@ fn revert_impl(
     // 1. 恢复 B2 移入保险箱的文件（逐项写前日志 + 校验路径边界 + 确认恢复后提交；禁止跨版本恢复）
     if cross_version_err.is_none() {
         let mut vaulted_files = state.vaulted_version_paths.clone();
-        // 先还原 OSDUtility.exe 再还原 OSDLauncher.exe，避免 MiDeviceService 检测到 OSDLauncher 后 5ms 竞态。
+        // 先还原 OSDUtility.exe 再还原 OSDLauncher.exe，避免 MiDeviceService 检测到 OSDLauncher 后 5ms 竞态；
+        // 若配对的 OSDUtility.exe 恢复失败，绝不先恢复 OSDLauncher.exe（保留保险箱备份供重试）。
         vaulted_files.sort_by_key(|rel| {
             let norm = rel.replace('/', "\\");
             if norm.eq_ignore_ascii_case("OSDUtility.exe") {
@@ -3996,13 +4221,29 @@ fn revert_impl(
                 1u8
             }
         });
+        let mut osd_utility_restore_failed = false;
         for rel in vaulted_files {
+            let is_osd_utility = rel
+                .replace('/', "\\")
+                .eq_ignore_ascii_case("OSDUtility.exe");
+            let is_osd_launcher = rel
+                .replace('/', "\\")
+                .eq_ignore_ascii_case("OSDLauncher.exe");
+            if is_osd_launcher && osd_utility_restore_failed {
+                let msg = "⚠ [还原跳过] 因配对的 OSDUtility.exe 恢复失败，已暂缓恢复 OSDLauncher.exe 并保留其保险箱备份以供重试".to_string();
+                logs.push(msg.clone());
+                failures.push(msg);
+                continue;
+            }
             let (vsrc, dst) = match (
                 backup::safe_join_under(&vault.join("files"), &rel),
                 backup::safe_join_under(version_dir, &rel),
             ) {
                 (Ok(v), Ok(d)) => (v, d),
                 (Err(err), _) | (_, Err(err)) => {
+                    if is_osd_utility {
+                        osd_utility_restore_failed = true;
+                    }
                     let msg = format!("⚠ [还原拦截] 非法文件还原路径 {rel}: {err:#}");
                     logs.push(msg.clone());
                     failures.push(msg);
@@ -4016,6 +4257,9 @@ fn revert_impl(
                 continue;
             }
             if !vsrc.exists() {
+                if is_osd_utility {
+                    osd_utility_restore_failed = true;
+                }
                 let msg = format!("⚠ [还原失败] 保险箱中缺少备份文件（可能已清空保险箱）: {rel}");
                 logs.push(msg.clone());
                 failures.push(msg);
@@ -4036,6 +4280,9 @@ fn revert_impl(
                     logs.push(format!("✓ [还原] 已恢复文件: {rel}"));
                 }
                 Ok(_) => {
+                    if is_osd_utility {
+                        osd_utility_restore_failed = true;
+                    }
                     if matches!(dst.try_exists(), Ok(false))
                         && matches!(vsrc.try_exists(), Ok(true))
                     {
@@ -4047,6 +4294,9 @@ fn revert_impl(
                     failures.push(msg);
                 }
                 Err(err) => {
+                    if is_osd_utility {
+                        osd_utility_restore_failed = true;
+                    }
                     if matches!(dst.try_exists(), Ok(false))
                         && matches!(vsrc.try_exists(), Ok(true))
                     {
@@ -7363,6 +7613,522 @@ mod tests {
                 .unwrap_or(true)
         );
         assert!(detect_micont_health_with_io(&exec2).is_optimal());
+
+        let _ = fs::remove_dir_all(ver.parent().unwrap());
+    }
+
+    #[test]
+    fn test_pre_suspended_originally_running_services_preserved_in_b1_b2_and_revert() {
+        let ver = make_temp_version_dir("presuspended_was_running");
+        fs::write(ver.join(r"MiSmartShare\MiPlayCastService.exe"), b"cast").unwrap();
+        fs::write(ver.join(r"MiSmartShare\MAFSvr.exe"), b"maf").unwrap();
+        fs::create_dir_all(ver.join(r"MiSmartShare\handoff")).unwrap();
+        fs::write(ver.join(r"MiSmartShare\handoff\handoff_svc.exe"), b"ho").unwrap();
+
+        let mut env = SimEnv::default();
+        // 模拟 SubtreeServiceSuspension 已提前临时停服：SCM 实态均为 stopped，
+        // 但 handoff_service 与 MiPlayCastService 原本处于运行态，而 MAFSvr 原本就已停止。
+        env.services
+            .insert("handoff_service".into(), ("auto".into(), false, false));
+        env.services
+            .insert("MiPlayCastService".into(), ("auto".into(), false, false));
+        env.services
+            .insert("MAFSvr".into(), ("demand".into(), false, false));
+        let exec = SimExecutor::new(env);
+
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.dist_handoff = ServiceMode::RemoveB2;
+        cfg.audio_cast = ServiceMode::DisableB1;
+
+        let mut runtime_ctx = ApplyRuntimeContext::default();
+        runtime_ctx
+            .originally_running_services
+            .insert("handoff_service".into());
+        runtime_ctx
+            .originally_running_services
+            .insert("miplaycastservice".into());
+        runtime_ctx.kill_all_in_version_dir = true;
+
+        apply_with_io_and_ctx(&ver, &[], &cfg, false, &runtime_ctx, &exec, &DiskStateStore)
+            .unwrap();
+
+        let st = load_state(&ver);
+        assert!(
+            st.service_records["handoff_service"].was_running,
+            "预先临时停止的 B2 服务必须保留 was_running=true"
+        );
+        assert!(
+            st.stopped_services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("handoff_service"))
+        );
+        assert!(
+            st.service_records["MiPlayCastService"].was_running,
+            "预先临时停止的 B1 服务必须保留 was_running=true"
+        );
+        assert!(
+            st.stopped_services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("MiPlayCastService"))
+        );
+        assert!(
+            !st.service_records["MAFSvr"].was_running,
+            "原本就已停止的服务绝不可被误标为 was_running=true"
+        );
+        assert!(
+            !st.stopped_services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("MAFSvr"))
+        );
+
+        // 还原时应重启原运行态的 handoff_service 与 MiPlayCastService，但不启动原本已停的 MAFSvr
+        let rev = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert!(rev.failures.is_empty(), "{:?}", rev.failures);
+        let final_env = exec.env.borrow();
+        assert!(final_env.services["handoff_service"].1);
+        assert!(final_env.services["MiPlayCastService"].1);
+        assert!(
+            !final_env.services["MAFSvr"].1,
+            "还原绝不可启动原本已停的 MAFSvr"
+        );
+        drop(final_env);
+
+        let _ = fs::remove_dir_all(ver.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_osd_b2_kill_all_breaks_external_respawn_by_moving_launcher_first_then_killing_utility()
+    {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RealOsdKillExecutor {
+            inner: SimExecutor,
+            kill_calls: RefCell<usize>,
+        }
+        impl SystemExecutor for RealOsdKillExecutor {
+            fn run(&self, tool: SystemTool, args: &[&str]) -> CmdResult {
+                self.inner.run(tool, args)
+            }
+            fn query_ifeo_debugger(&self, exe: &str) -> Result<Option<String>> {
+                self.inner.query_ifeo_debugger(exe)
+            }
+            fn set_ifeo_debugger(&self, exe: &str, debugger: Option<&str>) -> Result<bool> {
+                self.inner.set_ifeo_debugger(exe, debugger)
+            }
+            fn query_service_reg_key(&self, svc: &str) -> Result<Option<ServiceRegInfo>> {
+                self.inner.query_service_reg_key(svc)
+            }
+            fn set_service_reg_start_mode(&self, svc: &str, mode: &str) -> Result<()> {
+                self.inner.set_service_reg_start_mode(svc, mode)
+            }
+            fn delete_service_reg_key(&self, svc: &str) -> Result<()> {
+                self.inner.delete_service_reg_key(svc)
+            }
+            fn terminate_osd_utility_in_dir(
+                &self,
+                version_dir: &Path,
+                exclusions: &crate::infra::process::TerminateExclusions,
+            ) -> Result<crate::infra::process::TerminateExactReport> {
+                *self.kill_calls.borrow_mut() += 1;
+                crate::infra::process::terminate_exact_rel_exe_in_dir_excluding(
+                    version_dir,
+                    "OSDUtility.exe",
+                    exclusions,
+                )
+            }
+            fn sleep_ms(&self, ms: u64) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
+
+        let ver = make_temp_version_dir("osd_b2_respawn");
+        let self_exe = std::env::current_exe().unwrap();
+        let launcher_path = ver.join("OSDLauncher.exe");
+        let utility_path = ver.join("OSDUtility.exe");
+        fs::write(&launcher_path, b"fake-osd-launcher").unwrap();
+        fs::copy(&self_exe, &utility_path).unwrap();
+
+        let spawn_utility = |exe: &Path| -> Option<Child> {
+            let mut child = Command::new(exe)
+                .args([
+                    "--exact",
+                    "infra::process::tests::_sleep_helper_for_process_tests",
+                    "--nocapture",
+                ])
+                .env("BETTERMIPC_TEST_SLEEP_CHILD", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                if line.trim() == "READY" {
+                    return Some(child);
+                }
+            }
+        };
+
+        // 模拟目录外的 MiDeviceService：只要 OSDLauncher.exe 仍在目录中，OSDUtility.exe 一退出就在 ~80ms 内重新拉起
+        let stop_watcher = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_watcher.clone();
+        let watch_launcher = launcher_path.clone();
+        let watch_utility = utility_path.clone();
+        let initial_child = spawn_utility(&utility_path).expect("首次启动假 OSDUtility.exe 失败");
+        let watcher = std::thread::spawn(move || {
+            let mut current = Some(initial_child);
+            while !stop_flag.load(Ordering::Relaxed) {
+                let exited = match current.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                    None => true,
+                };
+                if exited {
+                    current = None;
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    if !stop_flag.load(Ordering::Relaxed)
+                        && watch_launcher.is_file()
+                        && watch_utility.is_file()
+                    {
+                        current = spawn_utility(&watch_utility);
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+            if let Some(mut c) = current.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        });
+
+        // 先验证外部重拉确实活跃：终止一次后，只要 launcher 仍在，OSDUtility.exe 会快速重拉
+        let report = crate::infra::process::terminate_all_in_dir(
+            &ver,
+            &["OSDUtility.exe", "OSDLauncher.exe"],
+        )
+        .unwrap();
+        assert!(!report.terminated.is_empty());
+        // 等待重拉生效以模拟真实 200ms 竞态窗口
+        for _ in 0..15 {
+            if !crate::infra::process::list_running_in_dir(&ver, &["OSDUtility.exe"])
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            !crate::infra::process::list_running_in_dir(&ver, &["OSDUtility.exe"])
+                .unwrap()
+                .is_empty(),
+            "移走 OSDLauncher.exe 前，模拟 MiDeviceService 应已重拉 OSDUtility.exe"
+        );
+
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.osd = ServiceMode::RemoveB2;
+        let runtime_ctx = ApplyRuntimeContext {
+            originally_running_services: BTreeSet::new(),
+            kill_all_in_version_dir: true,
+            process_kill_exclusions: crate::infra::process::TerminateExclusions::default(),
+        };
+        let exec = RealOsdKillExecutor {
+            inner: SimExecutor::new(SimEnv::default()),
+            kill_calls: RefCell::new(0),
+        };
+        let logs =
+            apply_with_io_and_ctx(&ver, &[], &cfg, false, &runtime_ctx, &exec, &DiskStateStore)
+                .unwrap();
+
+        assert_eq!(*exec.kill_calls.borrow(), 1);
+        assert!(!launcher_path.exists());
+        assert!(!utility_path.exists());
+        let vault_files = backup::vault_root_for(&ver).join("files");
+        assert!(vault_files.join("OSDLauncher.exe").is_file());
+        assert!(vault_files.join("OSDUtility.exe").is_file());
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("移出 OSDLauncher.exe 后精准结束根目录 OSDUtility.exe")),
+            "{logs:?}"
+        );
+        // 确认不再复活
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        assert!(
+            crate::infra::process::list_running_in_dir(&ver, &["OSDUtility.exe"])
+                .unwrap()
+                .is_empty(),
+            "移出 OSDLauncher.exe 并结束 OSDUtility.exe 后不应再复活"
+        );
+        let st = load_state(&ver);
+        assert!(st.pending_ops.is_empty());
+        assert!(
+            st.vaulted_version_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("OSDLauncher.exe"))
+        );
+        assert!(
+            st.vaulted_version_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("OSDUtility.exe"))
+        );
+
+        stop_watcher.store(true, Ordering::Relaxed);
+        watcher.join().unwrap();
+        let _ = fs::remove_dir_all(ver.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_osd_b2_launcher_failure_skips_utility_and_utility_termination_failure_aborts_preserving_revert()
+     {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        struct CountingOsdExec {
+            inner: SimExecutor,
+            kill_calls: RefCell<usize>,
+        }
+        impl SystemExecutor for CountingOsdExec {
+            fn run(&self, tool: SystemTool, args: &[&str]) -> CmdResult {
+                self.inner.run(tool, args)
+            }
+            fn query_ifeo_debugger(&self, exe: &str) -> Result<Option<String>> {
+                self.inner.query_ifeo_debugger(exe)
+            }
+            fn set_ifeo_debugger(&self, exe: &str, debugger: Option<&str>) -> Result<bool> {
+                self.inner.set_ifeo_debugger(exe, debugger)
+            }
+            fn query_service_reg_key(&self, svc: &str) -> Result<Option<ServiceRegInfo>> {
+                self.inner.query_service_reg_key(svc)
+            }
+            fn set_service_reg_start_mode(&self, svc: &str, mode: &str) -> Result<()> {
+                self.inner.set_service_reg_start_mode(svc, mode)
+            }
+            fn delete_service_reg_key(&self, svc: &str) -> Result<()> {
+                self.inner.delete_service_reg_key(svc)
+            }
+            fn terminate_osd_utility_in_dir(
+                &self,
+                version_dir: &Path,
+                exclusions: &crate::infra::process::TerminateExclusions,
+            ) -> Result<crate::infra::process::TerminateExactReport> {
+                *self.kill_calls.borrow_mut() += 1;
+                crate::infra::process::terminate_exact_rel_exe_in_dir_excluding(
+                    version_dir,
+                    "OSDUtility.exe",
+                    exclusions,
+                )
+            }
+            fn sleep_ms(&self, _ms: u64) {}
+        }
+
+        // 子场景 A：移出 OSDLauncher.exe 失败时必须跳过 OSDUtility.exe，不尝试结束也不移出
+        let ver_a = make_temp_version_dir("osd_b2_launcher_fail");
+        let launcher_a = ver_a.join("OSDLauncher.exe");
+        let utility_a = ver_a.join("OSDUtility.exe");
+        fs::write(&launcher_a, b"launcher-a").unwrap();
+        fs::write(&utility_a, b"utility-a").unwrap();
+        let lock_launcher = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(1 | 2)
+            .open(&launcher_a)
+            .unwrap();
+        let mut cfg = ServiceConfig::all_keep();
+        cfg.osd = ServiceMode::RemoveB2;
+        let runtime_ctx_a = ApplyRuntimeContext {
+            originally_running_services: BTreeSet::new(),
+            kill_all_in_version_dir: true,
+            process_kill_exclusions: crate::infra::process::TerminateExclusions::default(),
+        };
+        let exec_a = CountingOsdExec {
+            inner: SimExecutor::new(SimEnv::default()),
+            kill_calls: RefCell::new(0),
+        };
+        let err_a = apply_with_io_and_ctx(
+            &ver_a,
+            &[],
+            &cfg,
+            false,
+            &runtime_ctx_a,
+            &exec_a,
+            &DiskStateStore,
+        )
+        .unwrap_err();
+        let msg_a = format!("{err_a:#}");
+        assert!(msg_a.contains("跳过移出 OSDUtility.exe"), "{msg_a}");
+        assert_eq!(*exec_a.kill_calls.borrow(), 0);
+        assert!(launcher_a.is_file());
+        assert!(utility_a.is_file());
+        drop(lock_launcher);
+        let _ = fs::remove_dir_all(ver_a.parent().unwrap());
+
+        // 子场景 B：OSDLauncher.exe 已移入保险箱，但 OSDUtility.exe 被 SCM 排除集保护未能停止 ->
+        // 绝不可继续移出 OSDUtility.exe 或报成功，且保留已移入 OSDLauncher.exe 的可还原记录
+        let ver_b = make_temp_version_dir("osd_b2_utility_protected");
+        let launcher_b = ver_b.join("OSDLauncher.exe");
+        let utility_b = ver_b.join("OSDUtility.exe");
+        fs::write(&launcher_b, b"launcher-b").unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &utility_b).unwrap();
+
+        let mut child = Command::new(&utility_b)
+            .args([
+                "--exact",
+                "infra::process::tests::_sleep_helper_for_process_tests",
+                "--nocapture",
+            ])
+            .env("BETTERMIPC_TEST_SLEEP_CHILD", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line.trim() == "READY" {
+                break;
+            }
+        }
+        let mut g_util = ChildGuard(Some(child));
+
+        let mut excl = crate::infra::process::TerminateExclusions::default();
+        excl.excluded_canon_binaries.push((
+            fs::canonicalize(&utility_b).unwrap(),
+            "模拟 SCM 保护排除".into(),
+        ));
+        let runtime_ctx_b = ApplyRuntimeContext {
+            originally_running_services: BTreeSet::new(),
+            kill_all_in_version_dir: true,
+            process_kill_exclusions: excl,
+        };
+        let exec_b = CountingOsdExec {
+            inner: SimExecutor::new(SimEnv::default()),
+            kill_calls: RefCell::new(0),
+        };
+        let err_b = apply_with_io_and_ctx(
+            &ver_b,
+            &[],
+            &cfg,
+            false,
+            &runtime_ctx_b,
+            &exec_b,
+            &DiskStateStore,
+        )
+        .unwrap_err();
+        let msg_b = format!("{err_b:#}");
+        assert!(
+            msg_b.contains("未能确认根目录 OSDUtility.exe 已停止"),
+            "{msg_b}"
+        );
+        assert!(msg_b.contains("受 SCM 排除集保护跳过"), "{msg_b}");
+        assert_eq!(*exec_b.kill_calls.borrow(), 1);
+        assert!(
+            g_util.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "受 SCM 排除集保护的 OSDUtility.exe 绝不可被强杀"
+        );
+        assert!(utility_b.is_file(), "未确认停止时绝不可移走 OSDUtility.exe");
+        assert!(
+            !launcher_b.exists(),
+            "已先移出的 OSDLauncher.exe 在保险箱中"
+        );
+        let st_b = load_state(&ver_b);
+        assert!(
+            st_b.vaulted_version_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("OSDLauncher.exe")),
+            "必须保留 OSDLauncher.exe 的可还原记录"
+        );
+        assert!(
+            !st_b
+                .vaulted_version_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("OSDUtility.exe"))
+        );
+
+        // 随后执行还原，应无损恢复 OSDLauncher.exe
+        drop(g_util);
+        let rev_b = revert_with_io(&ver_b, false, &exec_b, &DiskStateStore).unwrap();
+        assert!(rev_b.failures.is_empty(), "{:?}", rev_b.failures);
+        assert!(launcher_b.is_file());
+        assert!(utility_b.is_file());
+        let _ = fs::remove_dir_all(ver_b.parent().unwrap());
+    }
+
+    #[test]
+    fn test_osd_b2_revert_does_not_restore_launcher_when_paired_utility_restore_fails() {
+        let ver = make_temp_version_dir("osd_b2_revert_pair_guard");
+        let vault_files = backup::vault_root_for(&ver).join("files");
+        fs::create_dir_all(&vault_files).unwrap();
+        fs::write(vault_files.join("OSDLauncher.exe"), b"launcher-backup").unwrap();
+        fs::write(vault_files.join("OSDUtility.exe"), b"utility-backup").unwrap();
+
+        let state = ServicePruneState {
+            source_version: version_dir_name(&ver),
+            vaulted_version_paths: vec!["OSDLauncher.exe".into(), "OSDUtility.exe".into()],
+            ..Default::default()
+        };
+        save_state_to_disk(&ver, &state).unwrap();
+
+        // 在目标位置放置同名冲突目录，制造 OSDUtility.exe 恢复失败
+        let conflict_dir = ver.join("OSDUtility.exe");
+        fs::create_dir_all(&conflict_dir).unwrap();
+
+        let exec = SimExecutor::new(SimEnv::default());
+        let rev1 = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert!(!rev1.failures.is_empty(), "应报 OSDUtility.exe 恢复失败");
+        assert!(
+            rev1.failures
+                .iter()
+                .any(|f| f.contains("暂缓恢复 OSDLauncher.exe")),
+            "{:?}",
+            rev1.failures
+        );
+        assert!(
+            !ver.join("OSDLauncher.exe").exists(),
+            "配对 OSDUtility.exe 恢复失败时绝不可先恢复 OSDLauncher.exe"
+        );
+        assert!(vault_files.join("OSDLauncher.exe").is_file());
+        assert!(vault_files.join("OSDUtility.exe").is_file());
+        let remaining = load_state(&ver);
+        assert_eq!(remaining.vaulted_version_paths.len(), 2);
+
+        // 清除冲突后重试还原：两者均应恢复成功
+        fs::remove_dir(&conflict_dir).unwrap();
+        let rev2 = revert_with_io(&ver, false, &exec, &DiskStateStore).unwrap();
+        assert!(rev2.failures.is_empty(), "{:?}", rev2.failures);
+        assert_eq!(
+            fs::read(ver.join("OSDUtility.exe")).unwrap(),
+            b"utility-backup"
+        );
+        assert_eq!(
+            fs::read(ver.join("OSDLauncher.exe")).unwrap(),
+            b"launcher-backup"
+        );
 
         let _ = fs::remove_dir_all(ver.parent().unwrap());
     }

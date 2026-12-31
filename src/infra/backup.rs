@@ -906,6 +906,150 @@ pub(crate) fn move_same_volume_no_replace(src: &Path, dst: &Path) -> std::io::Re
     fs::rename(src, dst)
 }
 
+#[cfg(windows)]
+fn probe_single_entry_delete_only(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    const DELETE_RIGHT: u32 = 0x0001_0000;
+    let wide = to_wide_null(path.as_os_str());
+    let flags = if is_dir {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    } else {
+        FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE_RIGHT,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn probe_single_entry_delete_only(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 核验 `src` 与 `dst`（或其最近存在的祖先目录）是否位于同一 NTFS/文件系统卷，且路径链不含重解析点。
+#[cfg(windows)]
+pub(crate) fn is_same_volume(src: &Path, dst: &Path) -> Result<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, GetVolumePathNameW, OPEN_EXISTING,
+    };
+
+    fn query_volume_identity(path: &Path) -> Result<Option<(u32, String)>> {
+        for part in path.ancestors().filter(|x| x.parent().is_some()) {
+            ensure_no_reparse_point(part)?;
+        }
+        let wide = to_wide_null(path.as_os_str());
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Ok(None);
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok_info = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if ok_info == 0 || info.dwVolumeSerialNumber == 0 {
+            return Ok(None);
+        }
+        let mut vol_buf = vec![0u16; 512];
+        let ok_vol = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32)
+        };
+        if ok_vol == 0 {
+            return Ok(None);
+        }
+        let len = vol_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(vol_buf.len());
+        let vol_name = String::from_utf16_lossy(&vol_buf[..len]).to_ascii_lowercase();
+        if vol_name.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((info.dwVolumeSerialNumber, vol_name)))
+    }
+
+    ensure_no_reparse_point(src)?;
+    if !src.try_exists()? {
+        return Ok(false);
+    }
+    let mut dst_anchor = dst;
+    while !dst_anchor.try_exists()? {
+        let Some(parent) = dst_anchor.parent() else {
+            return Ok(false);
+        };
+        dst_anchor = parent;
+    }
+    let Some(a) = query_volume_identity(src)? else {
+        return Ok(false);
+    };
+    let Some(b) = query_volume_identity(dst_anchor)? else {
+        return Ok(false);
+    };
+    Ok(a.0 == b.0 && a.1 == b.1)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_same_volume(_src: &Path, _dst: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+/// 严格限定的纯同卷无覆盖移入探测（绝不用于补丁/覆盖/离线/还原/目录/已存在目标）：
+/// - 仅当 `src` 为非重解析点常规文件、`vault_dst` 尚不存在且双方已核实位于同一卷时，
+///   使用 `DELETE` 权限探测（同卷无覆盖 `MoveFileExW` 仅需 `DELETE` 权限，真实非共享删除锁如 SQLite 仍会失败，
+///   而仅因映像映射阻止 `FILE_WRITE_DATA` 却允许同卷改名的运行中 EXE 可通过）。
+/// - 任一前提不满足时，自动回落到最严格的 `check_path_unlocked_for_move`（`DELETE | FILE_WRITE_DATA`）。
+pub(crate) fn check_pure_same_volume_move_unlocked(src: &Path, vault_dst: &Path) -> Result<()> {
+    ensure_no_reparse_point(src)?;
+    ensure_no_reparse_point(vault_dst)?;
+    if !src.try_exists()? {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.is_file() || vault_dst.try_exists()? || !is_same_volume(src, vault_dst)? {
+        return check_path_unlocked_for_move(src);
+    }
+    if let Err(err) = probe_single_entry_delete_only(src, false) {
+        bail!(
+            "目标文件正被非共享删除锁占用，无法同卷移入保险箱: {} ({err})",
+            src.display()
+        );
+    }
+    Ok(())
+}
+
 /// 以零写入、零删除的只读探针检测目标文件/目录当前是否可安全移动或替换。
 /// Windows 下通过 `CreateFileW` 请求 `DELETE`（及非只读文件的 `FILE_WRITE_DATA`）并立即关闭句柄，
 /// 可提前捕获类似 SQLite（仅共享读写、不共享删除）或已映射 DLL/EXE 的占用，不修改文件内容或时间戳。
@@ -1758,6 +1902,97 @@ mod tests {
         assert!(!vault_data.exists());
         assert!(!vault.join("_recovery_staging").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pure_same_volume_delete_probe_allows_image_mapped_exe_but_rejects_real_lock_and_existing_dst()
+     {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct Guard(Option<Child>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let dir = temp_dir("same_vol_delete_probe");
+        let ver = dir.join("6.0.2.30");
+        let vault_files = dir.join("_bettermipc_vault").join("files");
+        fs::create_dir_all(&ver).unwrap();
+
+        let self_exe = std::env::current_exe().unwrap();
+        let osd_exe = ver.join("OSDUtility.exe");
+        let vault_osd = vault_files.join("OSDUtility.exe");
+        fs::copy(&self_exe, &osd_exe).unwrap();
+
+        let mut child = Command::new(&osd_exe)
+            .args([
+                "--exact",
+                "infra::process::tests::_sleep_helper_for_process_tests",
+                "--nocapture",
+            ])
+            .env("BETTERMIPC_TEST_SLEEP_CHILD", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line.trim() == "READY" {
+                break;
+            }
+        }
+        let _guard = Guard(Some(child));
+
+        // 1. 映像映射中的运行 EXE 会阻止 FILE_WRITE_DATA，因此常规严格探测必然失败
+        assert!(
+            check_path_unlocked_for_move(&osd_exe).is_err(),
+            "运行中 EXE 映像映射应阻止严格 DELETE|FILE_WRITE_DATA 探测"
+        );
+        // 2. 同卷无覆盖移入目标尚不存在时，严格限定的纯同卷 DELETE 探测可通过
+        assert!(is_same_volume(&osd_exe, &vault_osd).unwrap());
+        check_pure_same_volume_move_unlocked(&osd_exe, &vault_osd).unwrap();
+
+        // 3. 若保险箱目标已存在（不再是纯无覆盖改名），必须回落到严格探测并失败
+        fs::create_dir_all(&vault_files).unwrap();
+        fs::write(&vault_osd, b"existing").unwrap();
+        assert!(
+            check_pure_same_volume_move_unlocked(&osd_exe, &vault_osd).is_err(),
+            "目标已存在时绝不可放宽为 DELETE 探测"
+        );
+        fs::remove_file(&vault_osd).unwrap();
+
+        // 4. 真实非共享删除锁（如 SQLite share_mode(1|2)）必须同时被 DELETE 探测与严格探测拦截
+        let real_locked = ver.join("rubbish.db");
+        let vault_db = vault_files.join("rubbish.db");
+        fs::write(&real_locked, b"sqlite").unwrap();
+        let _lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(1 | 2)
+            .open(&real_locked)
+            .unwrap();
+        assert!(check_path_unlocked_for_move(&real_locked).is_err());
+        assert!(
+            check_pure_same_volume_move_unlocked(&real_locked, &vault_db).is_err(),
+            "真实非共享删除锁绝不可被 DELETE 探测绕过"
+        );
+
+        drop(_lock);
+        drop(_guard);
         let _ = fs::remove_dir_all(&dir);
     }
 }
